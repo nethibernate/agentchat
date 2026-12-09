@@ -1,0 +1,315 @@
+import { useSyncExternalStore } from 'react';
+import { AGENT_MODELS, DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type Member, type Message, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo, type Workspace } from '@agentchat/shared';
+import { api } from './api.ts';
+import type { ProcessView } from './Process.tsx';
+import type { DiffView } from './Diff.tsx';
+
+export type { UserInfo } from '@agentchat/shared';
+
+export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget';
+// The side panel next to the chat: a turn's steps, a member's turns, or a merge's changes.
+export type SideView = ProcessView | DiffView;
+
+export interface Toast {
+  id: number;
+  groupId: string;
+  title: string;
+  body: string;
+  kind: 'info' | 'warn' | 'ok';
+}
+
+interface State {
+  me: User | null;
+  workspaces: Workspace[];
+  groups: Group[];
+  users: UserInfo[];
+  messages: Record<string, Message[]>; // by group id, ascending
+  activeWs: string | null;
+  activeGroup: string | null;
+  online: boolean;
+  toasts: Toast[];
+  notifications: AppNotification[];
+  unreadNotes: number;
+  catalog: Catalog & { loaded: boolean }; // which models can join; detecting Codex/Kiro takes a while
+  drafts: Record<string, string>;         // what is typed in each group's composer, not sent yet
+  composerFocus: number;                  // bumped when something is put into the composer: it takes focus
+  // Looks
+  themes: ThemeInfo[];
+  defaultTheme: ThemeChoice;              // the creator's pick for everyone who has not picked
+  myTheme: ThemeChoice | null;            // this person's pick (null = the default)
+  colorMode: ColorMode;                   // light, dark, or follow the computer
+  // Where things are on screen (shared by the layouts a theme picks)
+  modal: ModalKind | null;
+  side: SideView | null;
+  inbox: boolean;                         // the "待处理" view across all groups is open
+  tabs: string[];                         // groups open as tabs (the tab-strip header)
+  inspectorOpen: boolean;                 // narrow screens: the side panel shown over the chat
+}
+
+let state: State = {
+  me: null, workspaces: [], groups: [], users: [], messages: {},
+  activeWs: null, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
+  catalog: { models: AGENT_MODELS, runtimes: [], loaded: false },
+  drafts: {}, composerFocus: 0,
+  themes: [], defaultTheme: DEFAULT_THEME, myTheme: null, colorMode: storedMode(),
+  modal: null, side: null, inbox: false, tabs: [], inspectorOpen: false,
+};
+// The mode is also kept in this browser, so the login screen and the first
+// paint after a reload already use it.
+const MODE_KEY = 'agentchat.colorMode';
+function storedMode(): ColorMode {
+  try { const v = localStorage.getItem(MODE_KEY); return v === 'light' || v === 'dark' ? v : 'system'; } catch { return 'system'; }
+}
+function rememberMode(mode: ColorMode) {
+  try { localStorage.setItem(MODE_KEY, mode); } catch { /* storage off */ }
+}
+
+const listeners = new Set<() => void>();
+const set = (patch: Partial<State>) => { state = { ...state, ...patch }; listeners.forEach(l => l()); };
+
+// Drafts survive a reload, per account in this browser.
+const draftsKey = () => `agentchat.drafts.${state.me?.id ?? ''}`;
+const loadDrafts = (): Record<string, string> => {
+  try { return JSON.parse(localStorage.getItem(draftsKey()) ?? '{}') as Record<string, string>; } catch { return {}; }
+};
+let draftTimer: ReturnType<typeof setTimeout> | undefined;
+const saveDrafts = () => {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    const kept = Object.fromEntries(Object.entries(state.drafts).filter(([, v]) => v.trim()));
+    try { localStorage.setItem(draftsKey(), JSON.stringify(kept)); } catch { /* storage full or off */ }
+  }, 300);
+};
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export const useStore = <T,>(sel: (s: State) => T): T =>
+  useSyncExternalStore(cb => { listeners.add(cb); return () => listeners.delete(cb); }, () => sel(state));
+export const getState = () => state;
+
+const upsert = <T extends { id: string }>(list: T[], item: T) =>
+  list.some(x => x.id === item.id) ? list.map(x => (x.id === item.id ? item : x)) : [...list, item];
+
+let toastSeq = 0;
+const TOAST_MS = 8000;
+
+export const actions = {
+  setMe: (me: User | null) => {
+    set({ me, myTheme: me?.theme ?? null, ...(me?.colorMode ? { colorMode: me.colorMode } : {}) });
+    if (me?.colorMode) rememberMode(me.colorMode);
+    set({ drafts: me ? loadDrafts() : {} });
+    // Logging in answers with the account only; ask which look it picked.
+    if (me && me.theme === undefined) {
+      api<{ picked: ThemeChoice | null; colorMode: ColorMode }>('GET', '/api/me/theme').then(r => { set({ myTheme: r.picked, colorMode: r.colorMode }); rememberMode(r.colorMode); }).catch(() => {});
+    }
+  },
+  setOnline: (online: boolean) => set({ online }),
+
+  // ---- looks ----
+  async loadThemes() {
+    const r = await api<ThemeList>('GET', '/api/themes');
+    set({ themes: r.themes, defaultTheme: r.default });
+  },
+  // Pick a look for myself (null: follow the default). Shows at once, then saves.
+  // Light, dark or system, for every theme. Shows at once, then saves.
+  async setColorMode(mode: ColorMode) {
+    const before = state.colorMode;
+    set({ colorMode: mode });
+    rememberMode(mode);
+    if (!state.me) return;
+    try { await api('PUT', '/api/me/color-mode', { mode }); } catch (e) { set({ colorMode: before }); rememberMode(before); throw e; }
+  },
+  async setMyTheme(theme: ThemeChoice | null) {
+    const before = state.myTheme;
+    set({ myTheme: theme });
+    try { await api('PUT', '/api/me/theme', { theme }); } catch (e) { set({ myTheme: before }); throw e; }
+  },
+  async setDefaultTheme(theme: ThemeChoice) {
+    const r = await api<{ default: ThemeChoice }>('PUT', '/api/themes/default', theme);
+    set({ defaultTheme: r.default });
+  },
+  setThemes(themes: ThemeInfo[], def?: ThemeChoice) {
+    set({ themes, ...(def ? { defaultTheme: def } : {}) });
+  },
+
+  // ---- what is on screen ----
+  openModal: (modal: ModalKind) => set({ modal }),
+  closeModal: () => set({ modal: null }),
+  showSide: (side: SideView | null) => set({ side }),
+  openInbox: () => set({ inbox: true, side: null }),
+  toggleInspector: (open?: boolean) => set({ inspectorOpen: open ?? !state.inspectorOpen }),
+  closeTab(id: string) {
+    const tabs = state.tabs.filter(t => t !== id);
+    set({ tabs });
+    if (state.activeGroup === id) {
+      const next = tabs[tabs.length - 1];
+      if (next) void actions.openGroup(next); else set({ activeGroup: null });
+    }
+  },
+
+  setDraft(groupId: string, text: string) {
+    set({ drafts: { ...state.drafts, [groupId]: text } });
+    saveDrafts();
+  },
+
+  // Put a quote (a reply passage, a changed line) into a group's composer, with
+  // @author in front when the draft does not name them yet. Visible and
+  // editable before sending: nothing is added behind the person's back.
+  quote(groupId: string, block: string, author?: string) {
+    let draft = state.drafts[groupId] ?? '';
+    if (author && !new RegExp(`@${escapeRe(author)}(?=$|[^\\w.\\-])`, 'u').test(draft)) draft = `@${author} ${draft}`;
+    const head = draft.replace(/\s+$/, '');
+    set({ drafts: { ...state.drafts, [groupId]: `${head}${head ? '\n\n' : ''}${block}\n\n` }, composerFocus: state.composerFocus + 1 });
+    saveDrafts();
+  },
+
+  async loadAll() {
+    const [w, g, u, n] = await Promise.all([
+      api<{ workspaces: Workspace[] }>('GET', '/api/workspaces'),
+      api<{ groups: Group[] }>('GET', '/api/groups'),
+      api<{ users: UserInfo[] }>('GET', '/api/users'),
+      api<{ notifications: AppNotification[]; unread: number }>('GET', '/api/notifications'),
+    ]);
+    const activeWs = w.workspaces.some(x => x.id === state.activeWs) ? state.activeWs : w.workspaces[0]?.id ?? null;
+    set({ workspaces: w.workspaces, groups: g.groups, users: u.users, activeWs, messages: {}, notifications: n.notifications, unreadNotes: n.unread });
+    if (state.activeGroup) await actions.openGroup(state.activeGroup);
+    if (!state.catalog.loaded) void actions.loadCatalog();
+  },
+
+  async loadCatalog() {
+    const c = await api<Catalog>('GET', '/api/agent-models').catch(() => null);
+    if (c) set({ catalog: { ...c, loaded: true } });
+  },
+
+  // A group was deleted (here or by someone else): forget it and its notifications.
+  removeGroup(id: string) {
+    const { [id]: _gone, ...messages } = state.messages;
+    set({
+      groups: state.groups.filter(g => g.id !== id), messages,
+      notifications: state.notifications.filter(n => n.groupId !== id),
+      toasts: state.toasts.filter(t => t.groupId !== id),
+      tabs: state.tabs.filter(t => t !== id),
+      activeGroup: state.activeGroup === id ? null : state.activeGroup,
+    });
+    api<{ unread: number }>('GET', '/api/notifications').then(r => set({ unreadNotes: r.unread })).catch(() => {});
+  },
+
+  setCatalog(c: Catalog) {
+    set({ catalog: { ...c, loaded: true } });
+  },
+
+  async loadUsers() {
+    set({ users: (await api<{ users: UserInfo[] }>('GET', '/api/users')).users });
+  },
+
+  selectWs(id: string) {
+    set({ activeWs: id, activeGroup: null, inbox: false, side: null });
+  },
+
+  async openGroup(id: string) {
+    const g = state.groups.find(x => x.id === id);
+    if (!g) return set({ activeGroup: null });
+    const tabs = state.tabs.includes(id) ? state.tabs : [...state.tabs, id].slice(-8);
+    set({ activeGroup: id, activeWs: g.workspaceId, inbox: false, tabs, inspectorOpen: false, side: state.activeGroup === id ? state.side : null, toasts: state.toasts.filter(t => t.groupId !== id) });
+    if (!state.messages[id]) {
+      const { messages } = await api<{ messages: Message[] }>('GET', `/api/groups/${id}/messages?limit=100`);
+      set({ messages: { ...state.messages, [id]: messages } });
+    }
+    actions.markRead(id);
+  },
+
+  markRead(id: string) {
+    const list = state.messages[id];
+    const last = list?.[list.length - 1];
+    const g = state.groups.find(x => x.id === id);
+    if (last && g && g.unread > 0 && document.visibilityState === 'visible') {
+      api('POST', `/api/groups/${id}/read`, { messageId: last.id }).catch(() => {});
+    }
+  },
+
+  // One toast per group: a newer event for the same group replaces the old one.
+  toast(t: Omit<Toast, 'id'>) {
+    const id = ++toastSeq;
+    set({ toasts: [...state.toasts.filter(x => x.groupId !== t.groupId), { ...t, id }].slice(-4) });
+    setTimeout(() => actions.dismiss(id), TOAST_MS);
+  },
+
+  dismiss(id: number) {
+    if (state.toasts.some(t => t.id === id)) set({ toasts: state.toasts.filter(t => t.id !== id) });
+  },
+
+  onEvent(e: ServerEvent) {
+    if (e.type === 'workspace.upserted') {
+      set({ workspaces: upsert(state.workspaces, e.workspace), activeWs: state.activeWs ?? e.workspace.id });
+    } else if (e.type === 'group.upserted') {
+      set({ groups: upsert(state.groups, e.group) });
+      // The server sends the new message first and the updated unread count
+      // second, so the open group gets marked read here.
+      if (state.activeGroup === e.group.id && e.group.unread > 0) actions.markRead(e.group.id);
+    } else if (e.type === 'group.deleted') {
+      actions.removeGroup(e.groupId);
+    } else if (e.type === 'message.created' || e.type === 'message.updated') {
+      if (e.message.meta.approval) return; // approval requests come with the group, not as chat
+      const list = state.messages[e.message.groupId];
+      const before = list?.find(m => m.id === e.message.id);
+      if (list) {
+        const next = before ? list.map(m => (m.id === e.message.id ? e.message : m)) : [...list, e.message].sort((a, b) => a.id - b.id);
+        set({ messages: { ...state.messages, [e.message.groupId]: next } });
+      }
+    } else if (e.type === 'message.deleted') {
+      // The owner listened in and passed: its reply goes away.
+      const list = state.messages[e.groupId];
+      if (list?.some(m => m.id === e.id)) set({ messages: { ...state.messages, [e.groupId]: list.filter(m => m.id !== e.id) } });
+    } else if (e.type === 'notification.created') {
+      if (state.notifications.some(n => n.id === e.notification.id)) return;
+      set({ notifications: [e.notification, ...state.notifications].slice(0, 100), unreadNotes: state.unreadNotes + 1 });
+      notified(e.notification);
+    } else if (e.type === 'notifications.read') {
+      const ids = new Set(e.ids);
+      set({ notifications: state.notifications.map(n => (ids.has(n.id) ? { ...n, read: true } : n)), unreadNotes: e.unread });
+    } else if (e.type === 'users.changed') {
+      actions.loadUsers().catch(() => {});
+    }
+  },
+
+  async readNotifications(ids?: number[]) {
+    const { unread } = await api<{ unread: number }>('POST', '/api/notifications/read', ids ? { ids } : { all: true });
+    const set_ = ids ? new Set(ids) : null;
+    set({ notifications: state.notifications.map(n => (!set_ || set_.has(n.id) ? { ...n, read: true } : n)), unreadNotes: unread });
+  },
+};
+
+const watching = (groupId: string) => state.activeGroup === groupId && document.visibilityState === 'visible';
+
+function systemNotify(title: string, body: string, groupId: string) {
+  if (document.visibilityState === 'visible' || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const n = new Notification(title, { body: body.slice(0, 140), tag: groupId });
+  n.onclick = () => { window.focus(); actions.openGroup(groupId); n.close(); };
+}
+
+const TOAST_KIND: Record<AppNotification['kind'], Toast['kind']> = {
+  mention: 'info', approval: 'warn', done: 'ok', paused: 'warn', alert: 'warn', reminder: 'warn',
+};
+
+// The server decides what deserves a notification; show it unless I'm
+// already looking at that group.
+function notified(n: AppNotification) {
+  if (watching(n.groupId)) return;
+  actions.toast({ groupId: n.groupId, kind: TOAST_KIND[n.kind], title: n.title, body: n.body });
+  systemNotify(n.title, n.body, n.groupId);
+}
+
+// The catalog entry for an agent member (its name is the model id).
+export const modelOf = (m: Pick<Member, 'name'> & { def?: Member['def'] }): AgentModel | undefined =>
+  state.catalog.models.find(x => x.id === (m.def?.modelId ?? m.name));
+
+const RUNTIME_LABEL: Record<string, string> = { 'claude-code': 'Claude Code', codex: 'Codex CLI', 'acp:kiro': 'Kiro CLI' };
+// Which program runs an agent member, for the member list and the @ popup.
+// Members from a definition file show the model they run on instead.
+export function clientOf(m: Pick<Member, 'name' | 'runtime'> & { def?: Member['def'] }): string {
+  if (m.def) return `${m.def.modelId}${m.def.access === 'read' ? ' · 只读' : ''}`;
+  const model = modelOf(m);
+  if (model) return model.client;
+  const r = m.runtime ?? 'claude-code';
+  return RUNTIME_LABEL[r] ?? (r.startsWith('api:') ? 'API' : r);
+}

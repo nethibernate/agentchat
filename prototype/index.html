@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentChat · AI 群聊协作</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <!-- 工作区栏 -->
+  <nav class="ws-rail" id="wsRail"></nav>
+
+  <!-- 群聊列表 -->
+  <aside class="sidebar">
+    <header class="ws-head">
+      <div>
+        <div class="ws-name" id="wsName"></div>
+        <div class="ws-dirs" id="wsDirs"></div>
+      </div>
+      <button class="icon-btn" id="wsSettings" title="工作区设置">⚙</button>
+    </header>
+    <div class="side-actions"><button class="btn primary block" id="newGroupBtn">＋ 新建群聊</button></div>
+    <div class="filter-tabs" id="filterTabs">
+      <button data-f="all" class="on">全部</button>
+      <button data-f="need-user">待介入</button>
+      <button data-f="running">进行中</button>
+      <button data-f="done">已完成</button>
+    </div>
+    <ul class="group-list" id="groupList"></ul>
+    <footer class="me">
+      <span class="avatar" style="background:var(--pri)">我</span>
+      <div><b>你</b><small>群聊创建者 · 最终决策</small></div>
+    </footer>
+  </aside>
+
+  <!-- 聊天区 -->
+  <main class="chat">
+    <header class="chat-head">
+      <div class="title-wrap">
+        <input class="group-title" id="groupTitle" title="点击修改群名">
+        <span class="status-pill" id="groupStatus"></span>
+      </div>
+      <div class="head-right">
+        <button class="perm-btn" id="permBtn" title="群权限档位"></button>
+        <div class="stack" id="memberStack"></div>
+        <button class="icon-btn" id="addMemberBtn" title="拉 AI 入群">＋</button>
+        <div class="bell-wrap">
+          <button class="icon-btn" id="bellBtn" title="通知">🔔<span class="badge" id="bellBadge"></span></button>
+          <div class="notif-panel" id="notifPanel"></div>
+        </div>
+      </div>
+    </header>
+    <div class="owner-bar" id="ownerBar"></div>
+    <section class="messages" id="messages"></section>
+    <footer class="composer">
+      <div class="mention-pop" id="mentionPop"></div>
+      <div class="composer-box">
+        <textarea id="input" rows="2" placeholder="发布需求，或输入 @ 指定群成员…  (Enter 发送，Shift+Enter 换行)"></textarea>
+        <button class="btn primary" id="sendBtn">发送</button>
+      </div>
+      <div class="composer-hint">未指定 @ 时，消息默认交给 <b id="hintOwner"></b>（群主）统筹分派</div>
+    </footer>
+  </main>
+
+  <!-- 右侧面板 -->
+  <aside class="panel">
+    <section>
+      <h4>任务看板 <small>群主维护</small></h4>
+      <ul class="tasks" id="taskList"></ul>
+    </section>
+    <section>
+      <h4>成员 <small id="memberCount"></small></h4>
+      <ul class="members" id="memberList"></ul>
+    </section>
+    <section>
+      <h4>Worktree <small>每个写任务独立分支，群主合并</small></h4>
+      <ul class="worktrees" id="wtList"></ul>
+    </section>
+    <section>
+      <h4>工作目录 <small>本群成员可读写</small></h4>
+      <ul class="dirs" id="dirList"></ul>
+    </section>
+  </aside>
+</div>
+
+<!-- 弹窗 -->
+<div class="modal-mask" id="modalMask">
+  <div class="modal" id="modal"></div>
+</div>
+<div class="toasts" id="toasts"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,175 @@
+import { useRef, useState } from 'react';
+import { MAX_AGENT_ROUNDS, PERMISSION_TIERS } from '@agentchat/shared';
+import { api } from './api.ts';
+import { actions, useStore } from './store.ts';
+import { Chat } from './Chat.tsx';
+import { GroupModal, MembersModal, WorkspaceModal } from './Modals.tsx';
+import { NotificationBell } from './Notifications.tsx';
+import { PermissionModal } from './Permissions.tsx';
+import { AccountModal, TeamModal } from './Team.tsx';
+import { LibraryModal } from './Library.tsx';
+import { ModelsModal } from './Models.tsx';
+import { SettingsModal } from './Settings.tsx';
+import { GroupList } from './GroupList.tsx';
+import { Inbox, useAllItems } from './Attention.tsx';
+import { Avatar, useOutside } from './parts.tsx';
+import { Icon } from './Icon.tsx';
+import { useLayout, useTheme } from './theme/ThemeProvider.tsx';
+
+// The frame: a nav rail (workspaces, the AI member library, models, team,
+// settings, me), the group list, the main area, and an optional status bar.
+
+export function Shell() {
+  const me = useStore(s => s.me)!;
+  const workspaces = useStore(s => s.workspaces);
+  const groups = useStore(s => s.groups);
+  const activeWs = useStore(s => s.activeWs);
+  const activeGroup = useStore(s => s.activeGroup);
+  const inbox = useStore(s => s.inbox);
+  const modal = useStore(s => s.modal);
+  const side = useStore(s => s.side);
+  const layout = useLayout();
+  const { theme } = useTheme();
+  const isOwner = me.role === 'owner';
+  const ws = workspaces.find(w => w.id === activeWs) ?? null;
+  const wsGroups = groups.filter(g => g.workspaceId === activeWs);
+  const close = actions.closeModal;
+
+  const askNotify = () => {
+    if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  };
+
+  return (
+    <div className={`app list-${layout.groupList} head-${layout.groupHeader} ${layout.statusBar ? 'has-status' : ''} ${side?.kind === 'diff' ? 'diff-open' : ''} ${inbox || activeGroup ? 'in-group' : ''}`}
+      data-layout={theme?.id} onClick={askNotify}>
+      <nav className="rail" aria-label="导航">
+        <div className="rail-ws">
+          {workspaces.map(w => {
+            const unread = groups.some(g => g.workspaceId === w.id && (g.unread > 0 || g.state === 'need-user'));
+            return (
+              <button key={w.id} className={`ws-item ${w.id === activeWs ? 'on' : ''}`} title={w.name} onClick={() => actions.selectWs(w.id)}>
+                {w.name.slice(0, 1)}{unread && <span className="dot" />}
+              </button>
+            );
+          })}
+          {isOwner && <button className="ws-item add" title="新建工作区" onClick={() => actions.openModal('ws-new')}><Icon name="plus" /></button>}
+        </div>
+        <div className="rail-tools">
+          {isOwner && ws && <button className="rail-btn" title="AI 成员库：自定义 AI 成员（指令、模型、effort、技能）" onClick={() => actions.openModal('library')}><Icon name="bot" /><span>AI 成员</span></button>}
+          {isOwner && <button className="rail-btn" title="模型标签：能力、价格、速度，群主可用哪些模型，旁听判断用哪个模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>}
+          {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
+          <button className="rail-btn" title="设置：外观主题、账号" onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
+          <MeButton />
+        </div>
+      </nav>
+
+      <aside className="sidebar">
+        <header className="side-head">
+          <button className="ws-switch" title={ws ? `${ws.dirs.length} 个工作目录：\n${ws.dirs.map(d => d.path).join('\n')}` : undefined}
+            onClick={() => isOwner && ws && actions.openModal('ws-edit')}>
+            <span className="ws-mark">{ws?.name.slice(0, 1) ?? 'A'}</span>
+            <span className="ws-text"><b>{ws?.name ?? '没有工作区'}</b><small>{ws ? `${ws.dirs.length} 个工作目录` : isOwner ? '先创建一个工作区' : '等待创建者把你拉进群聊'}</small></span>
+            {isOwner && ws && <Icon name="sliders" />}
+          </button>
+          <NotificationBell />
+        </header>
+        {isOwner && ws && <button className="new-group" onClick={() => actions.openModal('group')}><Icon name="plus" />新建群聊</button>}
+        {ws && <GroupList groups={wsGroups} />}
+        {ws && !wsGroups.length && <div className="empty-note">还没有群聊{isOwner ? '，点上面「新建群聊」开始' : ''}</div>}
+      </aside>
+
+      <div className="mobile-bar">
+        <button onClick={() => actions.selectWs(activeWs ?? '')}><Icon name="left" />群聊</button>
+      </div>
+
+      {inbox ? <Inbox />
+        : activeGroup ? <Chat groupId={activeGroup} />
+        : <main className="chat empty-chat"><div className="empty-note big">{ws ? '选择左侧的群聊开始' : isOwner ? '点左侧 ＋ 创建第一个工作区' : '你还没有加入任何群聊'}</div></main>}
+
+      {layout.statusBar && <StatusBar />}
+
+      {modal === 'ws-new' && <WorkspaceModal onClose={close} />}
+      {modal === 'ws-edit' && ws && <WorkspaceModal workspace={ws} onClose={close} />}
+      {modal === 'group' && ws && <GroupModal workspaceId={ws.id} onClose={close} />}
+      {modal === 'team' && <TeamModal onClose={close} />}
+      {modal === 'account' && <AccountModal onClose={close} />}
+      {modal === 'settings' && <SettingsModal onClose={close} />}
+      {modal === 'members' && activeGroup && <MembersModal groupId={activeGroup} onClose={close} onLibrary={() => actions.openModal('library')} />}
+      {modal === 'library' && ws && <LibraryModal workspaceId={ws.id} onClose={close} />}
+      {modal === 'models' && <ModelsModal onClose={close} />}
+      {modal === 'permissions' && activeGroup && <PermissionModal groupId={activeGroup} onClose={close} />}
+      <Toasts />
+    </div>
+  );
+}
+
+function MeButton() {
+  const me = useStore(s => s.me)!;
+  const online = useStore(s => s.online);
+  const mode = useStore(s => s.colorMode);
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useOutside(box, open, () => setOpen(false));
+  return (
+    <div className="me-wrap" ref={box}>
+      <button className="me-btn" title={`${me.name} · ${me.role === 'owner' ? '创建者' : '成员'} · ${online ? '已连接' : '重新连接中…'}`} onClick={() => setOpen(!open)}>
+        <Avatar m={{ name: me.name, kind: 'human' }} online={online} />
+      </button>
+      {open && (
+        <div className="menu me-menu">
+          <div className="menu-head"><b>{me.name}</b><small>{me.role === 'owner' ? '创建者' : '成员'} · {online ? '已连接' : '重新连接中…'}</small></div>
+          <div className="menu-modes" role="radiogroup" aria-label="颜色模式">
+            {([['system', 'monitor', '跟随系统'], ['light', 'sun', '浅色'], ['dark', 'moon', '深色']] as const).map(([m, icon, label]) => (
+              <button key={m} role="radio" aria-checked={mode === m} className={mode === m ? 'on' : ''} title={label} onClick={() => actions.setColorMode(m).catch(e => alert(e.message))}>
+                <Icon name={icon} /><span>{label}</span>
+              </button>
+            ))}
+          </div>
+          <button onClick={() => { setOpen(false); actions.openModal('settings'); }}><Icon name="palette" />外观与主题</button>
+          <button onClick={() => { setOpen(false); actions.openModal('account'); }}><Icon name="key" />账号与密码</button>
+          <button onClick={async () => { await api('POST', '/api/logout'); location.reload(); }}><Icon name="logout" />退出登录</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// One line at the bottom: connection, the open group's permission, rounds,
+// spend, how many AIs are working, how many things wait for me.
+function StatusBar() {
+  const online = useStore(s => s.online);
+  const g = useStore(s => s.groups.find(x => x.id === s.activeGroup));
+  const groups = useStore(s => s.groups);
+  const items = useAllItems();
+  const working = groups.reduce((n, x) => n + x.members.filter(m => m.state === 'busy').length, 0);
+  const filled = g && g.budgetUsd > 0 ? Math.min(10, Math.round((g.spentUsd / g.budgetUsd) * 10)) : 0;
+  return (
+    <footer className="statusbar">
+      <span className={online ? 'on' : 'off'}><i className="lamp" />{online ? '已连接' : '重新连接中…'}</span>
+      {g && <button onClick={() => actions.openModal('permissions')}><Icon name="shield" />权限 {PERMISSION_TIERS[g.permission].label}</button>}
+      <span className="grow" />
+      {g && <span title="没有人类发言时 AI 连续的轮次">轮次 {Math.min(g.rounds, MAX_AGENT_ROUNDS)}/{MAX_AGENT_ROUNDS}</span>}
+      {g && (
+        <button title="本群花费 / 预算" onClick={() => actions.openModal('budget')}>
+          ${g.spentUsd.toFixed(2)} / {g.budgetUsd > 0 ? `$${g.budgetUsd}` : '不限'}
+          {g.budgetUsd > 0 && <span className="budget-cells">{Array.from({ length: 10 }, (_, i) => <i key={i} className={i < filled ? 'f' : ''} />)}</span>}
+        </button>
+      )}
+      {working > 0 && <span><span className="spin" />{working} 运行中</span>}
+      {items.length > 0 && <button className="attn" onClick={() => actions.openInbox()}><Icon name="alert" />{items.length} 等你处理</button>}
+    </footer>
+  );
+}
+
+function Toasts() {
+  const toasts = useStore(s => s.toasts);
+  return (
+    <div className="toasts" aria-live="polite">
+      {toasts.map(t => (
+        <div key={t.id} className={`toast ${t.kind}`} onClick={() => { actions.dismiss(t.id); actions.openGroup(t.groupId); }}>
+          <b>{t.title}</b><span>{t.body.split('\n')[0]!.slice(0, 80)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}

@@ -1,0 +1,868 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
+import type { DB } from './db.ts';
+import { tx } from './db.ts';
+import type {
+  AppNotification, Approval, AuditDecision, AuditEntry, Decision, Group, GroupState, Member, Message, MessageMeta, NotificationKind,
+  PendingQuestion, PermissionTier, Question, Task, Workspace, WorkspaceDir, WorktreeInfo,
+} from '@agentchat/shared';
+import { AUTO_AVATARS, mentionsAll, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+
+export class HttpError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+type Row = Record<string, unknown>;
+
+const toMessage = (r: Row): Message => ({
+  id: Number(r.id),
+  groupId: String(r.group_id),
+  senderId: (r.sender_id as string | null) ?? null,
+  kind: r.kind as Message['kind'],
+  body: String(r.body),
+  mentions: JSON.parse(String(r.mentions)) as string[],
+  status: (r.status as Message['status']) ?? 'done',
+  meta: JSON.parse(String(r.meta ?? '{}')) as MessageMeta,
+  createdAt: Number(r.created_at),
+});
+
+const MEMBER_COLS = 'id, kind, user_id, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, avatar';
+
+// Approval requests are stored as messages but are not part of the chat: the
+// message list, unread counts and what AI members read leave them out.
+const CHAT = "json_extract(meta, '$.approval') IS NULL";
+
+// What a member remembers of its definition file, so it keeps working (and
+// shows what it is) when the file is missing or broken.
+export interface DefSnapshot {
+  scope: DefScope | 'group';   // group: created by the owner here, not saved to a file
+  name: string;
+  description: string;
+  access: Access;
+  avatar: string;
+  instructions: string;
+  skills: string[];
+  model: string;       // catalog id
+  effort: string;
+}
+
+const snapshotOf = (r: Row): DefSnapshot | null => {
+  if (!r.def_id || !r.def_snapshot) return null;
+  try { return JSON.parse(String(r.def_snapshot)) as DefSnapshot; } catch { return null; }
+};
+
+const toMember = (r: Row): Member => {
+  const snap = snapshotOf(r);
+  return {
+    id: String(r.id),
+    kind: r.kind as Member['kind'],
+    userId: (r.user_id as string | null) ?? null,
+    name: String(r.name),
+    model: (r.model as string | null) ?? null,
+    runtime: (r.runtime as Member['runtime']) ?? null,
+    effort: (r.effort as string | null) ?? null,
+    state: (r.state as Member['state']) ?? 'idle',
+    def: snap ? { id: String(r.def_id), scope: snap.scope, modelId: snap.model, description: snap.description, access: snap.access, avatar: snap.avatar } : null,
+    context: r.context ? (JSON.parse(String(r.context)) as ContextUse) : null,
+    duty: String(r.duty ?? ''),
+    // The definition's own avatar wins; otherwise the face it was given on joining.
+    avatar: r.kind === 'agent' ? snap?.avatar || String(r.avatar ?? '') : '',
+  };
+};
+
+const nameHash = (s: string) => [...s].reduce((n, c) => (n * 31 + c.codePointAt(0)!) >>> 0, 7);
+
+// Agent-internal fields the client never sees.
+export interface AgentRow extends Member {
+  groupId: string;
+  sessionId: string | null;
+  lastSeenId: number;
+  defId: string | null;
+  snapshot: DefSnapshot | null;
+  effortSet: boolean;      // the group chose this effort; it overrides the definition's
+  toolsRev: number;        // group tools revision its session started with (see TOOLS_REV)
+}
+
+const toNotification = (r: Row): AppNotification => ({
+  id: Number(r.id), groupId: String(r.group_id), messageId: Number(r.message_id), kind: r.kind as NotificationKind,
+  title: String(r.title), body: String(r.body), read: Number(r.read) === 1, createdAt: Number(r.created_at),
+});
+
+const toWorktree = (r: Row): WorktreeInfo => ({
+  memberId: String(r.member_id), repo: String(r.repo), path: String(r.path), branch: String(r.branch),
+  state: r.state as WorktreeInfo['state'], note: String(r.note),
+  lastMergeSha: (r.last_merge_sha as string | null) ?? null, lastMergeAt: r.last_merge_at == null ? null : Number(r.last_merge_at),
+  lastMergeFiles: Number(r.last_merge_files),
+});
+
+// A workspace dir must be an absolute path to an existing directory.
+export function checkDir(raw: string): WorkspaceDir {
+  const p = raw.trim();
+  if (!isAbsolute(p)) throw new HttpError(400, `不是绝对路径：${p}`);
+  const abs = resolve(p);
+  if (!existsSync(abs) || !statSync(abs).isDirectory()) throw new HttpError(400, `目录不存在：${abs}`);
+  return { path: abs, isGitRepo: existsSync(join(abs, '.git')) };
+}
+
+export class Store {
+  constructor(private db: DB) {
+    this.giveFaces();
+  }
+
+  // A library face for an AI member that has none: the first one, starting from a
+  // place picked by its name, that no other AI in the group shows. Repeats only
+  // when the group already uses every face.
+  private pickAvatar(groupId: string, name: string, taken: Set<string>): string {
+    const start = nameHash(name) % AUTO_AVATARS.length;
+    for (let i = 0; i < AUTO_AVATARS.length; i++) {
+      const id = AUTO_AVATARS[(start + i) % AUTO_AVATARS.length]!;
+      if (!taken.has(id)) return id;
+    }
+    return AUTO_AVATARS[start]!;
+  }
+
+  // AI members from before faces existed (or whose definition names none) get one, once.
+  private giveFaces(): void {
+    const rows = this.db.prepare(`SELECT ${MEMBER_COLS}, group_id FROM members WHERE kind = 'agent' ORDER BY rowid`).all() as Row[];
+    const byGroup = new Map<string, Row[]>();
+    for (const r of rows) byGroup.set(String(r.group_id), [...(byGroup.get(String(r.group_id)) ?? []), r]);
+    const set = this.db.prepare('UPDATE members SET avatar = ? WHERE id = ?');
+    for (const [groupId, members] of byGroup) {
+      const taken = new Set(members.map(r => toMember(r).avatar).filter(Boolean));
+      for (const r of members) {
+        if (toMember(r).avatar) continue;
+        const id = this.pickAvatar(groupId, String(r.name), taken);
+        taken.add(id);
+        set.run(id, String(r.id));
+      }
+    }
+  }
+
+  // ---- workspaces ----
+  listWorkspaces(): Workspace[] {
+    const rows = this.db.prepare('SELECT id, name, created_at FROM workspaces ORDER BY created_at').all() as Row[];
+    return rows.map(r => this.workspaceFromRow(r));
+  }
+
+  getWorkspace(id: string): Workspace {
+    const r = this.db.prepare('SELECT id, name, created_at FROM workspaces WHERE id = ?').get(id) as Row | undefined;
+    if (!r) throw new HttpError(404, '工作区不存在');
+    return this.workspaceFromRow(r);
+  }
+
+  private workspaceFromRow(r: Row): Workspace {
+    const dirs = this.db.prepare('SELECT path, is_git_repo FROM workspace_dirs WHERE workspace_id = ? ORDER BY position')
+      .all(String(r.id)) as Row[];
+    return {
+      id: String(r.id), name: String(r.name), createdAt: Number(r.created_at),
+      dirs: dirs.map(d => ({ path: String(d.path), isGitRepo: Number(d.is_git_repo) === 1 })),
+    };
+  }
+
+  saveWorkspace(input: { id?: string; name: string; dirs: string[] }, userId: string): Workspace {
+    const dirs = input.dirs.map(checkDir);
+    if (!dirs.length) throw new HttpError(400, '至少需要一个工作目录');
+    if (new Set(dirs.map(d => d.path.toLowerCase())).size !== dirs.length) throw new HttpError(400, '工作目录重复');
+    const id = input.id ?? randomUUID();
+    tx(this.db, () => {
+      if (input.id) {
+        this.getWorkspace(input.id);
+        this.db.prepare('UPDATE workspaces SET name = ? WHERE id = ?').run(input.name, id);
+        this.db.prepare('DELETE FROM workspace_dirs WHERE workspace_id = ?').run(id);
+      } else {
+        this.db.prepare('INSERT INTO workspaces (id, name, created_by, created_at) VALUES (?, ?, ?, ?)')
+          .run(id, input.name, userId, Date.now());
+      }
+      const ins = this.db.prepare('INSERT INTO workspace_dirs (workspace_id, path, is_git_repo, position) VALUES (?, ?, ?, ?)');
+      dirs.forEach((d, i) => ins.run(id, d.path, d.isGitRepo ? 1 : 0, i));
+    });
+    return this.getWorkspace(id);
+  }
+
+  // ---- groups ----
+  members(groupId: string): Member[] {
+    return (this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? ORDER BY rowid`).all(groupId) as Row[])
+      .map(toMember);
+  }
+
+  memberForUser(groupId: string, userId: string): Member | null {
+    const r = this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? AND user_id = ?`)
+      .get(groupId, userId) as Row | undefined;
+    return r ? toMember(r) : null;
+  }
+
+  getMember(groupId: string, memberId: string): Member {
+    const r = this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? AND id = ?`).get(groupId, memberId) as Row | undefined;
+    if (!r) throw new HttpError(404, '成员不存在');
+    return toMember(r);
+  }
+
+  // Unread count is relative to the viewing user.
+  getGroup(id: string, viewerId: string): Group {
+    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
+    if (!r) throw new HttpError(404, '群聊不存在');
+    const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
+    const me = this.db.prepare('SELECT id, last_read_id FROM members WHERE group_id = ? AND user_id = ?').get(id, viewerId) as Row | undefined;
+    const unread = me
+      ? Number((this.db.prepare(`SELECT COUNT(*) c FROM messages WHERE group_id = ? AND id > ? AND status != 'streaming' AND ${CHAT} AND (sender_id IS NULL OR sender_id != ?)`)
+          .get(id, Number(me.last_read_id), String(me.id)) as Row).c)
+      : 0;
+    const members = this.members(id);
+    return {
+      id: String(r.id), workspaceId: String(r.workspace_id), name: String(r.name), goal: String(r.goal ?? ''), decisions: this.decisions(id),
+      state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
+      ownerId: (r.owner_member_id as string | null) ?? null,
+      members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id),
+      permission: (r.permission as PermissionTier) ?? 'default', rules: this.listRules(id),
+      budgetUsd: Number(r.budget_usd), spentUsd: this.groupSpent(id), turnBudgetUsd: Number(r.turn_budget_usd), rounds: Number(r.agent_rounds),
+      ownerInvite: r.owner_invite as OwnerPolicy, ownerCreate: r.owner_create as OwnerPolicy, listen: Number(r.listen) === 1,
+      approvals: this.pendingApprovalsIn(id).map(m => ({ ...m.meta.approval!, createdAt: m.createdAt })),
+      questions: this.pendingQuestionsIn(id), queued: this.queuedIn(id),
+      lastMessage: last ? toMessage(last) : null, unread,
+    };
+  }
+
+  // AI members queued to run again (the runner keeps that, in memory).
+  queuedIn: (groupId: string) => string[] = () => [];
+
+  // 1. an approval is pending → need-user   2. the owner marked it done → done
+  // 3. an agent is working → running        4. an AI asked a person → need-user
+  private liveState(groupId: string, members: Member[], stored: GroupState): GroupState {
+    const pending = this.db.prepare(
+      `SELECT 1 FROM messages WHERE group_id = ? AND json_extract(meta, '$.approval.state') = 'pending' LIMIT 1`,
+    ).get(groupId);
+    if (pending) return 'need-user';
+    if (stored === 'done') return 'done';
+    if (members.some(m => m.state === 'busy')) return 'running';
+    if (this.waitingOnHuman(groupId, members)) return 'need-user';
+    return 'idle';
+  }
+
+  // The first message since the last thing a person said in which an AI or the
+  // system @-mentioned a person (approval cards are tracked separately).
+  waitingOnHuman(groupId: string, members = this.members(groupId)): { messageId: number; at: number; humanIds: string[] } | null {
+    const humans = new Set(members.filter(m => m.kind === 'human').map(m => m.id));
+    const lastHuman = this.lastHumanMessageId(groupId);
+    const rows = this.db.prepare(
+      `SELECT * FROM messages WHERE group_id = ? AND id > ? AND status = 'done' AND mentions != '[]'
+       AND json_extract(meta, '$.approval') IS NULL ORDER BY id LIMIT 200`,
+    ).all(groupId, lastHuman) as Row[];
+    for (const r of rows) {
+      const m = toMessage(r);
+      const humanIds = m.mentions.filter(id => humans.has(id));
+      if (humanIds.length) return { messageId: m.id, at: Number(r.updated_at ?? r.created_at), humanIds };
+    }
+    return null;
+  }
+
+  allGroupIds(): string[] {
+    return (this.db.prepare('SELECT id FROM groups').all() as Row[]).map(r => String(r.id));
+  }
+
+  setStoredState(groupId: string, state: GroupState): void {
+    this.db.prepare('UPDATE groups SET state = ? WHERE id = ?').run(state, groupId);
+  }
+
+  storedState(groupId: string): GroupState {
+    return (this.db.prepare('SELECT state FROM groups WHERE id = ?').get(groupId) as Row | undefined)?.state as GroupState ?? 'idle';
+  }
+
+  groupSpent(groupId: string): number {
+    const r = this.db.prepare(`SELECT COALESCE(SUM(json_extract(meta, '$.costUsd')), 0) AS s FROM messages WHERE group_id = ?`).get(groupId) as Row;
+    const u = this.db.prepare('SELECT unlisted_spent_usd AS s FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    return Number(r.s) + Number(u?.s ?? 0);
+  }
+
+  // Spend that no message shows: listening triage, and owner replies that passed.
+  addUnlistedSpend(groupId: string, usd: number): void {
+    if (!(usd > 0)) return;
+    this.db.prepare('UPDATE groups SET unlisted_spent_usd = unlisted_spent_usd + ? WHERE id = ?').run(usd, groupId);
+  }
+
+  // People who created the app and belong to this group: they approve and accept.
+  creatorMembers(groupId: string): Member[] {
+    return (this.db.prepare(
+      `SELECT ${MEMBER_COLS.split(', ').map(c => 'm.' + c).join(', ')} FROM members m JOIN users u ON u.id = m.user_id
+       WHERE m.group_id = ? AND u.role = 'owner'`,
+    ).all(groupId) as Row[]).map(toMember);
+  }
+
+  // ---- owner & budget ----
+  owner(groupId: string): Member | null {
+    const id = (this.db.prepare('SELECT owner_member_id AS id FROM groups WHERE id = ?').get(groupId) as Row | undefined)?.id;
+    return id ? this.getMember(groupId, String(id)) : null;
+  }
+
+  setOwner(groupId: string, memberId: string, actor: Member): Message {
+    const m = this.getMember(groupId, memberId);
+    if (m.kind !== 'agent') throw new HttpError(400, '群主必须是 AI 成员');
+    this.db.prepare('UPDATE groups SET owner_member_id = ? WHERE id = ?').run(memberId, groupId);
+    return this.systemMessage(groupId, actor, `${actor.name} 将 ${m.name} 设为群主`);
+  }
+
+  // What a member is responsible for here; shown in every roster. No notice: the member list shows it.
+  setDuty(groupId: string, memberId: string, duty: string): void {
+    this.getMember(groupId, memberId);
+    this.db.prepare('UPDATE members SET duty = ? WHERE group_id = ? AND id = ?').run(duty, groupId, memberId);
+  }
+
+  setBudget(groupId: string, usd: number, actor: Member): Message {
+    this.db.prepare('UPDATE groups SET budget_usd = ? WHERE id = ?').run(usd, groupId);
+    return this.systemMessage(groupId, actor, usd > 0 ? `${actor.name} 将本群预算设为 $${usd}` : `${actor.name} 取消了本群的预算上限`);
+  }
+
+  // No notice: it changes nothing the AI members need to know about.
+  setTurnBudget(groupId: string, usd: number): void {
+    this.db.prepare('UPDATE groups SET turn_budget_usd = ? WHERE id = ?').run(usd, groupId);
+  }
+
+  // ---- permissions ----
+  permission(groupId: string): PermissionTier {
+    return ((this.db.prepare('SELECT permission FROM groups WHERE id = ?').get(groupId) as Row | undefined)?.permission as PermissionTier) ?? 'default';
+  }
+
+  setPermission(groupId: string, tier: PermissionTier, actor: Member): Message {
+    this.db.prepare('UPDATE groups SET permission = ? WHERE id = ?').run(tier, groupId);
+    return this.systemMessage(groupId, actor, `${actor.name} 将本群权限设为「${PERMISSION_TIERS[tier].label}」`);
+  }
+
+  // What the owner may do on its own; reported in the chat like the permission tier.
+  setOwnerPowers(groupId: string, p: { ownerInvite?: OwnerPolicy; ownerCreate?: OwnerPolicy; listen?: boolean }, actor: Member): Message[] {
+    const label: Record<OwnerPolicy, string> = { allow: '允许', approve: '需要批准', deny: '不允许' };
+    const out: Message[] = [];
+    const g = this.getGroup(groupId, '');
+    if (p.ownerInvite && p.ownerInvite !== g.ownerInvite) {
+      this.db.prepare('UPDATE groups SET owner_invite = ? WHERE id = ?').run(p.ownerInvite, groupId);
+      out.push(this.systemMessage(groupId, actor, `${actor.name} 将「群主拉入 AI 成员」设为${label[p.ownerInvite]}`));
+    }
+    if (p.ownerCreate && p.ownerCreate !== g.ownerCreate) {
+      this.db.prepare('UPDATE groups SET owner_create = ? WHERE id = ?').run(p.ownerCreate, groupId);
+      out.push(this.systemMessage(groupId, actor, `${actor.name} 将「群主创建 AI 成员」设为${label[p.ownerCreate]}`));
+    }
+    if (p.listen !== undefined && p.listen !== g.listen) {
+      this.db.prepare('UPDATE groups SET listen = ? WHERE id = ?').run(p.listen ? 1 : 0, groupId);
+      out.push(this.systemMessage(groupId, actor, `${actor.name} ${p.listen ? '打开' : '关闭'}了群主旁听`));
+    }
+    return out;
+  }
+
+  setContext(memberId: string, c: ContextUse | null): void {
+    this.db.prepare('UPDATE members SET context = ? WHERE id = ?').run(c ? JSON.stringify(c) : null, memberId);
+  }
+
+  // A member created by the owner was saved to a file: from now on it follows the file.
+  linkDefinition(memberId: string, defId: string, snapshot: DefSnapshot): void {
+    this.db.prepare('UPDATE members SET def_id = ?, def_snapshot = ? WHERE id = ?').run(defId, JSON.stringify(snapshot), memberId);
+  }
+
+  listRules(groupId: string): string[] {
+    return (this.db.prepare('SELECT rule FROM group_rules WHERE group_id = ? ORDER BY created_at').all(groupId) as Row[]).map(r => String(r.rule));
+  }
+
+  addRule(groupId: string, rule: string, actor: Member): Message | null {
+    const res = this.db.prepare('INSERT OR IGNORE INTO group_rules (group_id, rule, created_by, created_at) VALUES (?, ?, ?, ?)')
+      .run(groupId, rule, actor.name, Date.now());
+    return res.changes ? this.systemMessage(groupId, actor, `${actor.name} 设置本群始终允许「${rule}」`) : null;
+  }
+
+  removeRule(groupId: string, rule: string, actor: Member): Message | null {
+    const res = this.db.prepare('DELETE FROM group_rules WHERE group_id = ? AND rule = ?').run(groupId, rule);
+    return res.changes ? this.systemMessage(groupId, actor, `${actor.name} 取消了本群对「${rule}」的始终允许`) : null;
+  }
+
+  audit(groupId: string, e: Omit<AuditEntry, 'id' | 'createdAt'>): number {
+    const r = this.db.prepare(
+      `INSERT INTO audit (group_id, member_id, tool, detail, level, reason, decision, decided_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    ).get(groupId, e.memberId, e.tool, e.detail.slice(0, 2000), e.level, e.reason, e.decision, e.decidedBy, Date.now()) as Row;
+    return Number(r.id);
+  }
+
+  settleAudit(id: number, decision: AuditDecision, decidedBy: string | null): void {
+    this.db.prepare('UPDATE audit SET decision = ?, decided_by = ? WHERE id = ?').run(decision, decidedBy, id);
+  }
+
+  listAudit(groupId: string, limit = 100): AuditEntry[] {
+    return (this.db.prepare('SELECT * FROM audit WHERE group_id = ? ORDER BY id DESC LIMIT ?').all(groupId, limit) as Row[]).map(r => ({
+      id: Number(r.id), memberId: (r.member_id as string | null) ?? null, tool: String(r.tool), detail: String(r.detail),
+      level: String(r.level), reason: String(r.reason), decision: r.decision as AuditDecision,
+      decidedBy: (r.decided_by as string | null) ?? null, createdAt: Number(r.created_at),
+    }));
+  }
+
+  // Every approval in a group, oldest first (pending and decided), for the approvals panel.
+  listApprovals(groupId: string, limit = 200): Approval[] {
+    return (this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND json_extract(meta, '$.approval') IS NOT NULL ORDER BY id DESC LIMIT ?`).all(groupId, limit) as Row[])
+      .map(toMessage).reverse().map(m => ({ ...m.meta.approval!, createdAt: m.createdAt }));
+  }
+
+  pendingApprovalsIn(groupId: string): Message[] {
+    return (this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND json_extract(meta, '$.approval.state') = 'pending'`).all(groupId) as Row[]).map(toMessage);
+  }
+
+  // ---- notifications ----
+  // One notification per person @-mentioned in a finished message (never for
+  // the person who wrote it). Safe to call repeatedly for the same message.
+  notifyFromMessage(msg: Message): { userId: string; notification: AppNotification }[] {
+    if (msg.status !== 'done' || !msg.mentions.length) return [];
+    const members = this.members(msg.groupId);
+    const sender = members.find(m => m.id === msg.senderId);
+    const group = this.db.prepare('SELECT name FROM groups WHERE id = ?').get(msg.groupId) as Row | undefined;
+    const gname = String(group?.name ?? '');
+    const a = msg.meta.approval;
+    const kind: NotificationKind = a ? 'approval' : msg.body.startsWith('✅') ? 'done' : msg.body.startsWith('⏸') ? 'paused'
+      : /^[⚠⏳]/u.test(msg.body) ? 'alert' : msg.body.startsWith('⏰') ? 'reminder' : 'mention';
+    const agentName = a ? members.find(m => m.id === a.memberId)?.name ?? 'AI' : '';
+    const title = {
+      approval: a?.kind === 'member' ? `👑 ${gname}：群主 ${agentName} 想${a.tool}` : `🛡 ${gname}：${agentName} 请求执行 ${a?.tool ?? ''}`,
+      done: `✅ ${gname} 已完成，请验收`,
+      paused: `⏸ ${gname} 已暂停`,
+      alert: `⚠ ${gname} 需要你处理`,
+      reminder: `⏰ ${gname} 还在等你回复`,
+      mention: `${gname} · ${sender?.name ?? '系统'} @了你`,
+    }[kind];
+    const body = (a ? `${a.reason ? a.reason + '：' : ''}${a.detail}` : msg.body).replace(/\s+/g, ' ').slice(0, 200);
+    const out: { userId: string; notification: AppNotification }[] = [];
+    for (const m of members) {
+      if (m.kind !== 'human' || !m.userId || !msg.mentions.includes(m.id) || m.userId === sender?.userId) continue;
+      const r = this.db.prepare(
+        `INSERT OR IGNORE INTO notifications (user_id, group_id, message_id, kind, title, body, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      ).get(m.userId, msg.groupId, msg.id, kind, title, body, Date.now()) as Row | undefined;
+      if (r) out.push({ userId: m.userId, notification: toNotification(r) });
+    }
+    return out;
+  }
+
+  listNotifications(userId: string, limit = 50): { notifications: AppNotification[]; unread: number } {
+    const rows = this.db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT ?').all(userId, limit) as Row[];
+    return { notifications: rows.map(toNotification), unread: this.unreadNotifications(userId) };
+  }
+
+  unreadNotifications(userId: string): number {
+    return Number((this.db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read = 0').get(userId) as Row).n);
+  }
+
+  // Mark notifications read; returns the affected ids per user.
+  markNotificationsRead(where: { userId?: string; ids?: number[]; groupId?: string; upToMessageId?: number; messageId?: number }): Map<string, number[]> {
+    const cond: string[] = ['read = 0'];
+    const args: (string | number)[] = [];
+    if (where.userId) { cond.push('user_id = ?'); args.push(where.userId); }
+    if (where.ids) {
+      if (!where.ids.length) return new Map();
+      cond.push(`id IN (${where.ids.map(() => '?').join(',')})`); args.push(...where.ids);
+    }
+    if (where.groupId) { cond.push('group_id = ?'); args.push(where.groupId); }
+    if (where.upToMessageId !== undefined) { cond.push('message_id <= ?'); args.push(where.upToMessageId); }
+    if (where.messageId !== undefined) { cond.push('message_id = ?'); args.push(where.messageId); }
+    const rows = this.db.prepare(`UPDATE notifications SET read = 1 WHERE ${cond.join(' AND ')} RETURNING id, user_id`).all(...args) as Row[];
+    const byUser = new Map<string, number[]>();
+    for (const r of rows) byUser.set(String(r.user_id), [...(byUser.get(String(r.user_id)) ?? []), Number(r.id)]);
+    return byUser;
+  }
+
+  // ---- worktrees ----
+  listWorktrees(groupId: string): WorktreeInfo[] {
+    return (this.db.prepare('SELECT * FROM worktrees WHERE group_id = ? ORDER BY rowid').all(groupId) as Row[]).map(toWorktree);
+  }
+
+  getWorktree(memberId: string, repo: string): (WorktreeInfo & { conflictFiles: string[] }) | null {
+    const r = this.db.prepare('SELECT * FROM worktrees WHERE member_id = ? AND repo = ?').get(memberId, repo) as Row | undefined;
+    return r ? { ...toWorktree(r), conflictFiles: JSON.parse(String(r.conflict_files)) as string[] } : null;
+  }
+
+  // Insert or update; fields not given keep their stored value.
+  saveWorktree(w: Pick<WorktreeInfo, 'memberId' | 'repo' | 'path' | 'branch'> & { groupId: string } & Partial<WorktreeInfo> & { conflictFiles?: string[] }): void {
+    const cur = this.getWorktree(w.memberId, w.repo);
+    const v = {
+      state: w.state ?? cur?.state ?? 'clean', note: w.note ?? cur?.note ?? '',
+      conflictFiles: w.conflictFiles ?? cur?.conflictFiles ?? [],
+      lastMergeSha: w.lastMergeSha !== undefined ? w.lastMergeSha : cur?.lastMergeSha ?? null,
+      lastMergeAt: w.lastMergeAt !== undefined ? w.lastMergeAt : cur?.lastMergeAt ?? null,
+      lastMergeFiles: w.lastMergeFiles ?? cur?.lastMergeFiles ?? 0,
+    };
+    this.db.prepare(
+      `INSERT INTO worktrees (member_id, group_id, repo, path, branch, state, note, conflict_files, last_merge_sha, last_merge_at, last_merge_files)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (member_id, repo) DO UPDATE SET path = excluded.path, branch = excluded.branch, state = excluded.state,
+         note = excluded.note, conflict_files = excluded.conflict_files, last_merge_sha = excluded.last_merge_sha,
+         last_merge_at = excluded.last_merge_at, last_merge_files = excluded.last_merge_files`,
+    ).run(w.memberId, w.groupId, w.repo, w.path, w.branch, v.state, v.note, JSON.stringify(v.conflictFiles),
+      v.lastMergeSha, v.lastMergeAt, v.lastMergeFiles);
+  }
+
+  // ---- tasks ----
+  listTasks(groupId: string): Task[] {
+    return (this.db.prepare('SELECT * FROM tasks WHERE group_id = ? ORDER BY seq').all(groupId) as Row[]).map(r => ({
+      id: Number(r.seq), title: String(r.title), assigneeId: (r.assignee_id as string | null) ?? null,
+      mode: r.mode as Task['mode'], status: r.status as Task['status'], note: String(r.note),
+      detail: String(r.detail ?? ''), files: JSON.parse(String(r.files ?? '[]')) as string[], updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  getTask(groupId: string, seq: number): Task {
+    const t = this.listTasks(groupId).find(x => x.id === seq);
+    if (!t) throw new HttpError(404, `任务 #${seq} 不存在`);
+    return t;
+  }
+
+  createTasks(groupId: string, tasks: { title: string; assigneeId: string | null; mode: Task['mode']; detail?: string; files?: string[] }[]): Task[] {
+    return tx(this.db, () => {
+      let seq = Number((this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM tasks WHERE group_id = ?').get(groupId) as Row).n);
+      const now = Date.now();
+      const ins = this.db.prepare(
+        'INSERT INTO tasks (group_id, seq, title, assignee_id, mode, detail, files, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      const created = tasks.map(t => { seq++; ins.run(groupId, seq, t.title, t.assigneeId, t.mode, t.detail ?? '', JSON.stringify(t.files ?? []), now, now); return seq; });
+      return this.listTasks(groupId).filter(t => created.includes(t.id));
+    });
+  }
+
+  updateTask(groupId: string, seq: number, patch: Partial<Pick<Task, 'status' | 'assigneeId' | 'note' | 'title' | 'detail' | 'files'>>): Task {
+    const t = this.getTask(groupId, seq);
+    const next = { ...t, ...patch };
+    this.db.prepare('UPDATE tasks SET title = ?, assignee_id = ?, status = ?, note = ?, detail = ?, files = ?, updated_at = ? WHERE group_id = ? AND seq = ?')
+      .run(next.title, next.assigneeId, next.status, next.note, next.detail, JSON.stringify(next.files), Date.now(), groupId, seq);
+    return this.getTask(groupId, seq);
+  }
+
+  // Groups the user belongs to, newest activity first.
+  listGroups(viewerId: string): Group[] {
+    const ids = this.db.prepare(
+      `SELECT g.id FROM groups g JOIN members m ON m.group_id = g.id AND m.user_id = ?
+       ORDER BY COALESCE((SELECT MAX(COALESCE(updated_at, created_at)) FROM messages WHERE group_id = g.id), g.created_at) DESC`,
+    ).all(viewerId) as Row[];
+    return ids.map(r => this.getGroup(String(r.id), viewerId));
+  }
+
+  createGroup(workspaceId: string, name: string, creator: { id: string; name: string }, permission: PermissionTier = 'default'): string {
+    this.getWorkspace(workspaceId);
+    const id = randomUUID();
+    tx(this.db, () => {
+      this.db.prepare('INSERT INTO groups (id, workspace_id, name, permission, created_at) VALUES (?, ?, ?, ?, ?)').run(id, workspaceId, name, permission, Date.now());
+      const m = this.insertHuman(id, creator);
+      this.systemMessage(id, m, `${creator.name} 创建了群聊`);
+    });
+    return id;
+  }
+
+  renameGroup(id: string, name: string, actor: Member): Message {
+    const res = this.db.prepare('UPDATE groups SET name = ? WHERE id = ?').run(name, id);
+    if (res.changes === 0) throw new HttpError(404, '群聊不存在');
+    return this.systemMessage(id, actor, `${actor.name} 将群名修改为「${name}」`);
+  }
+
+  // A system notice caused by `actor`: it is never unread for the actor.
+  private systemMessage(groupId: string, actor: Member, body: string): Message {
+    const msg = this.insertMessage(groupId, null, 'system', body, []);
+    this.markRead(groupId, actor.id, msg.id);
+    return msg;
+  }
+
+  // New members start "caught up": history from before they joined is not unread.
+  private insertHuman(groupId: string, user: { id: string; name: string }): Member {
+    const id = randomUUID();
+    const last = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE group_id = ?').get(groupId) as Row;
+    this.db.prepare('INSERT INTO members (id, group_id, kind, user_id, name, last_read_id) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, groupId, 'human', user.id, user.name, Number(last.m));
+    return this.getMember(groupId, id);
+  }
+
+  addHumans(groupId: string, users: { id: string; name: string }[], actor: Member): Message[] {
+    return tx(this.db, () => users.filter(u => !this.memberForUser(groupId, u.id)).map(u => {
+      this.insertHuman(groupId, u);
+      return this.systemMessage(groupId, actor, `${actor.name} 邀请 ${u.name} 加入了群聊`);
+    }));
+  }
+
+  // ---- agents ----
+  // A new agent starts with last_seen_id = 0, so its first turn sees the history.
+  // `picks` are already resolved against the model catalog.
+  // A pick is a bare model (member named after it) or a definition file
+  // (member named as the file says).
+  // quiet: the caller posts its own notice (the owner pulling someone in).
+  addAgents(groupId: string, picks: { model: AgentModel; effort?: string; def?: { id: string; snapshot: DefSnapshot } }[], actor: Member, quiet = false): Message[] {
+    const existing = new Set(this.members(groupId).map(m => m.name));
+    return tx(this.db, () => picks.filter(p => !existing.has(p.def?.snapshot.name ?? p.model.id)).map(p => {
+      const model = p.model;
+      const name = p.def?.snapshot.name ?? model.id;
+      const effort = model.efforts.length ? p.effort || p.def?.snapshot.effort || model.defaultEffort : '';
+      if (model.efforts.length && !model.efforts.includes(effort)) throw new HttpError(400, `${model.id} 不支持 effort ${effort}`);
+      // A face of its own unless its definition names one; read inside the loop so several new members differ.
+      const avatar = p.def?.snapshot.avatar ? '' : this.pickAvatar(groupId, name, new Set(this.members(groupId).map(m => m.avatar).filter(Boolean)));
+      this.db.prepare('INSERT INTO members (id, group_id, kind, name, model, runtime, effort, def_id, def_snapshot, effort_set, avatar) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(randomUUID(), groupId, 'agent', name, model.model, model.runtime, effort, p.def?.id ?? null,
+          p.def ? JSON.stringify(p.def.snapshot) : null, p.def && p.effort ? 1 : 0, avatar);
+      const how = p.def ? `（${model.id}${effort ? ' · ' + effort : ''}）` : '';
+      return quiet ? [] : [this.systemMessage(groupId, actor, `${actor.name} 邀请 ${name}${how} 加入了群聊`)];
+    }).flat().concat(this.ensureOwner(groupId, actor)));
+  }
+
+  // The definition file was read again for a turn: remember it, and run what it says.
+  updateAgentDef(memberId: string, snapshot: DefSnapshot, model: AgentModel, effort: string): void {
+    this.db.prepare(`UPDATE members SET def_snapshot = ?, model = ?, runtime = ?, effort = CASE WHEN effort_set = 1 THEN effort ELSE ? END WHERE id = ?`)
+      .run(JSON.stringify(snapshot), model.model, model.runtime, effort, memberId);
+  }
+
+  // A group with agents always has an owner: the first agent, unless chosen.
+  private ensureOwner(groupId: string, actor: Member): Message[] {
+    if (this.owner(groupId)) return [];
+    const first = this.members(groupId).find(m => m.kind === 'agent');
+    if (!first) return [];
+    this.db.prepare('UPDATE groups SET owner_member_id = ? WHERE id = ?').run(first.id, groupId);
+    return [this.systemMessage(groupId, actor, `${first.name} 成为群主，负责统筹本群需求`)];
+  }
+
+  setEffort(groupId: string, memberId: string, effort: string, actor: Member, model?: AgentModel): Message {
+    const m = this.getMember(groupId, memberId);
+    if (m.kind !== 'agent') model = undefined;
+    if (!model) throw new HttpError(400, '只有 AI 成员可以设置 effort');
+    if (!model.efforts.includes(effort)) throw new HttpError(400, `${m.name} 不支持 effort ${effort}`);
+    this.db.prepare('UPDATE members SET effort = ?, effort_set = 1 WHERE id = ?').run(effort, memberId);
+    return this.systemMessage(groupId, actor, `${actor.name} 将 ${m.name} 的 effort 调整为 ${effort}`);
+  }
+
+  getAgent(memberId: string): AgentRow {
+    const r = this.db.prepare(`SELECT ${MEMBER_COLS}, group_id, session_id, last_seen_id, effort_set, tools_rev FROM members WHERE id = ? AND kind = 'agent'`)
+      .get(memberId) as Row | undefined;
+    if (!r) throw new HttpError(404, 'AI 成员不存在');
+    return {
+      ...toMember(r), groupId: String(r.group_id), sessionId: (r.session_id as string | null) ?? null, lastSeenId: Number(r.last_seen_id),
+      defId: (r.def_id as string | null) ?? null, snapshot: snapshotOf(r), effortSet: Number(r.effort_set) === 1, toolsRev: Number(r.tools_rev ?? 0),
+    };
+  }
+
+  // A new session began with this revision of the group tools.
+  setToolsRev(memberId: string, rev: number): void {
+    this.db.prepare('UPDATE members SET tools_rev = ? WHERE id = ?').run(rev, memberId);
+  }
+
+  setAgentState(memberId: string, state: Member['state']): void {
+    this.db.prepare('UPDATE members SET state = ? WHERE id = ?').run(state, memberId);
+  }
+
+  setAgentSession(memberId: string, sessionId: string | null): void {
+    this.db.prepare('UPDATE members SET session_id = ? WHERE id = ?').run(sessionId, memberId);
+  }
+
+  setLastSeen(memberId: string, messageId: number): void {
+    this.db.prepare('UPDATE members SET last_seen_id = MAX(last_seen_id, ?) WHERE id = ?').run(messageId, memberId);
+  }
+
+  // Move an agent's read position back, so a retried turn sees the same messages.
+  resetLastSeen(memberId: string, messageId: number): void {
+    this.db.prepare('UPDATE members SET last_seen_id = ? WHERE id = ?').run(messageId, memberId);
+  }
+
+  lastHumanMessageId(groupId: string): number {
+    return Number((this.db.prepare(
+      `SELECT COALESCE(MAX(m.id), 0) AS id FROM messages m JOIN members s ON s.id = m.sender_id
+       WHERE m.group_id = ? AND s.kind = 'human'`,
+    ).get(groupId) as Row).id);
+  }
+
+  // Finished messages after `afterId` (newest `limit`), oldest first.
+  // Finished chat messages after `afterId` (approval cards are not chat).
+  countChatAfter(groupId: string, afterId: number): number {
+    return Number((this.db.prepare(`SELECT COUNT(*) c FROM messages WHERE group_id = ? AND id > ? AND status != 'streaming' AND ${CHAT}`)
+      .get(groupId, afterId) as Row).c);
+  }
+
+  // One finished chat message of this group, or null (another group's id, an approval card).
+  chatMessage(groupId: string, id: number): Message | null {
+    const r = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND id = ? AND status != 'streaming' AND ${CHAT}`).get(groupId, id) as Row | undefined;
+    return r ? toMessage(r) : null;
+  }
+
+  messagesAfter(groupId: string, afterId: number, limit: number): Message[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM messages WHERE group_id = ? AND id > ? AND status != 'streaming' AND ${CHAT} ORDER BY id DESC LIMIT ?`,
+    ).all(groupId, afterId, limit) as Row[];
+    return rows.map(toMessage).reverse();
+  }
+
+  // Finished messages before `beforeId` (newest `limit`), oldest first.
+  messagesBefore(groupId: string, beforeId: number, limit: number): Message[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM messages WHERE group_id = ? AND id < ? AND status != 'streaming' AND ${CHAT} ORDER BY id DESC LIMIT ?`,
+    ).all(groupId, beforeId, limit) as Row[];
+    return rows.map(toMessage).reverse();
+  }
+
+  getRounds(groupId: string): number {
+    return Number((this.db.prepare('SELECT agent_rounds AS n FROM groups WHERE id = ?').get(groupId) as Row | undefined)?.n ?? 0);
+  }
+
+  setRounds(groupId: string, n: number): void {
+    this.db.prepare('UPDATE groups SET agent_rounds = ? WHERE id = ?').run(n, groupId);
+  }
+
+  // An agent's reply starts empty and streaming; the runner fills it in.
+  startAgentMessage(groupId: string, memberId: string): Message {
+    const r = this.db.prepare(
+      `INSERT INTO messages (group_id, sender_id, kind, body, mentions, status, meta, created_at)
+       VALUES (?, ?, 'text', '', '[]', 'streaming', '{}', ?) RETURNING *`,
+    ).get(groupId, memberId, Date.now()) as Row;
+    return toMessage(r);
+  }
+
+  // Remove a group and everything in it (members, messages, tasks, rules,
+  // audit, notifications, worktree records: all cascade). Returns the users
+  // who were in it.
+  deleteGroup(groupId: string): string[] {
+    const users = (this.db.prepare('SELECT user_id FROM members WHERE group_id = ? AND user_id IS NOT NULL').all(groupId) as Row[]).map(r => String(r.user_id));
+    this.db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
+    return users;
+  }
+
+  // Only for a reply that turned out to be nothing (the owner passed while listening in).
+  deleteMessage(id: number): void {
+    this.db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+  }
+
+  // Persist the final state of a message. Mentions are parsed from the final body.
+  finishMessage(msg: Message): Message {
+    const mentions = msg.status === 'done' ? this.parseMentions(msg.groupId, msg.body).filter(id => id !== msg.senderId) : [];
+    const r = this.db.prepare('UPDATE messages SET body = ?, status = ?, meta = ?, mentions = ?, updated_at = ? WHERE id = ? RETURNING *')
+      .get(msg.body, msg.status, JSON.stringify(msg.meta), JSON.stringify(mentions), Date.now(), msg.id) as Row;
+    return toMessage(r);
+  }
+
+  // A reply still streaming: keep what it has so far, so a restart does not lose it.
+  saveStreaming(msg: Message): void {
+    this.db.prepare(`UPDATE messages SET body = ?, meta = ? WHERE id = ? AND status = 'streaming'`).run(msg.body, JSON.stringify(msg.meta), msg.id);
+  }
+
+  // A notice from the system. `mentions` (member ids) notify those people and,
+  // for humans, put the group in "needs you".
+  systemNotice(groupId: string, body: string, mentions: string[] = [], meta: MessageMeta = {}): Message {
+    return this.insertMessage(groupId, null, 'system', body, mentions, meta);
+  }
+
+  // ---- approvals ----
+  // The approval card @-mentions the app owner so they get notified.
+  createApproval(groupId: string, a: Omit<Approval, 'id' | 'state'>): Message {
+    const agent = this.getMember(groupId, a.memberId);
+    const owners = (this.db.prepare(
+      `SELECT m.id FROM members m JOIN users u ON u.id = m.user_id WHERE m.group_id = ? AND u.role = 'owner'`,
+    ).all(groupId) as Row[]).map(r => String(r.id));
+    const approval: Approval = { ...a, id: randomUUID(), state: 'pending' };
+    const r = this.db.prepare(
+      `INSERT INTO messages (group_id, sender_id, kind, body, mentions, status, meta, created_at)
+       VALUES (?, NULL, 'system', ?, ?, 'done', ?, ?) RETURNING *`,
+    ).get(groupId, a.kind === 'member' ? `群主 ${agent.name} 想${a.tool}，等你批准` : `${agent.name} 请求执行：${a.tool}`, JSON.stringify(owners), JSON.stringify({ approval }), Date.now()) as Row;
+    return toMessage(r);
+  }
+
+  approvalMessage(approvalId: string): Message | null {
+    const r = this.db.prepare(`SELECT * FROM messages WHERE json_extract(meta, '$.approval.id') = ?`).get(approvalId) as Row | undefined;
+    return r ? toMessage(r) : null;
+  }
+
+  // Only a pending approval can change state; returns null if it already moved on.
+  decideApproval(approvalId: string, state: 'allowed' | 'denied' | 'expired', decidedBy?: string, always = false): Message | null {
+    const msg = this.approvalMessage(approvalId);
+    if (!msg?.meta.approval || msg.meta.approval.state !== 'pending') return null;
+    const meta = { ...msg.meta, approval: { ...msg.meta.approval, state, ...(decidedBy ? { decidedBy } : {}), ...(always ? { always } : {}) } };
+    const r = this.db.prepare('UPDATE messages SET meta = ?, updated_at = ? WHERE id = ? RETURNING *').get(JSON.stringify(meta), Date.now(), msg.id) as Row;
+    return toMessage(r);
+  }
+
+  // ---- questions (ask_human) ----
+
+  getMessage(id: number): Message | null {
+    const r = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as Row | undefined;
+    return r ? toMessage(r) : null;
+  }
+
+  pendingQuestionsIn(groupId: string): PendingQuestion[] {
+    return (this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND json_extract(meta, '$.question.state') = 'pending' ORDER BY id`).all(groupId) as Row[])
+      .map(r => { const m = toMessage(r); return { ...m.meta.question!, messageId: m.id }; });
+  }
+
+  // Only a pending question can be answered (two people answering at once: the first wins).
+  settleQuestion(messageId: number, state: 'answered' | 'skipped', answer?: Question['answer']): Message | null {
+    const msg = this.getMessage(messageId);
+    const q = msg?.meta.question;
+    if (!msg || !q) return null;
+    const meta = { ...msg.meta, question: { ...q, state, ...(answer ? { answer } : {}) } };
+    const r = this.db.prepare(`UPDATE messages SET meta = ?, updated_at = ? WHERE id = ? AND json_extract(meta, '$.question.state') = 'pending' RETURNING *`)
+      .get(JSON.stringify(meta), Date.now(), messageId) as Row | undefined;
+    return r ? toMessage(r) : null;
+  }
+
+  // ---- goal and decisions ----
+
+  setGoal(groupId: string, goal: string, by: string): Message | null {
+    const prev = String((this.db.prepare('SELECT goal FROM groups WHERE id = ?').get(groupId) as Row | undefined)?.goal ?? '');
+    if (prev === goal) return null;
+    this.db.prepare('UPDATE groups SET goal = ? WHERE id = ?').run(goal, groupId);
+    return this.systemNotice(groupId, goal ? `🎯 ${by} 把群目标改为：${goal}` : `🎯 ${by} 清空了群目标`);
+  }
+
+  recordDecision(groupId: string, text: string, by: string): Message {
+    return this.systemNotice(groupId, `📌 已定：${text}（${by}）`, [], { decision: { text, by } });
+  }
+
+  // The most recent decisions, oldest first.
+  decisions(groupId: string, limit = 30): Decision[] {
+    const rows = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND json_extract(meta, '$.decision') IS NOT NULL ORDER BY id DESC LIMIT ?`).all(groupId, limit) as Row[];
+    return rows.map(toMessage).reverse().map(m => ({ messageId: m.id, text: m.meta.decision!.text, by: m.meta.decision!.by, at: m.createdAt }));
+  }
+
+  // After a restart nothing is running any more: settle what was in flight.
+  recoverAfterRestart(): void {
+    tx(this.db, () => {
+      this.db.prepare(`UPDATE members SET state = 'idle' WHERE state != 'idle'`).run();
+      const streaming = this.db.prepare(`SELECT * FROM messages WHERE status = 'streaming'`).all() as Row[];
+      for (const r of streaming) {
+        const m = toMessage(r);
+        // Steps that were still running when the server stopped did not finish.
+        const tools = m.meta.tools?.map(t => (t.status === 'running' ? { ...t, status: 'error' as const } : t));
+        this.finishMessage({ ...m, status: 'error', meta: { ...m.meta, ...(tools ? { tools } : {}), error: '服务重启，这一轮已中断' } });
+      }
+      const pending = this.db.prepare(`SELECT json_extract(meta, '$.approval.id') AS id FROM messages WHERE json_extract(meta, '$.approval.state') = 'pending'`).all() as Row[];
+      for (const p of pending) this.decideApproval(String(p.id), 'expired');
+    });
+  }
+
+  // ---- messages ----
+  private insertMessage(groupId: string, senderId: string | null, kind: Message['kind'], body: string, mentions: string[], meta: MessageMeta = {}): Message {
+    const r = this.db.prepare(
+      'INSERT INTO messages (group_id, sender_id, kind, body, mentions, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *',
+    ).get(groupId, senderId, kind, body, JSON.stringify(mentions), JSON.stringify(meta), Date.now()) as Row;
+    return toMessage(r);
+  }
+
+  // Resolve @name tokens against this group's members. Longest names first so
+  // "@claude-opus" never shadows "@claude-opus-5.5".
+  // `expandAll`: @all / @所有人 stands for every member of the group.
+  parseMentions(groupId: string, body: string, expandAll = true): string[] {
+    const members = this.members(groupId).sort((a, b) => b.name.length - a.name.length);
+    if (expandAll && mentionsAll(body)) return members.map(m => m.id);
+    const found = new Set<string>();
+    for (const m of members) {
+      const re = new RegExp(`@${m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^\\w.\\-])`, 'u');
+      if (re.test(body)) found.add(m.id);
+    }
+    return [...found];
+  }
+
+  postMessage(groupId: string, sender: Member, body: string): Message {
+    const msg = this.insertMessage(groupId, sender.id, 'text', body, this.parseMentions(groupId, body));
+    this.markRead(groupId, sender.id, msg.id);
+    return msg;
+  }
+
+  listMessages(groupId: string, beforeId: number | null, limit: number): Message[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM messages WHERE group_id = ? AND id < ? AND ${CHAT} ORDER BY id DESC LIMIT ?`,
+    ).all(groupId, beforeId ?? Number.MAX_SAFE_INTEGER, limit) as Row[];
+    return rows.map(toMessage).reverse();
+  }
+
+  markRead(groupId: string, memberId: string, messageId: number): void {
+    this.db.prepare('UPDATE members SET last_read_id = MAX(last_read_id, ?) WHERE id = ? AND group_id = ?').run(messageId, memberId, groupId);
+  }
+}

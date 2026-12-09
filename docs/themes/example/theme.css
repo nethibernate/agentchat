@@ -1,0 +1,48 @@
+/* 薄荷 (mint) — the smallest useful theme: only colors.
+ * Every --ac-* variable is listed in docs/themes.md. Anything you leave out
+ * keeps AgentChat's default, in both color modes. */
+
+/* Light colors. */
+:root {
+  --ac-canvas: #EEF4F1;
+  --ac-list-bg: #F6FAF8;
+  --ac-inspector-bg: #F6FAF8;
+  --ac-selected: #DDEFE7;
+  --ac-accent: #10A37F;
+  --ac-accent-soft: #DDF3EC;
+  --ac-accent-ink: #0B7A5F;
+  --ac-mine-bg: #DDF3EC;
+  --ac-run: #10A37F;
+  --ac-run-soft: #DDF3EC;
+  --ac-run-ink: #0B7A5F;
+}
+
+/* Dark colors: used when the person picks 深色 (or 跟随系统 on a dark computer).
+ * theme.json lists "modes": ["light", "dark"], so AgentChat knows this theme has both. */
+[data-mode="dark"] {
+  --ac-canvas: #121A17;
+  --ac-surface: #16201C;
+  --ac-list-bg: #141D19;
+  --ac-inspector-bg: #141D19;
+  --ac-selected: #1E3A30;
+  --ac-accent: #2BC49B;
+  --ac-accent-soft: rgba(43, 196, 155, .16);
+  --ac-accent-ink: #7FE3C6;
+  --ac-mine-bg: rgba(43, 196, 155, .18);
+  --ac-run: #2BC49B;
+  --ac-run-soft: rgba(43, 196, 155, .14);
+  --ac-run-ink: #7FE3C6;
+}
+
+/* The option "band" becomes data-opt-band on <html>. */
+[data-opt-band="dark"] {
+  --ac-band-bg: #0F2A22;
+  --ac-band-card: #153A2F;
+  --ac-band-line: #23503F;
+  --ac-band-ink: #E8F5EF;
+  --ac-band-ink-2: #9CC5B5;
+  --ac-band-ink-3: #6A9585;
+  --ac-band-run: #8EE3C6;
+  --ac-band-attn: #FFC27A;
+  --ac-band-ask: #2A3A2F;
+}

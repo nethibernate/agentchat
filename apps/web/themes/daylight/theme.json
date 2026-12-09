@@ -1,0 +1,23 @@
+{
+  "id": "daylight",
+  "name": "明窗",
+  "version": "1.0.0",
+  "author": "AgentChat",
+  "description": "浅色、安静、像文档：消息不用气泡，要你处理的事叠成一摞卡片放在输入框上方。",
+  "scheme": "light",
+  "modes": ["light", "dark"],
+  "layout": {
+    "groupList": "grouped",
+    "groupHeader": "title",
+    "messages": "document",
+    "attention": ["deck"],
+    "inspector": "tabs",
+    "tasks": "list",
+    "statusBar": false
+  },
+  "options": [],
+  "swatches": {
+    "light": ["#F4F5F3", "#FFFFFF", "#2F5BEA", "#FFFFFF", "#F4F5F3"],
+    "dark": ["#17181A", "#1D1E21", "#6F8FF5", "#1D1E21", "#17181A"]
+  }
+}

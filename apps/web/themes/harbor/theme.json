@@ -1,0 +1,30 @@
+{
+  "id": "harbor",
+  "name": "港湾",
+  "version": "1.0.0",
+  "author": "AgentChat",
+  "description": "飞书式的会话和气泡，顶部是每个 AI 的工位卡，谁要你批准就在谁的卡上处理。",
+  "scheme": "light",
+  "modes": ["light", "dark"],
+  "layout": {
+    "groupList": "conversations",
+    "groupHeader": "crew",
+    "messages": "bubbles",
+    "attention": ["crew", "inbox"],
+    "inspector": "tabs",
+    "tasks": "lanes",
+    "statusBar": false
+  },
+  "options": [
+    {
+      "id": "band",
+      "label": "队伍栏",
+      "default": "dark",
+      "choices": [{ "value": "dark", "label": "突出" }, { "value": "light", "label": "融入页面" }]
+    }
+  ],
+  "swatches": {
+    "light": ["#EEF0F3", "#FFFFFF", "#3370FF", "#121B2E", "#F7F8FA"],
+    "dark": ["#16181C", "#1B1D21", "#4C82FF", "#0E1626", "#191B1F"]
+  }
+}

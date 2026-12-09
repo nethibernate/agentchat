@@ -1,0 +1,260 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+const SCHEMA = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  password_hash TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invites (
+  code TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  expires_at INTEGER NOT NULL,
+  used_by TEXT REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspace_dirs (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  is_git_repo INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, path)
+);
+CREATE TABLE IF NOT EXISTS groups (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'idle',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS members (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('human', 'agent')),
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  last_read_id INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (group_id, name)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  sender_id TEXT REFERENCES members(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('text', 'system')),
+  body TEXT NOT NULL,
+  mentions TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, id);
+`;
+
+export type DB = DatabaseSync;
+
+// Each entry upgrades the schema by one version (PRAGMA user_version).
+// Only append; never edit a migration that has shipped.
+const MIGRATIONS: string[] = [
+  // v1 → v2 (M2): agent members, streaming messages, loop counter.
+  `
+  ALTER TABLE members ADD COLUMN model TEXT;
+  ALTER TABLE members ADD COLUMN effort TEXT;
+  ALTER TABLE members ADD COLUMN session_id TEXT;
+  ALTER TABLE members ADD COLUMN state TEXT NOT NULL DEFAULT 'idle';
+  ALTER TABLE members ADD COLUMN last_seen_id INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'done';
+  ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT '{}';
+  ALTER TABLE groups ADD COLUMN agent_rounds INTEGER NOT NULL DEFAULT 0;
+  `,
+  // v2 → v3: when a message last changed (finished streaming, approval decided),
+  // so previews and group order follow real activity, not insertion order.
+  `
+  ALTER TABLE messages ADD COLUMN updated_at INTEGER;
+  UPDATE messages SET updated_at = created_at;
+  `,
+  // v3 → v4 (M3): group owner, budget, task board. Existing groups make
+  // their first agent the owner.
+  `
+  ALTER TABLE groups ADD COLUMN owner_member_id TEXT;
+  ALTER TABLE groups ADD COLUMN budget_usd REAL NOT NULL DEFAULT 20;
+  CREATE TABLE tasks (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    assignee_id TEXT REFERENCES members(id) ON DELETE SET NULL,
+    mode TEXT NOT NULL DEFAULT 'write' CHECK (mode IN ('read', 'write')),
+    status TEXT NOT NULL DEFAULT 'todo' CHECK (status IN ('todo', 'doing', 'blocked', 'done')),
+    note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, seq)
+  );
+  UPDATE groups SET owner_member_id = (
+    SELECT id FROM members WHERE members.group_id = groups.id AND kind = 'agent' ORDER BY rowid LIMIT 1
+  );
+  `,
+  // v4 → v5 (M4): one git worktree per agent member and repository.
+  `
+  CREATE TABLE worktrees (
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    repo TEXT NOT NULL,
+    path TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'clean',
+    note TEXT NOT NULL DEFAULT '',
+    conflict_files TEXT NOT NULL DEFAULT '[]',
+    last_merge_sha TEXT,
+    last_merge_at INTEGER,
+    last_merge_files INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (member_id, repo)
+  );
+  `,
+  // v5 → v6 (M5): permission tier, "always allow" rules, audit log, notifications.
+  `
+  ALTER TABLE groups ADD COLUMN permission TEXT NOT NULL DEFAULT 'default';
+  CREATE TABLE group_rules (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    rule TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (group_id, rule)
+  );
+  CREATE TABLE audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    member_id TEXT,
+    tool TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    level TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    decision TEXT NOT NULL,
+    decided_by TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX idx_audit_group ON audit(group_id, id);
+  CREATE TABLE notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    read INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE (user_id, message_id)
+  );
+  CREATE INDEX idx_notifications_user ON notifications(user_id, id);
+  `,
+  // v6 → v7 (M6): which runtime runs each agent member.
+  `
+  ALTER TABLE members ADD COLUMN runtime TEXT;
+  UPDATE members SET runtime = 'claude-code' WHERE kind = 'agent';
+  `,
+  // v7 → v8 (M7): app settings (LAN sharing), disabled users, last seen,
+  // password-reset links (an invite of kind 'reset' for an existing user), revoking invites.
+  `
+  CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  ALTER TABLE users ADD COLUMN disabled_at INTEGER;
+  ALTER TABLE users ADD COLUMN last_seen_at INTEGER;
+  ALTER TABLE invites ADD COLUMN kind TEXT NOT NULL DEFAULT 'join';
+  ALTER TABLE invites ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE CASCADE;
+  ALTER TABLE invites ADD COLUMN created_at INTEGER;
+  ALTER TABLE invites ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;
+  `,
+  // v8 → v9 (M8): agents added from an AI member definition file. def_snapshot
+  // keeps the last definition read, used when the file goes missing.
+  // effort_set: the group chose an effort, overriding the file's.
+  `
+  ALTER TABLE members ADD COLUMN def_id TEXT;
+  ALTER TABLE members ADD COLUMN def_snapshot TEXT;
+  ALTER TABLE members ADD COLUMN effort_set INTEGER NOT NULL DEFAULT 0;
+  `,
+  // v9 → v10 (M9): what the owner may do on its own, owner listening, and how
+  // full each AI member's context was after its last turn.
+  `
+  ALTER TABLE groups ADD COLUMN owner_invite TEXT NOT NULL DEFAULT 'allow';
+  ALTER TABLE groups ADD COLUMN owner_create TEXT NOT NULL DEFAULT 'approve';
+  ALTER TABLE groups ADD COLUMN listen INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE members ADD COLUMN context TEXT;
+  `,
+  // v10 → v11 (M9): spend with no message to carry it (listening triage, owner passes).
+  `
+  ALTER TABLE groups ADD COLUMN unlisted_spent_usd REAL NOT NULL DEFAULT 0;
+  `,
+  // v11 → v12: how much one AI turn may spend (0 = only the group budget limits it).
+  `
+  ALTER TABLE groups ADD COLUMN turn_budget_usd REAL NOT NULL DEFAULT 5;
+  `,
+  // v12 → v13: which set of group tools a member's session started with
+  // (Codex fixes its tool list when a thread starts).
+  `
+  ALTER TABLE members ADD COLUMN tools_rev INTEGER NOT NULL DEFAULT 0;
+  `,
+  // v13 → v14: the group's goal; what a task is about and which files it owns.
+  `
+  ALTER TABLE groups ADD COLUMN goal TEXT NOT NULL DEFAULT '';
+  ALTER TABLE tasks ADD COLUMN detail TEXT NOT NULL DEFAULT '';
+  ALTER TABLE tasks ADD COLUMN files TEXT NOT NULL DEFAULT '[]';
+  `,
+  // v14 → v15: what each member is responsible for in its group (the owner writes it).
+  `
+  ALTER TABLE members ADD COLUMN duty TEXT NOT NULL DEFAULT '';
+  `,
+  // v15 → v16: the look each person picked (JSON {id, options}; NULL = the default theme).
+  `
+  ALTER TABLE users ADD COLUMN theme TEXT;
+  `,
+  // v16 → v17: the library face an AI member was given when it joined (when its definition names none).
+  `
+  ALTER TABLE members ADD COLUMN avatar TEXT NOT NULL DEFAULT '';
+  `,
+  // v17 → v18: light, dark or follow the computer, for every theme.
+  `
+  ALTER TABLE users ADD COLUMN color_mode TEXT NOT NULL DEFAULT 'system';
+  `,
+];
+
+export function openDb(file: string): DB {
+  if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec(SCHEMA); // the v1 schema; CREATE IF NOT EXISTS
+  let version = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+  if (version === 0) version = 1;
+  for (let v = version; v - 1 < MIGRATIONS.length; v++) {
+    tx(db, () => {
+      db.exec(MIGRATIONS[v - 1]!);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+    });
+  }
+  return db;
+}
+
+// Run fn inside a transaction; roll back on any error.
+export function tx<T>(db: DB, fn: () => T): T {
+  db.exec('BEGIN');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}

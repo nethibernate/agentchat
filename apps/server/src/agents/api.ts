@@ -1,0 +1,356 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readdir, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { dirname, join, relative, resolve } from 'node:path';
+import { z } from 'zod';
+import type { Runtime } from '@agentchat/shared';
+import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type TurnRequest } from './adapter.ts';
+import type { ApiModelConfig } from './catalog.ts';
+import { agentEnv } from './env.ts';
+import { costOf, priceFor } from './model-meta.ts';
+
+// Models reached through an OpenAI-compatible chat/completions API (xAI,
+// DeepSeek, OpenRouter, a local server, ...). The API itself cannot touch
+// files, so AgentChat gives the model its own small tool set — read, list,
+// search, write, edit, delete, run a command — and every call goes through
+// the group's approve(), named like Claude Code's tools so the same
+// permission rules apply. The conversation is kept as a JSON file per session.
+
+export interface ApiConfigSource { apiConfig(runtime: Runtime): ApiModelConfig | undefined }
+
+type Msg =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: Call[]; reasoning_content?: string }
+  | { role: 'tool'; tool_call_id: string; content: string };
+type Call = { id: string; type: 'function'; function: { name: string; arguments: string } };
+
+const LIMITS = { steps: 40, toolOutput: 20_000, readBytes: 400_000, commandMs: 120_000, historyChars: 400_000, searchMatches: 100 };
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 'target', '__pycache__']);
+
+export class ApiAdapter implements AgentAdapter {
+  constructor(private configs: ApiConfigSource, private sessionsDir: string, private fetchImpl: typeof fetch = fetch) {}
+
+  async *run(req: TurnRequest): AsyncIterable<AgentEvent> {
+    const cfg = this.configs.apiConfig(req.runtime);
+    if (!cfg) { yield { type: 'error', message: `没有找到 ${req.runtime} 的 API 配置` }; return; }
+    const key = process.env[cfg.apiKeyEnv];
+    if (!key) { yield { type: 'error', message: `没有设置环境变量 ${cfg.apiKeyEnv}` }; return; }
+
+    const t0 = Date.now();
+    let sessionId = req.resumeId;
+    let messages: Msg[];
+    if (sessionId) {
+      const loaded = this.load(sessionId);
+      if (!loaded) { yield { type: 'error', message: '找不到之前的对话记录', resumeFailed: true }; return; }
+      messages = loaded;
+      messages[0] = { role: 'system', content: systemPrompt(req) };
+    } else {
+      sessionId = randomUUID();
+      messages = [{ role: 'system', content: systemPrompt(req) }];
+    }
+    yield { type: 'session', id: sessionId };
+    messages.push({ role: 'user', content: req.prompt });
+
+    const tools = new Toolbox(req);
+    const usage = { input: 0, cached: 0, output: 0, last: 0 };
+    const price = priceFor(req.model || cfg.model);
+    // Cost from tokens when the price is known (DeepSeek); input here includes cache hits.
+    const cost = () => (price ? costOf(price, { input: usage.input - usage.cached, cached: usage.cached, output: usage.output }) : 0);
+    let finalText = '';
+    try {
+      for (let step = 0; step < LIMITS.steps; step++) {
+        if (req.signal.aborted) { yield { type: 'error', message: '已被停止' }; return; }
+        yield { type: 'segment' };
+        const reply: { text: string; calls: Call[]; reasoning: string } = { text: '', calls: [], reasoning: '' };
+        for await (const ev of this.complete(cfg, key, messages, tools.specs(), req, usage, reply)) yield ev;
+        // DeepSeek's thinking mode wants its reasoning sent back while a tool loop goes on.
+        const keepReasoning = reply.reasoning && reply.calls.length && /deepseek/i.test(cfg.baseUrl);
+        messages.push({ role: 'assistant', content: reply.text || null, ...(reply.calls.length ? { tool_calls: reply.calls } : {}), ...(keepReasoning ? { reasoning_content: reply.reasoning } : {}) });
+        if (reply.text.trim()) finalText = reply.text;
+        if (!reply.calls.length) {
+          yield { type: 'result', text: finalText, isError: false, costUsd: cost(), durationMs: Date.now() - t0, usageText: usageText(usage) };
+          return;
+        }
+        for (const c of reply.calls) {
+          let args: Record<string, unknown> = {};
+          try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* reported below */ }
+          const shown = tools.display(c.function.name, args);
+          yield { type: 'tool_call', id: c.id, name: shown.name, input: shown.input };
+          const r = await tools.call(c.function.name, args, c.function.arguments);
+          yield { type: 'tool_result', id: c.id, ok: r.ok, text: r.text };
+          messages.push({ role: 'tool', tool_call_id: c.id, content: clip(r.text, LIMITS.toolOutput) });
+        }
+        this.save(sessionId, messages);
+      }
+      yield { type: 'result', text: finalText || `已连续调用工具 ${LIMITS.steps} 次，本轮先停在这里。`, isError: false, costUsd: cost(), durationMs: Date.now() - t0, usageText: usageText(usage) };
+    } catch (err) {
+      yield { type: 'error', message: req.signal.aborted ? '已被停止' : String((err as Error)?.message ?? err).slice(0, 500) };
+    } finally {
+      this.save(sessionId, messages);
+    }
+  }
+
+  // One streamed chat completion; text deltas are yielded as they arrive.
+  private async *complete(cfg: ApiModelConfig, key: string, messages: Msg[], tools: unknown[], req: TurnRequest,
+    usage: { input: number; cached: number; output: number; last: number }, reply: { text: string; calls: Call[]; reasoning: string }): AsyncIterable<AgentEvent> {
+    const body = {
+      model: req.model || cfg.model, messages, tools, stream: true, stream_options: { include_usage: true },
+      ...(req.effort ? { reasoning_effort: req.effort } : {}),
+    };
+    const res = await this.fetchImpl(`${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+      method: 'POST', signal: req.signal,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok || !res.body) throw new Error(`API 返回 ${res.status}：${(await res.text().catch(() => '')).slice(0, 300)}`);
+    const calls = new Map<number, Call>();
+    const decoder = new TextDecoder();
+    let buf = '';
+    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      buf += decoder.decode(chunk, { stream: true });
+      let i: number;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') continue;
+        let j: any;
+        try { j = JSON.parse(data); } catch { continue; }
+        if (j.error) throw new Error(`API 错误：${String(j.error.message ?? JSON.stringify(j.error)).slice(0, 300)}`);
+        if (j.usage) {
+          usage.input += j.usage.prompt_tokens ?? 0;
+          usage.output += j.usage.completion_tokens ?? 0;
+          // DeepSeek reports cache hits its own way.
+          usage.cached += j.usage.prompt_tokens_details?.cached_tokens ?? j.usage.prompt_cache_hit_tokens ?? 0;
+          usage.last = (j.usage.prompt_tokens ?? 0) + (j.usage.completion_tokens ?? 0);
+        }
+        const delta = j.choices?.[0]?.delta;
+        if (!delta) continue;
+        if (typeof delta.reasoning_content === 'string') reply.reasoning += delta.reasoning_content;
+        if (typeof delta.content === 'string' && delta.content) {
+          reply.text += delta.content;
+          yield { type: 'text_delta', text: delta.content };
+        }
+        for (const tc of delta.tool_calls ?? []) {
+          const idx = tc.index ?? 0;
+          const c = calls.get(idx) ?? { id: '', type: 'function' as const, function: { name: '', arguments: '' } };
+          if (tc.id) c.id = tc.id;
+          if (tc.function?.name) c.function.name += tc.function.name;
+          if (tc.function?.arguments) c.function.arguments += tc.function.arguments;
+          calls.set(idx, c);
+        }
+      }
+    }
+    reply.calls = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([i, c]) => ({ ...c, id: c.id || `call_${Date.now()}_${i}` }));
+  }
+
+  private file(id: string) { return join(this.sessionsDir, `${id.replace(/[^\w-]/g, '')}.json`); }
+
+  private load(id: string): Msg[] | null {
+    const f = this.file(id);
+    if (!existsSync(f)) return null;
+    try { return JSON.parse(readFileSync(f, 'utf8')) as Msg[]; } catch { return null; }
+  }
+
+  private save(id: string, messages: Msg[]) {
+    mkdirSync(this.sessionsDir, { recursive: true });
+    writeFileSync(this.file(id), JSON.stringify(trimHistory(messages)));
+  }
+}
+
+// Keep the system message and the newest turns within a size budget, never
+// starting on a tool result whose call was dropped.
+export function trimHistory(messages: Msg[]): Msg[] {
+  const size = (m: Msg) => JSON.stringify(m).length;
+  let total = messages.reduce((s, m) => s + size(m), 0);
+  const rest = messages.slice(1);
+  while (total > LIMITS.historyChars && rest.length > 2) total -= size(rest.shift()!);
+  while (rest.length && (rest[0]!.role === 'tool' || rest[0]!.role === 'assistant')) rest.shift();
+  return [messages[0]!, ...rest];
+}
+
+function systemPrompt(req: TurnRequest): string {
+  const shell = process.platform === 'win32' ? 'Windows cmd.exe' : 'sh';
+  return [
+    req.systemAppend,
+    '',
+    '## 工具',
+    `你通过函数调用操作文件和命令。工作目录：${req.cwds[0]}${req.cwds.length > 1 ? `；其他可用目录：${req.cwds.slice(1).join('、')}` : ''}。`,
+    `路径可以是绝对路径，或相对工作目录的路径。run_command 在 ${shell} 中执行。改文件前先 read_file，修改用 edit_file（精确替换），新文件用 write_file。`,
+    '有些操作需要群里的人类批准；被拒绝时工具会返回原因，换一种做法或在回复里说明。',
+  ].join('\n');
+}
+
+const usageText = (u: { input: number; cached: number; output: number }) => {
+  const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n));
+  return u.input || u.output ? `${k(u.input)} 输入${u.cached ? `（缓存 ${k(u.cached)}）` : ''} · ${k(u.output)} 输出 tokens` : '';
+};
+const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + `\n…（已截断，共 ${s.length} 字符）` : s);
+const str = (v: unknown) => (typeof v === 'string' ? v : '');
+const quote = (p: string) => (/[\s"]/.test(p) ? `"${p.replace(/"/g, '\\"')}"` : p);
+
+type Result = { ok: boolean; text: string };
+
+// AgentChat's own tools for API models, plus the group tools.
+class Toolbox {
+  private cwd: string;
+  constructor(private req: TurnRequest) {
+    this.cwd = (req.editsAllowed && req.writableDirs.find(d => req.cwds.includes(d))) || req.cwds[0]!;
+  }
+
+  private builtins = {
+    read_file: {
+      description: '读取一个文本文件，返回带行号的内容。大文件可用 offset/limit 分段读。',
+      shape: { path: z.string(), offset: z.number().int().min(1).optional().describe('起始行（从 1 开始）'), limit: z.number().int().min(1).optional().describe('最多读多少行，默认 2000') },
+    },
+    list_dir: { description: '列出目录里的文件和子目录。', shape: { path: z.string().optional().describe('默认工作目录') } },
+    search: {
+      description: '在目录里按正则表达式搜索文件内容（跳过 .git、node_modules），返回 路径:行号: 内容。',
+      shape: { pattern: z.string(), path: z.string().optional().describe('默认工作目录'), glob: z.string().optional().describe('只搜文件名匹配的文件，例如 *.ts') },
+    },
+    write_file: { description: '创建或覆盖一个文件。', shape: { path: z.string(), content: z.string() } },
+    edit_file: {
+      description: '把文件里的 old_string 精确替换成 new_string。old_string 必须在文件里唯一，除非 replace_all。',
+      shape: { path: z.string(), old_string: z.string(), new_string: z.string(), replace_all: z.boolean().optional() },
+    },
+    delete_file: { description: '删除一个文件。', shape: { path: z.string() } },
+    run_command: {
+      description: '运行一条命令（测试、构建、git 等），返回输出和退出码。超时 120 秒。',
+      shape: { command: z.string(), cwd: z.string().optional().describe('默认工作目录') },
+    },
+  } as const;
+
+  specs(): unknown[] {
+    const fn = (name: string, description: string, shape: z.ZodRawShape) =>
+      ({ type: 'function', function: { name, description, parameters: z.toJSONSchema(z.object(shape)) } });
+    return [
+      ...Object.entries(this.builtins).map(([n, t]) => fn(n, t.description, t.shape)),
+      ...this.req.tools.map(t => fn(t.name, t.description, t.shape)),
+    ];
+  }
+
+  private abs(p: unknown): string { return resolve(this.cwd, str(p) || '.'); }
+
+  // How the call shows in the chat (and in approvals): as Claude Code's tool.
+  display(name: string, a: Record<string, unknown>): { name: string; input: Record<string, unknown> } {
+    if (this.req.tools.some(t => t.name === name)) return { name: GROUP_TOOL_PREFIX + name, input: a };
+    switch (name) {
+      case 'read_file': return { name: 'Read', input: { file_path: this.abs(a.path) } };
+      case 'list_dir': return { name: 'LS', input: { path: this.abs(a.path) } };
+      case 'search': return { name: 'Grep', input: { pattern: str(a.pattern), path: this.abs(a.path) } };
+      case 'write_file': return { name: 'Write', input: { file_path: this.abs(a.path) } };
+      case 'edit_file': return { name: 'Edit', input: { file_path: this.abs(a.path) } };
+      case 'delete_file': return { name: 'Bash', input: { command: `rm ${quote(this.abs(a.path))}` } };
+      case 'run_command': return { name: 'Bash', input: { command: str(a.command) } };
+      default: return { name, input: a };
+    }
+  }
+
+  async call(name: string, a: Record<string, unknown>, rawArgs: string): Promise<Result> {
+    const group = this.req.tools.find(t => t.name === name);
+    try {
+      if (rawArgs && !Object.keys(a).length && rawArgs.trim() !== '{}') return { ok: false, text: `参数不是合法的 JSON：${rawArgs.slice(0, 200)}` };
+      if (group) return { ok: true, text: await group.run(a) };
+      if (!(name in this.builtins)) return { ok: false, text: `没有这个工具：${name}` };
+      const shown = this.display(name, a);
+      const r = await this.req.approve({ tool: shown.name, input: shown.input, signal: this.req.signal });
+      if (!r.allow) return { ok: false, text: r.message ?? '群里的人类拒绝了这次操作。换一种做法，或在回复里说明需要什么。' };
+      return await this.exec(name, a);
+    } catch (err) {
+      return { ok: false, text: String((err as Error)?.message ?? err) };
+    }
+  }
+
+  private async exec(name: string, a: Record<string, unknown>): Promise<Result> {
+    const p = this.abs(a.path);
+    switch (name) {
+      case 'read_file': {
+        const st = await stat(p);
+        if (st.size > LIMITS.readBytes * 10) return { ok: false, text: `文件太大（${st.size} 字节）` };
+        const lines = (await readFile(p, 'utf8')).split(/\r?\n/);
+        const from = Math.max(1, Number(a.offset) || 1), n = Number(a.limit) || 2000;
+        const part = lines.slice(from - 1, from - 1 + n).map((l, i) => `${String(from + i).padStart(5)}  ${l}`).join('\n');
+        const more = from - 1 + n < lines.length ? `\n…（共 ${lines.length} 行，用 offset 继续读）` : '';
+        return { ok: true, text: clip(part, LIMITS.readBytes) + more };
+      }
+      case 'list_dir': {
+        const entries = await readdir(p, { withFileTypes: true });
+        return { ok: true, text: entries.map(e => e.name + (e.isDirectory() ? '/' : '')).sort().join('\n') || '（空目录）' };
+      }
+      case 'search': {
+        let re: RegExp;
+        try { re = new RegExp(str(a.pattern)); } catch (err) { return { ok: false, text: `正则无效：${(err as Error).message}` }; }
+        const glob = str(a.glob) ? globRe(str(a.glob)) : null;
+        const hits: string[] = [];
+        await walk(p, async f => {
+          if (glob && !glob.test(f.split(/[\\/]/).pop()!)) return;
+          const st = await stat(f);
+          if (st.size > 1_000_000) return;
+          const text = await readFile(f, 'utf8').catch(() => '');
+          if (text.includes('\u0000')) return;
+          text.split(/\r?\n/).forEach((l, i) => { if (hits.length < LIMITS.searchMatches && re.test(l)) hits.push(`${relative(this.cwd, f) || f}:${i + 1}: ${l.slice(0, 200)}`); });
+        }, () => hits.length >= LIMITS.searchMatches);
+        return { ok: true, text: hits.length ? hits.join('\n') : '没有匹配' };
+      }
+      case 'write_file': {
+        await mkdir(dirname(p), { recursive: true });
+        await writeFile(p, str(a.content));
+        return { ok: true, text: `已写入 ${p}` };
+      }
+      case 'edit_file': {
+        const text = await readFile(p, 'utf8');
+        const oldS = str(a.old_string), newS = str(a.new_string);
+        if (!oldS) return { ok: false, text: 'old_string 不能为空' };
+        const count = text.split(oldS).length - 1;
+        if (!count) return { ok: false, text: '文件里没有找到 old_string（注意空格和换行要完全一致）' };
+        if (count > 1 && !a.replace_all) return { ok: false, text: `old_string 出现了 ${count} 次；请提供更多上下文让它唯一，或设置 replace_all` };
+        await writeFile(p, a.replace_all ? text.split(oldS).join(newS) : text.replace(oldS, () => newS));
+        return { ok: true, text: `已修改 ${p}（${a.replace_all ? count : 1} 处）` };
+      }
+      case 'delete_file':
+        await rm(p);
+        return { ok: true, text: `已删除 ${p}` };
+      case 'run_command':
+        return runCommand(str(a.command), a.cwd ? this.abs(a.cwd) : this.cwd, this.req.signal);
+      default:
+        return { ok: false, text: `没有这个工具：${name}` };
+    }
+  }
+}
+
+async function walk(dir: string, onFile: (f: string) => Promise<void>, stop: () => boolean, depth = 0): Promise<void> {
+  if (depth > 12 || stop()) return;
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    if (stop()) return;
+    const f = join(dir, e.name);
+    if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) await walk(f, onFile, stop, depth + 1); }
+    else if (e.isFile()) await onFile(f);
+  }
+}
+
+const globRe = (g: string) => new RegExp('^' + g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+
+function runCommand(command: string, cwd: string, signal: AbortSignal): Promise<Result> {
+  return new Promise(res => {
+    const child = spawn(command, { cwd, shell: true, env: agentEnv('command') as NodeJS.ProcessEnv, windowsHide: true });
+    let out = '';
+    const add = (d: Buffer) => { out += d.toString('utf8'); if (out.length > LIMITS.toolOutput * 2) out = out.slice(-LIMITS.toolOutput * 2); };
+    child.stdout.on('data', add);
+    child.stderr.on('data', add);
+    const kill = () => {
+      if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+      else child.kill('SIGTERM');
+    };
+    const timer = setTimeout(() => { out += '\n（超时，已终止）'; kill(); }, LIMITS.commandMs);
+    signal.addEventListener('abort', kill, { once: true });
+    child.on('error', err => { clearTimeout(timer); res({ ok: false, text: String(err.message) }); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', kill);
+      res({ ok: code === 0, text: `${clip(out.trim(), LIMITS.toolOutput) || '（没有输出）'}\n\n退出码：${code}` });
+    });
+  });
+}

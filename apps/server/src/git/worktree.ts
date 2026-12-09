@@ -1,0 +1,212 @@
+import { execFile } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { agentEnv } from '../agents/env.ts';
+
+// Thin, promise-based git wrapper. Never throws for a non-zero exit; callers
+// look at `code`. Identity flags keep commits working on machines with no
+// global git user configured.
+//
+// Hooks are switched off: they run in this server's process with its
+// environment, and AI members with broad permissions can write them into the
+// repository's .git folder (--no-verify alone still runs post-commit,
+// post-merge and post-checkout). core.hooksPath points at a folder AgentChat
+// never creates, so git finds no hooks there.
+export interface GitResult { code: number; stdout: string; stderr: string }
+
+const NO_HOOKS = join(homedir(), '.agentchat', 'no-hooks');
+
+export function git(cwd: string, args: string[], identity?: { name: string; email: string }): Promise<GitResult> {
+  const id = identity ? ['-c', `user.name=${identity.name}`, '-c', `user.email=${identity.email}`] : [];
+  return new Promise(res => {
+    execFile('git', [...id, '-c', 'core.quotepath=false', '-c', `core.hooksPath=${NO_HOOKS}`, ...args],
+      { cwd, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: agentEnv('git') as NodeJS.ProcessEnv },
+      (err, stdout, stderr) => res({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) }));
+  });
+}
+
+const lines = (s: string) => s.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+export const samePath = (a: string, b: string) =>
+  process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+
+let available: boolean | null = null;
+export async function gitAvailable(): Promise<boolean> {
+  if (available === null) available = (await git(process.cwd(), ['--version'])).code === 0;
+  return available;
+}
+
+export async function head(dir: string): Promise<string | null> {
+  const r = await git(dir, ['rev-parse', '--verify', '-q', 'HEAD']);
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+const isAncestor = async (dir: string, a: string, b: string) => (await git(dir, ['merge-base', '--is-ancestor', a, b])).code === 0;
+
+export async function dirtyFiles(dir: string): Promise<string[]> {
+  const r = await git(dir, ['status', '--porcelain', '--untracked-files=all']);
+  return lines(r.stdout).map(l => l.slice(3));
+}
+
+export async function conflictedFiles(dir: string): Promise<string[]> {
+  return lines((await git(dir, ['diff', '--name-only', '--diff-filter=U'])).stdout);
+}
+
+const merging = (wt: string) => git(wt, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).then(r => r.code === 0);
+
+// Files that still contain conflict markers.
+export function filesWithMarkers(wt: string, files: string[]): string[] {
+  return files.filter(f => {
+    try { return /^(<{7}|>{7})( |$)/m.test(readFileSync(join(wt, f), 'utf8')); } catch { return false; }
+  });
+}
+
+export interface Tree { repo: string; path: string; branch: string }
+
+// Create the member's worktree if it is missing. Heavy ignored folders that
+// tests need (node_modules) are linked from the main checkout.
+export async function ensureWorktree(t: Tree): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (existsSync(join(t.path, '.git'))) return { ok: true };
+  if (!(await head(t.repo))) return { ok: false, reason: '仓库还没有任何提交' };
+  await git(t.repo, ['worktree', 'prune']);
+  mkdirSync(dirname(t.path), { recursive: true });
+  const hasBranch = (await git(t.repo, ['rev-parse', '--verify', '-q', `refs/heads/${t.branch}`])).code === 0;
+  const r = await git(t.repo, hasBranch ? ['worktree', 'add', t.path, t.branch] : ['worktree', 'add', '-b', t.branch, t.path, 'HEAD']);
+  if (r.code !== 0) return { ok: false, reason: r.stderr.trim().split('\n').pop() ?? 'git worktree add 失败' };
+  const nm = join(t.repo, 'node_modules');
+  if (existsSync(nm) && !existsSync(join(t.path, 'node_modules'))) {
+    try { symlinkSync(nm, join(t.path, 'node_modules'), 'junction'); } catch { /* tests may need npm install */ }
+  }
+  return { ok: true };
+}
+
+// The group is gone: remove the worktree (uncommitted changes go with it) and
+// its branch if everything on it was merged. Returns whether the branch was kept.
+export async function removeWorktree(repo: string, path: string, branch: string): Promise<{ removed: boolean; branchKept: boolean }> {
+  // The node_modules link points at the main checkout's own folder: unlink it
+  // first so nothing can follow it while the worktree is deleted.
+  const nm = join(path, 'node_modules');
+  try { if (lstatSync(nm).isSymbolicLink()) unlinkSync(nm); } catch { /* none */ }
+  let removed = !existsSync(path);
+  if (!removed) removed = (await git(repo, ['worktree', 'remove', '--force', path])).code === 0;
+  await git(repo, ['worktree', 'prune']);
+  const exists = (await git(repo, ['rev-parse', '--verify', '-q', `refs/heads/${branch}`])).code === 0;
+  const branchKept = exists && (await git(repo, ['branch', '-d', branch])).code !== 0;
+  return { removed, branchKept };
+}
+
+// A worktree made under an earlier root: move it, work in progress included.
+export async function moveWorktree(repo: string, from: string, to: string): Promise<boolean> {
+  mkdirSync(dirname(to), { recursive: true });
+  return (await git(repo, ['worktree', 'move', from, to])).code === 0;
+}
+
+// Before a turn: bring a clean worktree up to the main checkout's HEAD, so the
+// agent starts from everyone's merged work. Work in progress is left alone.
+export async function syncToMain(t: Tree): Promise<'synced' | 'current' | 'busy'> {
+  const main = await head(t.repo);
+  const mine = await head(t.path);
+  if (!main || !mine || main === mine) return 'current';
+  if ((await dirtyFiles(t.path)).length || (await merging(t.path))) return 'busy';
+  if (!(await isAncestor(t.path, mine, main))) return 'busy'; // has unmerged commits
+  return (await git(t.path, ['merge', '--ff-only', '-q', main])).code === 0 ? 'synced' : 'busy';
+}
+
+export type MergeOutcome =
+  | { kind: 'nothing' }
+  | { kind: 'merged'; sha: string; base: string; files: string[]; stats: FileStat[] }
+  | { kind: 'conflict'; files: string[] }
+  | { kind: 'unresolved'; files: string[] }          // markers still in files after a conflict turn
+  | { kind: 'blocked'; reason: string };             // main checkout refused (e.g. local changes)
+
+export interface FileStat { path: string; added: number; deleted: number; binary?: boolean }
+
+// Lines added and deleted per file between two commits. Renames count as a
+// delete and an add, so every path can be shown on its own.
+export async function diffStat(repo: string, base: string, tip: string): Promise<FileStat[]> {
+  // -z: paths as they are (no C-style quoting of unusual names), NUL after each record.
+  const r = await git(repo, ['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', base, tip]);
+  return r.stdout.split('\0').filter(Boolean).map(l => {
+    const [a, d, ...p] = l.split('\t');
+    const binary = a === '-' && d === '-';
+    return { path: p.join('\t'), added: binary ? 0 : Number(a), deleted: binary ? 0 : Number(d), ...(binary ? { binary } : {}) };
+  });
+}
+
+// The unified diff of one file between two commits, cut at `maxChars`.
+// null: a commit is gone (main's history was rewritten).
+export async function fileDiff(repo: string, base: string, tip: string, path: string, maxChars: number): Promise<{ diff: string; truncated: boolean } | null> {
+  for (const c of [base, tip]) {
+    if ((await git(repo, ['cat-file', '-e', `${c}^{commit}`])).code !== 0) return null;
+  }
+  // --literal-pathspecs: the path is a file name, never a pattern or pathspec magic.
+  const r = await git(repo, ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-U3', base, tip, '--', path]);
+  if (r.code !== 0) return null;
+  if (r.stdout.length <= maxChars) return { diff: r.stdout, truncated: false };
+  const cut = r.stdout.lastIndexOf('\n', maxChars);
+  return { diff: r.stdout.slice(0, cut > 0 ? cut + 1 : maxChars), truncated: true };
+}
+
+// One merge at a time per repository.
+const locks = new Map<string, Promise<unknown>>();
+function serial<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(repo).toLowerCase();
+  const run = (locks.get(key) ?? Promise.resolve()).then(fn, fn);
+  locks.set(key, run.catch(() => {}));
+  return run;
+}
+
+// After a turn: commit everything in the worktree, bring main's new commits
+// in (conflicts stay in the worktree for the agent), then fast-forward main.
+export function commitAndMerge(t: Tree, author: { name: string; email: string }, message: string, conflictFiles: string[]): Promise<MergeOutcome> {
+  return serial(t.repo, async () => {
+    if (conflictFiles.length) {
+      const left = filesWithMarkers(t.path, conflictFiles);
+      if (left.length) return { kind: 'unresolved', files: left };
+    }
+    if ((await dirtyFiles(t.path)).length || (await merging(t.path))) {
+      await git(t.path, ['add', '-A']);
+      const c = await git(t.path, ['commit', '-q', '--no-verify', '-m', message], author);
+      if (c.code !== 0 && !/nothing to commit/.test(c.stdout + c.stderr)) return { kind: 'blocked', reason: (c.stderr || c.stdout).trim().slice(0, 300) };
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const main = await head(t.repo);
+      const mine = await head(t.path);
+      if (!main || !mine) return { kind: 'nothing' };
+      if (await isAncestor(t.path, mine, main)) return { kind: 'nothing' };   // nothing new
+      if (!(await isAncestor(t.path, main, mine))) {
+        const m = await git(t.path, ['merge', '--no-edit', '-q', main, '-m', `合并主目录的最新改动（${author.name}）`], author);
+        if (m.code !== 0) {
+          const files = await conflictedFiles(t.path);
+          if (files.length) return { kind: 'conflict', files };
+          return { kind: 'blocked', reason: (m.stderr || m.stdout).trim().slice(0, 300) };
+        }
+      }
+      const tip = (await head(t.path))!;
+      const ff = await git(t.repo, ['merge', '--ff-only', '-q', tip]);
+      if (ff.code === 0) {
+        const stats = await diffStat(t.repo, main, tip);
+        return { kind: 'merged', sha: tip, base: main, files: stats.map(s => s.path), stats };
+      }
+      if ((await head(t.repo)) === main) {
+        // Main did not move, so git refused for another reason (usually
+        // uncommitted changes in the main checkout that overlap).
+        return { kind: 'blocked', reason: (ff.stderr || ff.stdout).trim().split('\n').slice(0, 4).join(' ').slice(0, 300) };
+      }
+      // Someone committed to main meanwhile: try once more.
+    }
+    return { kind: 'blocked', reason: '主目录在合并期间不断变化' };
+  });
+}
+
+// root: outside any project folder (default ~/.agentchat/wt), so Claude Code
+// and Codex, which look for CLAUDE.md / AGENTS.md in every parent folder, only
+// find the repository's own.
+export function treeFor(root: string, groupId: string, memberName: string, repo: string, index: number): Tree {
+  const g = groupId.slice(0, 8);
+  return {
+    repo,
+    path: join(root, g, memberName, `${index}-${basename(repo)}`),
+    branch: `agentchat/${g}/${memberName}`,
+  };
+}

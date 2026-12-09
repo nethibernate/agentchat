@@ -1,0 +1,179 @@
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { AGENT_MODELS, type AgentModel, type Catalog, type Runtime, type RuntimeInfo } from '@agentchat/shared';
+import { StdioRpc } from './rpc.ts';
+import { agentEnv, registerSecret, type EnvKind } from './env.ts';
+import { DEEPSEEK_PRICES, withTags, type TagOverrides } from './model-meta.ts';
+
+// Which models can join a group, discovered from what is installed:
+//   Claude Code — fixed list (the SDK ships its own Claude Code)
+//   Codex       — `codex app-server` model/list
+//   Kiro        — `kiro-cli chat --list-models`
+//   API models  — <dataDir>/api-models.json, available when their key env var is set
+
+export interface ApiModelConfig {
+  name: string;          // member name, e.g. "grok-4"
+  baseUrl: string;       // OpenAI-compatible, e.g. https://api.x.ai/v1
+  apiKeyEnv: string;     // e.g. XAI_API_KEY
+  model: string;         // model id sent to the API
+  provider?: string;
+  efforts?: string[];    // sent as reasoning_effort when set
+}
+
+export interface CatalogOptions {
+  detect: boolean;              // false in tests
+  apiConfigFile?: string;
+  extra?: AgentModel[];         // tests add models for other runtimes
+  overrides?: () => TagOverrides; // your edits to model tags and "owner may use"
+}
+
+export const runtimeKind = (r: Runtime): 'claude-code' | 'codex' | 'acp' | 'api' =>
+  r === 'codex' ? r : (r.split(':')[0] as 'claude-code' | 'acp' | 'api');
+
+const DEEPSEEK_KEY = 'DEEPSEEK_API_KEY';
+registerSecret(DEEPSEEK_KEY);
+
+// DeepSeek two ways: inside Claude Code (its full tool set, against DeepSeek's
+// Anthropic-compatible endpoint) and through AgentChat's own API adapter.
+// Listed without a key too, as unavailable, so you can see how to turn them on.
+function deepseek(): { models: AgentModel[]; runtimes: RuntimeInfo[] } {
+  const has = !!process.env[DEEPSEEK_KEY];
+  const why = has ? {} : { reason: `没有设置环境变量 ${DEEPSEEK_KEY}` };
+  const runtimes: RuntimeInfo[] = [
+    { runtime: 'claude-code:deepseek', label: 'Claude Code · DeepSeek', available: has, ...why },
+    { runtime: 'api:deepseek', label: 'DeepSeek API', available: has, ...why },
+  ];
+  const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const models: AgentModel[] = [];
+  for (const [model, label] of [['deepseek-flash', 'DeepSeek V4.1 Flash'], ['deepseek-v4-pro', 'DeepSeek V4 Pro']] as const) {
+    models.push({ id: model, model: `${model}[1m]`, runtime: 'claude-code:deepseek', provider: 'DeepSeek', client: 'Claude Code · DeepSeek', efforts, defaultEffort: 'high', note: label, price: DEEPSEEK_PRICES[model] });
+    models.push({ id: `${model}-api`, model, runtime: 'api:deepseek', provider: 'DeepSeek', client: 'DeepSeek API', efforts: [], defaultEffort: '', note: label, price: DEEPSEEK_PRICES[model] });
+  }
+  return { models, runtimes };
+}
+
+export const DEEPSEEK_API: ApiModelConfig = { name: 'deepseek', baseUrl: 'https://api.deepseek.com', apiKeyEnv: DEEPSEEK_KEY, model: 'deepseek-flash', provider: 'DeepSeek' };
+
+// Probes run with the same environment as the runtime they look for, so they
+// find the same program (Codex: PATH without WindowsApps).
+const run = (cmd: string, args: string[], ms: number, kind: EnvKind) => new Promise<{ ok: boolean; out: string }>(res => {
+  execFile(cmd, args, { timeout: ms, windowsHide: true, shell: process.platform === 'win32', env: agentEnv(kind) as NodeJS.ProcessEnv, maxBuffer: 4 * 1024 * 1024 },
+    (err, stdout, stderr) => res({ ok: !err, out: String(stdout) + String(stderr) }));
+});
+
+export class ModelCatalog {
+  private models: AgentModel[];
+  private runtimes: RuntimeInfo[];
+  private apiConfigs = new Map<string, ApiModelConfig>();
+  ready: Promise<void>;
+
+  constructor(private opts: CatalogOptions) {
+    const ds = deepseek();
+    this.models = [...AGENT_MODELS, ...ds.models, ...(opts.extra ?? [])];
+    this.runtimes = [{ runtime: 'claude-code', label: 'Claude Code', available: true }, ...ds.runtimes];
+    this.ready = opts.detect ? this.refresh().catch(() => {}) : Promise.resolve();
+    if (!opts.detect) this.loadApiConfig(false);
+  }
+
+  // Models carry their tags (defaults + your edits) and whether the owner may use them.
+  snapshot(): Catalog {
+    const o = this.opts.overrides?.() ?? {};
+    return { models: this.models.map(m => withTags(m, o)), runtimes: this.runtimes };
+  }
+  get(name: string): AgentModel | undefined {
+    const m = this.models.find(x => x.id === name);
+    return m ? withTags(m, this.opts.overrides?.() ?? {}) : undefined;
+  }
+  apiConfig(runtime: Runtime): ApiModelConfig | undefined {
+    const name = runtime.slice('api:'.length);
+    return name === 'deepseek' ? DEEPSEEK_API : this.apiConfigs.get(name);
+  }
+
+  // Detection can fail for passing reasons (Kiro: "dispatch failure" when its
+  // service is briefly unreachable). Look again when asked, at most once a minute.
+  private lastRefresh = 0;
+  refreshIfStale(): Promise<void> {
+    const flaky = this.runtimes.some(r => !r.available && !/没有安装/.test(r.reason ?? ''));
+    if (!this.opts.detect || !flaky || Date.now() - this.lastRefresh < 60_000) return this.ready;
+    this.ready = this.refresh().catch(() => {});
+    return this.ready;
+  }
+
+  async refresh(): Promise<void> {
+    this.lastRefresh = Date.now();
+    const [codex, kiro] = await Promise.all([this.detectCodex(), this.detectKiro()]);
+    const claudeNames = new Set(AGENT_MODELS.map(m => m.id));
+    const kiroModels = kiro.models.map(m => ({
+      ...m, id: m.id === 'auto' ? 'kiro' : claudeNames.has(m.id) || m.id.startsWith('codex-') ? `kiro-${m.id}` : m.id,
+    }));
+    const ds = deepseek();
+    this.models = [...AGENT_MODELS, ...ds.models, ...codex.models, ...kiroModels, ...(this.opts.extra ?? [])];
+    this.runtimes = [{ runtime: 'claude-code', label: 'Claude Code', available: true }, ...ds.runtimes.slice(0, 1), codex.info, kiro.info, ...ds.runtimes.slice(1)];
+    this.loadApiConfig(true);
+  }
+
+  private loadApiConfig(checkKeys: boolean): void {
+    const file = this.opts.apiConfigFile;
+    if (!file || !existsSync(file)) return;
+    let list: ApiModelConfig[] = [];
+    try { list = JSON.parse(readFileSync(file, 'utf8')) as ApiModelConfig[]; } catch { return; }
+    for (const c of list) {
+      registerSecret(c.apiKeyEnv);
+      const runtime = `api:${c.name}` as Runtime;
+      const hasKey = !checkKeys || !!process.env[c.apiKeyEnv];
+      this.runtimes = this.runtimes.filter(r => r.runtime !== runtime).concat({
+        runtime, label: `API · ${c.provider ?? c.baseUrl}`, available: hasKey, ...(hasKey ? {} : { reason: `没有设置环境变量 ${c.apiKeyEnv}` }),
+      });
+      this.models = this.models.filter(m => m.id !== c.name);
+      if (!hasKey) continue;
+      this.apiConfigs.set(c.name, c);
+      this.models.push({
+        id: c.name, model: c.model, runtime, provider: c.provider ?? 'API', client: `API · ${c.model}`,
+        efforts: c.efforts ?? [], defaultEffort: c.efforts?.[Math.floor((c.efforts.length - 1) / 2)] ?? '',
+      });
+    }
+  }
+
+  private async detectCodex(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
+    const info: RuntimeInfo = { runtime: 'codex', label: 'Codex CLI', available: false };
+    if (!(await run('codex', ['--version'], 15000, 'codex')).ok) return { models: [], info: { ...info, reason: '没有安装 Codex CLI' } };
+    const rpc = new StdioRpc('codex', ['app-server'], { env: agentEnv('codex') });
+    try {
+      await rpc.request('initialize', { clientInfo: { name: 'agentchat', title: 'AgentChat', version: '0.1' }, capabilities: { experimentalApi: true, requestAttestation: false } }, 30000);
+      rpc.notify('initialized', {});
+      const res = await rpc.request<{ data: { model: string; displayName: string; hidden: boolean; supportedReasoningEfforts: { reasoningEffort: string }[]; defaultReasoningEffort: string }[] }>('model/list', {}, 30000);
+      const models = res.data.filter(m => !m.hidden).map(m => {
+        const efforts = m.supportedReasoningEfforts.map(e => e.reasoningEffort);
+        const def = efforts.includes('medium') ? 'medium' : m.defaultReasoningEffort;
+        return {
+          id: `codex-${m.model.replace(/^gpt-/, '')}`, model: m.model, runtime: 'codex' as const, provider: 'OpenAI',
+          client: 'Codex CLI', efforts, defaultEffort: def,
+        };
+      });
+      return { models, info: { ...info, available: models.length > 0, ...(models.length ? {} : { reason: 'Codex 没有返回可用模型' }) } };
+    } catch (err) {
+      return { models: [], info: { ...info, reason: `Codex 无法启动：${String((err as Error).message).slice(0, 120)}` } };
+    } finally {
+      rpc.close();
+    }
+  }
+
+  private async detectKiro(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
+    const info: RuntimeInfo = { runtime: 'acp:kiro', label: 'Kiro CLI', available: false };
+    let r = await run('kiro-cli', ['chat', '--list-models'], 30000, 'acp');
+    if (!r.ok && !/not recognized|ENOENT|找不到/i.test(r.out)) {
+      await new Promise(res => setTimeout(res, 3000));
+      r = await run('kiro-cli', ['chat', '--list-models'], 30000, 'acp');
+    }
+    if (!r.ok) return { models: [], info: { ...info, reason: /not recognized|ENOENT|找不到/i.test(r.out) ? '没有安装 Kiro CLI' : `Kiro 无法列出模型：${r.out.trim().slice(0, 120)}` } };
+    const models: AgentModel[] = [];
+    for (const line of r.out.split(/\r?\n/)) {
+      const m = line.match(/^\s*\*?\s*([a-z0-9][\w.-]*)\s+([\d.]+x credits)\s+(.*)$/i);
+      if (!m) continue;
+      const [, id, credits, desc] = m;
+      const provider = /^claude/.test(id!) ? 'Anthropic' : /^gpt/.test(id!) ? 'OpenAI' : /^grok/.test(id!) ? 'xAI' : id === 'auto' ? 'Kiro' : desc!.split(' ')[0]!;
+      models.push({ id: id!, model: id === 'auto' ? '' : id!, runtime: 'acp:kiro', provider, client: 'Kiro CLI', efforts: [], defaultEffort: '', note: credits });
+    }
+    return { models, info: { ...info, available: models.length > 0, ...(models.length ? {} : { reason: '没有读到 Kiro 的模型列表' }) } };
+  }
+}

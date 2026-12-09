@@ -1,0 +1,301 @@
+import { resolve } from 'node:path';
+import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type ApprovalRequest, type TurnRequest } from './adapter.ts';
+import { agentEnv } from './env.ts';
+import { textToolGuide } from './group-tools.ts';
+import { EventQueue, RpcError, StdioRpc } from './rpc.ts';
+
+// Agents that speak the Agent Client Protocol over stdio (Kiro CLI today;
+// Gemini CLI and others work the same way). One process per turn; the agent
+// keeps sessions itself, so session/load continues a member's conversation.
+// Group tools reach the agent as an MCP server over HTTP (toolsUrl).
+//
+// Permissions: the agent asks with session/request_permission; each request
+// goes to the group's approve() by tool kind (execute → command rules,
+// edit → path rules). "Always" options are never picked: the group keeps its
+// own rules.
+
+export interface AcpAgentConfig {
+  label: string;
+  command: string;
+  args: string[];
+  modelFlag?: string;    // passes the member's model on the command line
+}
+
+// Mutable so tests can shorten it.
+export const ACP_LIMITS = {
+  cancelGraceMs: 15_000,   // after a stop, how long the agent gets to wind down before it is closed
+};
+
+export const ACP_AGENTS: Record<string, AcpAgentConfig> = {
+  // The v3 engine needs an interactive Kiro sign-in even when `kiro-cli chat` works.
+  kiro: { label: 'Kiro CLI', command: 'kiro-cli', args: ['acp', '--agent-engine', 'v2'], modelFlag: '--model' },
+};
+
+type ToolCall = {
+  toolCallId: string; title?: string | null; name?: string | null; kind?: string | null; status?: string | null;
+  rawInput?: unknown; locations?: { path: string }[] | null;
+  content?: { type?: string; content?: { type?: string; text?: string }; path?: string }[] | null; rawOutput?: unknown;
+};
+
+// What a finished tool call returned: its text content, a diff's file, or the raw output.
+function acpText(tc: ToolCall): string {
+  const parts = (tc.content ?? []).map(c => (c.type === 'content' ? c.content?.text ?? '' : c.type === 'diff' ? `修改 ${c.path ?? ''}` : '')).filter(Boolean);
+  if (parts.length) return parts.join('\n');
+  if (tc.rawOutput === undefined || tc.rawOutput === null) return '';
+  return typeof tc.rawOutput === 'string' ? tc.rawOutput : JSON.stringify(tc.rawOutput);
+}
+
+export class AcpAdapter implements AgentAdapter {
+  constructor(private agents: Record<string, AcpAgentConfig> = ACP_AGENTS) {}
+
+  async *run(req: TurnRequest): AsyncIterable<AgentEvent> {
+    const name = req.runtime.slice('acp:'.length);
+    const cfg = this.agents[name];
+    if (!cfg) { yield { type: 'error', message: `未配置 ACP 运行方式：${name}` }; return; }
+    const q = new EventQueue<AgentEvent>();
+    const turn = new AcpTurn(req, q, cfg);
+    const driving = turn.drive()
+      .catch(err => q.push(turn.failure(err)))
+      .finally(() => q.end());
+    try {
+      for await (const ev of q) yield ev;
+    } finally {
+      turn.dispose();
+      await driving;
+    }
+  }
+}
+
+class AcpTurn {
+  private rpc: StdioRpc;
+  private sessionId = '';
+  private loading = false;            // session/load replays history as updates; ignore it
+  private tools = new Map<string, ToolCall>();
+  private reported = new Set<string>();
+  private finishedTools = new Set<string>();
+  private segment = '';
+  private lastSegment = '';
+  private inText = false;
+  private credits = 0;
+  private contextPct: number | null = null;  // Kiro reports how full the context is, in percent
+  private mcpBlocked = false;
+  private t0 = Date.now();
+  private cwd: string;
+  private killTimer: NodeJS.Timeout | null = null;
+  // Stop: ask the agent to cancel; an agent that does not wind down in time is
+  // closed (session/prompt then fails and the turn ends as stopped).
+  private onAbort = () => {
+    if (this.sessionId) this.rpc.notify('session/cancel', { sessionId: this.sessionId });
+    this.killTimer ??= setTimeout(() => this.rpc.close(), ACP_LIMITS.cancelGraceMs);
+    this.killTimer.unref?.();
+  };
+
+  constructor(private req: TurnRequest, private out: EventQueue<AgentEvent>, private cfg: AcpAgentConfig) {
+    this.cwd = (req.editsAllowed && req.writableDirs.find(d => req.cwds.includes(d))) || req.cwds[0]!;
+    const args = [...cfg.args, ...(cfg.modelFlag && req.model ? [cfg.modelFlag, req.model] : [])];
+    this.rpc = new StdioRpc(cfg.command, args, { cwd: this.cwd, env: agentEnv('acp') });
+    this.rpc.onNotification((m, p) => this.onNotification(m, p));
+    this.rpc.onRequest((m, p) => this.onRequest(m, p));
+    req.signal.addEventListener('abort', this.onAbort);
+  }
+
+  async drive(): Promise<void> {
+    const { req, rpc } = this;
+    if (req.signal.aborted) { this.out.push({ type: 'error', message: '已被停止' }); return; }
+    const init = await rpc.request<{ agentCapabilities?: { loadSession?: boolean; mcpCapabilities?: { http?: boolean }; sessionCapabilities?: { additionalDirectories?: unknown } } }>('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'agentchat', title: 'AgentChat', version: '0.1' },
+    }, 90000);
+    const caps = init.agentCapabilities ?? {};
+    const mcpServers = req.toolsUrl && caps.mcpCapabilities?.http ? [{ type: 'http', name: 'agentchat', url: req.toolsUrl, headers: [] }] : [];
+    const extraDirs = req.cwds.filter(d => d !== this.cwd);
+    const dirs = caps.sessionCapabilities?.additionalDirectories && extraDirs.length ? { additionalDirectories: extraDirs } : {};
+
+    let session: { models?: { currentModelId?: string } } = {};
+    let fresh = true;
+    if (req.resumeId) {
+      if (!caps.loadSession) { this.out.push({ type: 'error', message: `${this.cfg.label} 不支持继续之前的会话`, resumeFailed: true }); return; }
+      this.loading = true;
+      try {
+        session = await rpc.request('session/load', { sessionId: req.resumeId, cwd: this.cwd, mcpServers, ...dirs }, 120000) ?? {};
+      } catch (err) {
+        this.out.push({ type: 'error', message: `无法继续之前的 ${this.cfg.label} 会话：${errText(err)}`, resumeFailed: true });
+        return;
+      } finally {
+        this.loading = false;
+      }
+      this.sessionId = req.resumeId;
+      fresh = false;
+    } else {
+      const s = await rpc.request<{ sessionId: string; models?: { currentModelId?: string } }>('session/new', { cwd: this.cwd, mcpServers, ...dirs }, 120000);
+      this.sessionId = s.sessionId;
+      session = s;
+    }
+    this.out.push({ type: 'session', id: this.sessionId });
+    const current = session.models?.currentModelId;
+    if (req.model && current && current !== req.model) {
+      await rpc.request('session/set_model', { sessionId: this.sessionId, modelId: req.model }, 30000).catch(() => {});
+    }
+    if (req.signal.aborted) { this.out.push({ type: 'error', message: '已被停止' }); return; }
+
+    // No system-prompt capability in ACP agents we know: the member's standing
+    // instructions open the first message of a session instead. Without MCP
+    // (not supported, or switched off — Kiro reports "mcp/governance_disabled"),
+    // the group tools are offered as text calls the runner picks up.
+    const toolsReachable = mcpServers.length > 0 && !this.mcpBlocked;
+    const guide = !toolsReachable && req.tools.length ? `\n\n${textToolGuide(req.tools)}` : '';
+    const text = (fresh ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt) + guide;
+    const res = await rpc.request<{ stopReason: string }>('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 0);
+    for (const id of this.reported) if (!this.finishedTools.has(id)) this.out.push({ type: 'tool_result', id, ok: res.stopReason === 'end_turn' });
+    const durationMs = Date.now() - this.t0;
+    if (this.contextPct !== null) this.out.push({ type: 'context', used: Math.round(this.contextPct), window: 100 });
+    const usageText = this.credits ? `${this.credits.toFixed(this.credits < 1 ? 3 : 2)} credits` : '';
+    const body = this.segment.trim() ? this.segment : this.lastSegment;
+    if (res.stopReason === 'cancelled' || req.signal.aborted) {
+      this.out.push({ type: 'error', message: '已被停止' });
+    } else if (res.stopReason === 'refusal') {
+      this.out.push({ type: 'result', text: `${this.cfg.label} 拒绝了这个请求`, isError: true, costUsd: 0, durationMs, ...(usageText ? { usageText } : {}) });
+    } else {
+      const note = res.stopReason === 'end_turn' ? '' : `（${res.stopReason === 'max_tokens' ? '回复达到长度上限' : '达到单轮请求上限'}）`;
+      this.out.push({ type: 'result', text: body + (note && body ? `\n\n${note}` : note), isError: false, costUsd: 0, durationMs, ...(usageText ? { usageText } : {}) });
+    }
+  }
+
+  failure(err: unknown): AgentEvent {
+    if (this.req.signal.aborted) return { type: 'error', message: '已被停止' };
+    let message = errText(err);
+    if (/ENOENT|not recognized|找不到/.test(message + this.rpc.stderrTail(200))) message = `找不到 ${this.cfg.command} 命令，请先安装 ${this.cfg.label} 并登录`;
+    return { type: 'error', message: message.slice(0, 500) };
+  }
+
+  dispose(): void {
+    this.req.signal.removeEventListener('abort', this.onAbort);
+    if (this.killTimer) clearTimeout(this.killTimer);
+    this.rpc.close();
+  }
+
+  // ---- what the agent reports ----
+
+  private onNotification(method: string, p: any): void {
+    if (method === '_kiro.dev/mcp/governance_disabled') { this.mcpBlocked = true; return; }
+    if (method === '_kiro.dev/metadata') {
+      const mu = Array.isArray(p?.meteringUsage) ? p.meteringUsage as { value?: number; unit?: string }[] : [];
+      const c = mu.filter(x => /credit/i.test(String(x.unit ?? ''))).reduce((s, x) => s + (Number(x.value) || 0), 0);
+      if (c) this.credits = c;
+      if (typeof p?.contextUsagePercentage === 'number' && !this.loading) this.contextPct = p.contextUsagePercentage;
+      return;
+    }
+    if (method !== 'session/update' || this.loading) return;
+    if (p?.sessionId && this.sessionId && p.sessionId !== this.sessionId) return;
+    const u = p?.update ?? {};
+    switch (u.sessionUpdate) {
+      case 'agent_message_chunk': {
+        const t = u.content?.type === 'text' ? String(u.content.text ?? '') : '';
+        if (!t) return;
+        if (!this.inText) {
+          if (this.segment.trim()) this.lastSegment = this.segment;
+          this.segment = '';
+          this.inText = true;
+          this.out.push({ type: 'segment' });
+        }
+        this.segment += t;
+        this.out.push({ type: 'text_delta', text: t });
+        return;
+      }
+      case 'tool_call':
+      case 'tool_call_update':
+        this.onTool(u as ToolCall);
+        return;
+      case 'usage_update':
+        if (u.cost?.currency && /credit/i.test(u.cost.currency) && Number(u.cost.amount)) this.credits = Number(u.cost.amount);
+        return;
+    }
+  }
+
+  private onTool(u: ToolCall): void {
+    const prev = this.tools.get(u.toolCallId);
+    const tc: ToolCall = { ...prev, ...Object.fromEntries(Object.entries(u).filter(([, v]) => v !== null && v !== undefined)) } as ToolCall;
+    this.tools.set(u.toolCallId, tc);
+    this.inText = false;
+    const hadInput = !!prev && Object.keys(obj(prev.rawInput)).length > 0;
+    const nowInput = Object.keys(obj(tc.rawInput)).length > 0;
+    if (!this.reported.has(tc.toolCallId) || (!hadInput && nowInput)) {
+      // Agents often send the input in a later update; report the call again then.
+      this.reported.add(tc.toolCallId);
+      const shown = this.display(tc);
+      this.out.push({ type: 'tool_call', id: tc.toolCallId, name: shown.name, input: shown.input });
+    }
+    if ((tc.status === 'completed' || tc.status === 'failed') && !this.finishedTools.has(tc.toolCallId)) {
+      this.finishedTools.add(tc.toolCallId);
+      this.out.push({ type: 'tool_result', id: tc.toolCallId, ok: tc.status === 'completed', text: acpText(tc) });
+    }
+  }
+
+  // A call to our own MCP server: kind "other", and both the server name and
+  // a group tool name appear as words. A shell command or search that merely
+  // mentions "update_task" must not pass as one (group tools skip approval).
+  private groupTool(tc: ToolCall): string | undefined {
+    if (tc.kind && tc.kind !== 'other') return undefined;
+    const hay = `${tc.name ?? ''} ${tc.title ?? ''}`;
+    if (!/(^|[^\w])agentchat([^\w]|$)/i.test(hay)) return undefined;
+    return this.req.tools.map(t => t.name).find(n => new RegExp(`(^|[^\\w])${n}([^\\w]|$)`).test(hay));
+  }
+
+  // How a call shows in the chat: as the matching Claude-style tool when there is one.
+  private display(tc: ToolCall): { name: string; input: Record<string, unknown> } {
+    const g = this.groupTool(tc);
+    if (g) return { name: GROUP_TOOL_PREFIX + g, input: obj(tc.rawInput) };
+    const ask = this.asApproval(tc);
+    if (ask) return { name: ask.tool, input: ask.input };
+    return { name: tc.title || tc.name || '工具', input: {} };
+  }
+
+  // The same mapping the group's permission rules understand.
+  private asApproval(tc: ToolCall): Omit<ApprovalRequest, 'signal'> | null {
+    const raw = obj(tc.rawInput);
+    const path = str(raw.path) || str(raw.file_path) || str(raw.filePath) || tc.locations?.[0]?.path || '';
+    const abs = path ? resolve(this.cwd, path) : '';
+    switch (tc.kind) {
+      case 'execute': {
+        const command = str(raw.command) || str(raw.cmd) || tc.title || '';
+        return { tool: 'Bash', input: { command } };
+      }
+      case 'edit': case 'delete': case 'move':
+        return abs ? { tool: tc.kind === 'edit' && /creat|new/i.test(`${tc.title} ${str(raw.command)}`) ? 'Write' : 'Edit', input: { file_path: abs } } : null;
+      case 'read':
+        return abs ? { tool: 'Read', input: { file_path: abs } } : null;
+      case 'search':
+        return { tool: 'Grep', input: { pattern: str(raw.pattern) || str(raw.query) || tc.title || '', ...(abs ? { path: abs } : {}) } };
+      case 'fetch':
+        return { tool: 'WebFetch', input: { url: str(raw.url) || tc.title || '' } };
+      default:
+        return null;
+    }
+  }
+
+  // ---- what the agent asks ----
+
+  private async onRequest(method: string, p: any): Promise<unknown> {
+    if (method !== 'session/request_permission') throw new RpcError(-32601, `AgentChat 不支持 ${method}`);
+    const known = this.tools.get(p.toolCall?.toolCallId);
+    const tc: ToolCall = { ...known, ...Object.fromEntries(Object.entries(p.toolCall ?? {}).filter(([, v]) => v !== null && v !== undefined)) } as ToolCall;
+    const options = (p.options ?? []) as { optionId: string; kind: string }[];
+    const pick = (allow: boolean) => {
+      const o = options.find(x => x.kind === (allow ? 'allow_once' : 'reject_once'))
+        ?? options.find(x => x.kind.startsWith(allow ? 'allow' : 'reject'));
+      return o ? { outcome: { outcome: 'selected', optionId: o.optionId } } : { outcome: { outcome: 'cancelled' } };
+    };
+    if (this.req.signal.aborted) return { outcome: { outcome: 'cancelled' } };
+    // The group's own tools never need a person.
+    if (this.groupTool(tc)) return pick(true);
+    const ask = this.asApproval(tc) ?? { tool: tc.name || tc.title || 'tool', input: obj(tc.rawInput) };
+    const r = await this.req.approve({ ...ask, signal: this.req.signal });
+    // ACP has no reason field on a refusal; the model sees the tool failed.
+    return pick(r.allow);
+  }
+}
+
+const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {});
+const str = (v: unknown) => (typeof v === 'string' ? v : '');
+const errText = (err: unknown) => String((err as Error)?.message ?? err);

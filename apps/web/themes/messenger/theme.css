@@ -1,0 +1,121 @@
+/* 飞书风 (messenger) — a familiar IM.
+ * Conversation list with group mosaics, bubbles, message cards with a colored
+ * strip, a pinned "待处理" across all groups and a 待处理 tab beside the chat.
+ * Light and dark color modes. */
+
+:root {
+  --ac-canvas: #EEF0F3;
+  --ac-surface: #FFFFFF;
+  --ac-raised: #FFFFFF;
+  --ac-sunk: #F2F3F5;
+  --ac-hover: #E8EAED;
+  --ac-selected: #E1EAFF;
+  --ac-line: #DEE0E3;
+  --ac-line-strong: #D0D3D6;
+  --ac-ink: #1F2329;
+  --ac-ink-2: #646A73;
+  --ac-ink-3: #8F959E;
+  --ac-accent: #3370FF;  --ac-accent-soft: #E1EAFF;  --ac-accent-ink: #245BDB;
+  --ac-attn: #D25F00;    --ac-attn-soft: #FFF3E5;    --ac-attn-line: #FFE1BD;
+  --ac-run: #3370FF;     --ac-run-soft: #E1EAFF;     --ac-run-ink: #245BDB;
+  --ac-ok: #2EA121;      --ac-ok-soft: #E4F5E2;
+  --ac-err: #F54A45;     --ac-err-soft: #FDE7E6;
+  --ac-q: #7F3BF5;       --ac-q-soft: #EFE6FE;
+  --ac-gold: #FF8800;    --ac-gold-soft: #FFF3E5;    --ac-gold-ink: #D25F00;  --ac-on-gold: #FFFFFF;
+  --ac-mine-bg: #E1EAFF;
+  --ac-bubble-bg: #F2F3F5;
+  --ac-av-0: #3370FF; --ac-av-1: #00A3A3; --ac-av-2: #7F3BF5; --ac-av-3: #E0703F;
+  --ac-av-4: #2B9BD1; --ac-av-5: #FF8800; --ac-av-6: #E5487F; --ac-av-7: #4E8A1E;
+  --ac-rail-bg: #EEF0F3;
+  --ac-list-bg: #F7F8FA;
+  --ac-inspector-bg: #F7F8FA;
+  --ac-font: "PingFang SC", "Microsoft YaHei", "Helvetica Neue", system-ui, sans-serif;
+  --ac-radius: 6px;
+  --ac-radius-lg: 10px;
+  --ac-avatar-radius-ai: 10px;
+  --ac-rail-w: 68px;
+  --ac-list-w: 288px;
+  --ac-inspector-w: 336px;
+  --ac-chat-pad: 20px;
+  --ms-tile: #FFFFFF;
+  --ms-inbox: #FFF8EE;
+  --ms-inbox-hover: #FFF1DD;
+  --ms-pin: #FFF3E5;
+  --ms-ok-ink: #23831A;
+  --ms-card-shadow: 0 2px 8px rgba(31, 35, 41, .05);
+}
+
+[data-mode="dark"] {
+  --ac-canvas: #16181C;
+  --ac-surface: #1B1D21;
+  --ac-raised: #23262B;
+  --ac-sunk: #15171A;
+  --ac-hover: #2A2D33;
+  --ac-selected: #24324F;
+  --ac-line: #2E3137;
+  --ac-line-strong: #3D4148;
+  --ac-ink: #E6E8EB;
+  --ac-ink-2: #A3A8B0;
+  --ac-ink-3: #737882;
+  --ac-accent: #4C82FF;  --ac-accent-soft: rgba(76, 130, 255, .18);  --ac-accent-ink: #9AB8FF;  --ac-accent-fill: #2F63E0;
+  --ac-attn: #FF9A2E;    --ac-attn-soft: rgba(255, 154, 46, .14);    --ac-attn-line: rgba(255, 154, 46, .4);  --ac-on-attn: #1C1104;
+  --ac-run: #4C82FF;     --ac-run-soft: rgba(76, 130, 255, .16);     --ac-run-ink: #9AB8FF;
+  --ac-ok: #4CC25A;      --ac-ok-soft: rgba(76, 194, 90, .14);
+  --ac-err: #FF6B66;     --ac-err-soft: rgba(255, 107, 102, .15);
+  --ac-q: #A97BFF;       --ac-q-soft: rgba(169, 123, 255, .15);
+  --ac-gold: #FF9A2E;    --ac-gold-soft: rgba(255, 154, 46, .16);    --ac-gold-ink: #FFB566;  --ac-on-gold: #1C1104;
+  --ac-mine-bg: #24324F;
+  --ac-bubble-bg: #282B31;
+  --ac-rail-bg: #121417;
+  --ac-list-bg: #191B1F;
+  --ac-inspector-bg: #191B1F;
+  --ms-tile: #23262B;
+  --ms-inbox: rgba(255, 154, 46, .1);
+  --ms-inbox-hover: rgba(255, 154, 46, .16);
+  --ms-pin: rgba(255, 154, 46, .12);
+  --ms-ok-ink: #7ED889;
+  --ms-card-shadow: none;
+}
+
+.rail { border-right: 0; }
+.ws-item { background: var(--ms-tile); box-shadow: 0 0 0 1px var(--ac-line); }
+.ws-item.on { box-shadow: none; }
+.sidebar { border-left: 1px solid var(--ac-line); }
+.ws-mark { background: var(--ac-accent-fill); color: var(--ac-on-accent); }
+.group-list { padding: 0 0 10px; }
+.cv, .inbox-row { border-radius: 0; padding: 10px 14px; }
+.inbox-row { background: var(--ms-inbox); margin-bottom: 0; }
+.inbox-row:hover { background: var(--ms-inbox-hover); filter: none; }
+.inbox-row .inbox-ico { background: linear-gradient(135deg, #FF9D2E, #FF7A00); color: #FFFFFF; }
+.cv .g-prog { display: none; }
+
+/* IM header */
+.head-im { padding-top: 12px; }
+.head-im .group-title { font-size: 16px; }
+.head-im .state-pill.need-user { border-radius: 4px; height: 20px; }
+.pinbar { background: var(--ms-pin); }
+
+/* messages: who and when above the bubble, quietly */
+.msg-meta .name { font-weight: 400; font-size: 12px; color: var(--ac-ink-3); }
+.msg.mine .msg-meta .name { display: none; }
+.msg .avatar { width: 36px; height: 36px; font-size: 14px; }
+.avatar.ai::after { content: "AI"; position: absolute; right: -4px; bottom: -4px; height: 13px; padding: 0 3px; border-radius: 3px; background: var(--ms-tile); color: var(--ac-ink-2); font-size: 8.5px; line-height: 13px; font-weight: 700; box-shadow: 0 0 0 1px var(--ac-line); }
+.avatar.xs.ai::after, .avatar.sm.ai::after, .mosaic .avatar::after { display: none; }
+
+/* message cards: a colored strip on top */
+.question, .merge-card { width: 420px; max-width: 100%; box-shadow: var(--ms-card-shadow); }
+.q-head { font-weight: 600; font-size: 14px; }
+.merge-card .mc-head { background: var(--ac-ok-soft); }
+.merge-card .mc-head .mc-title, .merge-card .mc-head .mc-title b { color: var(--ms-ok-ink); }
+
+/* the drawer */
+.insp-tabs { background: var(--ac-surface); }
+.insp-tabs button { flex: 1; justify-content: center; }
+.insp-tabs button.on { color: var(--ac-accent); border-bottom-color: var(--ac-accent); }
+.insp-tabs button.hot .cnt { background: none; color: var(--ac-attn); font-weight: 600; padding: 0; }
+.att-drawer > .att-item { padding: 0; overflow: hidden; }
+.att-drawer > .att-item > .approval { padding: 12px 14px; }
+.att-drawer > .att-item > .approval .ap-head { margin: -12px -14px 10px; padding: 9px 14px; background: var(--ac-attn-soft); color: var(--ac-attn); font-weight: 500; }
+.att-drawer > .att-item > .approval .ap-head b { color: var(--ac-ink); }
+.att-drawer > .att-item > .question { border: 0; }
+.att-drawer .btn.primary { background: var(--ac-accent-fill); }

@@ -1,0 +1,30 @@
+{
+  "id": "mint",
+  "name": "薄荷",
+  "version": "1.0.0",
+  "author": "你的名字",
+  "description": "最小的示例主题：用港湾的布局，只换一套绿色的配色。复制这个文件夹改起来。",
+  "scheme": "light",
+  "modes": ["light", "dark"],
+  "layout": {
+    "groupList": "conversations",
+    "groupHeader": "crew",
+    "messages": "bubbles",
+    "attention": ["crew", "inbox"],
+    "inspector": "tabs",
+    "tasks": "lanes",
+    "statusBar": false
+  },
+  "options": [
+    {
+      "id": "band",
+      "label": "队伍栏",
+      "default": "light",
+      "choices": [{ "value": "light", "label": "浅色" }, { "value": "dark", "label": "深色" }]
+    }
+  ],
+  "swatches": {
+    "light": ["#EEF4F1", "#FFFFFF", "#10A37F", "#FFFFFF", "#F6FAF8"],
+    "dark": ["#121A17", "#16201C", "#2BC49B", "#16201C", "#141D19"]
+  }
+}

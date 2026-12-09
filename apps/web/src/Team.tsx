@@ -1,0 +1,189 @@
+import { useEffect, useState } from 'react';
+import type { InviteInfo, ShareState, UserInfo } from '@agentchat/shared';
+import { api } from './api.ts';
+import { actions, useStore } from './store.ts';
+import { Avatar } from './parts.tsx';
+import { Modal, useSubmit } from './Modals.tsx';
+
+const ago = (ts: number) => {
+  const s = (Date.now() - ts) / 1000;
+  return s < 60 ? '刚刚' : s < 3600 ? `${Math.round(s / 60)} 分钟前` : s < 86400 ? `${Math.round(s / 3600)} 小时前` : new Date(ts).toLocaleDateString('zh-CN');
+};
+const left = (ts: number) => {
+  const h = (ts - Date.now()) / 3600_000;
+  return h >= 1 ? `${Math.floor(h)} 小时后失效` : `${Math.max(1, Math.round(h * 60))} 分钟后失效`;
+};
+const isLocal = (origin: string) => /^https?:\/\/(localhost|127\.|\[::1\])/.test(origin);
+
+function CopyButton({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return <button className="btn ghost sm" onClick={async () => { await navigator.clipboard.writeText(text); setDone(true); setTimeout(() => setDone(false), 1500); }}>{done ? '已复制' : '复制'}</button>;
+}
+
+// The creator's panel: LAN sharing, invite / reset links, accounts.
+export function TeamModal({ onClose }: { onClose: () => void }) {
+  const [share, setShare] = useState<ShareState | null>(null);
+  const [links, setLinks] = useState<InviteInfo[]>([]);
+  const [fresh, setFresh] = useState<{ code: string; kind: 'join' | 'reset'; userId?: string } | null>(null);
+  const [base, setBase] = useState('');
+  const users = useStore(s => s.users);
+  const me = useStore(s => s.me)!;
+
+  const loadLinks = async () => setLinks((await api<{ invites: InviteInfo[] }>('GET', '/api/invites')).invites);
+  useEffect(() => {
+    api<ShareState>('GET', '/api/share').then(setShare).catch(() => {});
+    void loadLinks();
+    void actions.loadUsers();
+  }, []);
+
+  // Where colleagues should open links: the first real LAN address when this page is on localhost.
+  const real = (share?.urls ?? []).filter(u => !u.virtual).map(u => u.url);
+  const bases = [...new Set([location.origin, ...real, ...(share?.urls ?? []).map(u => u.url)])];
+  const chosen = base && bases.includes(base) ? base : isLocal(location.origin) && real[0] ? real[0] : location.origin;
+  const linkFor = (kind: 'join' | 'reset', code: string) => `${chosen}/${kind}/${code}`;
+
+  const toggle = useSubmit(async () => { setShare(await api<ShareState>('PUT', '/api/share', { enabled: !share?.enabled })); });
+  const invite = useSubmit(async () => {
+    const { code } = await api<{ code: string }>('POST', '/api/invites');
+    setFresh({ code, kind: 'join' });
+    await loadLinks();
+  });
+  const act = async (fn: () => Promise<void>) => { try { await fn(); } catch (e) { alert((e as Error).message); } };
+  const resetLink = (u: UserInfo) => act(async () => {
+    const { code } = await api<{ code: string }>('POST', `/api/users/${u.id}/reset-link`);
+    setFresh({ code, kind: 'reset', userId: u.id });
+    await loadLinks();
+  });
+  const setDisabled = (u: UserInfo, disabled: boolean) => act(async () => {
+    if (disabled && !confirm(`停用 ${u.name}？对方会立刻退出登录，之后不能再登录，直到你重新启用。群聊记录保留。`)) return;
+    await api('PATCH', `/api/users/${u.id}`, { disabled });
+    await actions.loadUsers();
+  });
+  const revoke = (code: string) => act(async () => {
+    await api('DELETE', `/api/invites/${code}`);
+    if (fresh?.code === code) setFresh(null);
+    await loadLinks();
+  });
+
+  return (
+    <Modal title="团队" sub="邀请同事、管理账号、在局域网里共享。所有 AI 都在这台电脑上运行，同事不需要安装任何东西。" onClose={onClose} wide>
+      <section className="team-sec">
+        <div className="team-head">
+          <h4>局域网共享</h4>
+          {share && share.source !== 'env' && (
+            <button className={`switch ${share.enabled ? 'on' : ''}`} disabled={toggle.busy} onClick={toggle.run} aria-label="局域网共享"><i /></button>
+          )}
+        </div>
+        {!share ? <div className="muted small">读取中…</div> : !share.enabled ? (
+          <div className="muted small">关闭中：只有这台电脑能打开 AgentChat。打开后，同一局域网里的同事可以用这台电脑的局域网地址访问。</div>
+        ) : (
+          <>
+            <div className="muted small">{share.source === 'env' ? '启动时设置了 HOST，一直开启（要关闭请去掉 HOST 重新启动）。' : '已开启，同事可以打开：'}</div>
+            {share.urls.filter(u => !u.virtual).map(u => (
+              <div key={u.url} className="invite"><code>{u.url}</code><small className="muted">{u.iface}</small><CopyButton text={u.url} /></div>
+            ))}
+            {share.urls.some(u => u.virtual) && (
+              <details className="muted small">
+                <summary>虚拟网卡上的地址（虚拟机、WSL 用，其他电脑一般连不上）</summary>
+                {share.urls.filter(u => u.virtual).map(u => <div key={u.url}><code>{u.url}</code> {u.iface}</div>)}
+              </details>
+            )}
+            {!share.webBuilt && <div className="warn-box">现在是开发模式（npm run dev），后端没有网页可提供，同事打开上面的地址会看不到界面。请先运行 <code>npm run build</code>，再用 <code>npm start</code> 启动。</div>}
+            {share.errors.map(e => <div key={e} className="error">{e}</div>)}
+            <div className="muted small">Windows 第一次开启时可能弹出防火墙提示，需要允许 Node.js 访问「专用网络」。连不上时先检查两台电脑是否在同一网络。</div>
+          </>
+        )}
+        {toggle.error && <div className="error">{toggle.error}</div>}
+      </section>
+
+      <section className="team-sec">
+        <div className="team-head">
+          <h4>邀请链接</h4>
+          <button className="btn primary sm" disabled={invite.busy} onClick={invite.run}>生成邀请链接</button>
+        </div>
+        {bases.length > 1 && (
+          <label className="muted small row">链接使用的地址
+            <select value={chosen} onChange={e => setBase(e.target.value)}>{bases.map(b => <option key={b}>{b}</option>)}</select>
+          </label>
+        )}
+        {isLocal(chosen) && <div className="warn-box">链接里的 {new URL(chosen).host} 只在这台电脑上有效。要让其他电脑上的同事加入，先打开上面的「局域网共享」。</div>}
+        {invite.error && <div className="error">{invite.error}</div>}
+        {links.length === 0 ? <div className="muted small">没有待使用的链接。邀请链接 24 小时内有效、只能用一次。</div> : (
+          <ul className="link-list">
+            {links.map(l => (
+              <li key={l.code} className={fresh?.code === l.code ? 'fresh' : ''}>
+                <div className="link-info">
+                  <b>{l.kind === 'join' ? '邀请链接' : `${l.userName} 的重置密码链接`}</b>
+                  <small>{ago(l.createdAt)}生成 · {left(l.expiresAt)}</small>
+                  <code>{linkFor(l.kind, l.code)}</code>
+                </div>
+                <CopyButton text={linkFor(l.kind, l.code)} />
+                <button className="btn ghost sm" onClick={() => revoke(l.code)}>撤销</button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="team-sec">
+        <div className="team-head"><h4>账号 <small>{users.length} 人</small></h4></div>
+        <ul className="people">
+          {users.map(u => (
+            <li key={u.id} className={u.disabled ? 'off' : ''}>
+              <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.disabled ? undefined : u.online} />
+              <div className="p-info">
+                <b>{u.name}{u.id === me.id && '（你）'}{u.role === 'owner' && <span className="tag owner">创建者</span>}</b>
+                <small>{u.disabled ? '已停用' : u.online ? '在线' : u.lastSeenAt ? `${ago(u.lastSeenAt)}在线` : '还没登录过'} · {new Date(u.createdAt).toLocaleDateString('zh-CN')} 加入</small>
+              </div>
+              {u.role !== 'owner' && (
+                <div className="p-act">
+                  {!u.disabled && <button className="btn ghost sm" onClick={() => resetLink(u)}>重置密码</button>}
+                  <button className={`btn ghost sm ${u.disabled ? '' : 'danger'}`} onClick={() => setDisabled(u, !u.disabled)}>{u.disabled ? '启用' : '停用'}</button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+        <div className="muted small">「重置密码」生成一个一次性链接发给对方，对方设置新密码后，旧的登录全部失效。</div>
+      </section>
+
+      <div className="modal-foot"><button className="btn primary" onClick={onClose}>完成</button></div>
+    </Modal>
+  );
+}
+
+// Everyone: change password, sign out elsewhere, sign out.
+export function AccountModal({ onClose }: { onClose: () => void }) {
+  const me = useStore(s => s.me)!;
+  const [oldPassword, setOld] = useState('');
+  const [newPassword, setNew] = useState('');
+  const [confirm2, setConfirm] = useState('');
+  const [note, setNote] = useState('');
+  const change = useSubmit(async () => {
+    if (newPassword !== confirm2) throw new Error('两次输入的新密码不一样');
+    await api('POST', '/api/me/password', { oldPassword, newPassword });
+    setOld(''); setNew(''); setConfirm('');
+    setNote('密码已修改，其他设备上的登录已退出。');
+  });
+  const others = useSubmit(async () => {
+    const { ended } = await api<{ ended: number }>('POST', '/api/me/logout-others');
+    setNote(ended ? `已退出其他 ${ended} 处登录。` : '没有其他设备上的登录。');
+  });
+  return (
+    <Modal title="我的账号" sub={`${me.name} · ${me.role === 'owner' ? '创建者' : '成员'}`} onClose={onClose}>
+      <form className="form" onSubmit={e => { e.preventDefault(); void change.run(); }}>
+        <label>当前密码<input type="password" value={oldPassword} onChange={e => setOld(e.target.value)} /></label>
+        <label>新密码<input type="password" value={newPassword} onChange={e => setNew(e.target.value)} placeholder="至少 8 位" /></label>
+        <label>确认新密码<input type="password" value={confirm2} onChange={e => setConfirm(e.target.value)} /></label>
+        {change.error && <div className="error">{change.error}</div>}
+        <button className="btn primary" disabled={change.busy || !oldPassword || !newPassword || !confirm2}>修改密码</button>
+      </form>
+      {note && <div className="ok-box">{note}</div>}
+      {others.error && <div className="error">{others.error}</div>}
+      <div className="modal-foot">
+        <button className="btn ghost" disabled={others.busy} onClick={others.run}>退出其他设备上的登录</button>
+        <button className="btn ghost" onClick={async () => { await api('POST', '/api/logout'); location.href = '/'; }}>退出登录</button>
+      </div>
+    </Modal>
+  );
+}

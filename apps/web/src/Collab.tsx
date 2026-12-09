@@ -1,0 +1,121 @@
+import { useEffect, useState } from 'react';
+import type { Group, Member, Question } from '@agentchat/shared';
+import { api } from './api.ts';
+import { getState } from './store.ts';
+import { Icon } from './Icon.tsx';
+
+// People and AIs working together: questions AIs ask people (ask_human), the
+// group's goal and what has been decided, and what each AI member is up to.
+
+// ---- questions ----
+
+// Options to click (one, or several when the AI allows it), and words of one's own.
+export function QuestionCard({ q, messageId, g, compact }: { q: Question; messageId: number; g: Group; compact?: boolean }) {
+  const [picked, setPicked] = useState<number[]>([]);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const asker = g.members.find(m => m.id === q.askerId)?.name ?? 'AI';
+  const to = g.members.filter(m => q.toIds.includes(m.id)).map(m => m.name).join('、');
+  const send = async (skip = false) => {
+    setBusy(true);
+    try { await api('POST', `/api/messages/${messageId}/answer`, skip ? { skip: true } : { choices: picked, text }); }
+    catch (e) { alert((e as Error).message); }
+    finally { setBusy(false); }
+  };
+  const toggle = (i: number) => setPicked(p => (q.multi ? (p.includes(i) ? p.filter(x => x !== i) : [...p, i]) : p[0] === i ? [] : [i]));
+
+  if (q.state !== 'pending') {
+    const a = q.answer;
+    return (
+      <div className={`question done ${compact ? 'compact' : ''}`}>
+        <div className="q-head"><Icon name="help" /><span>{q.question}</span></div>
+        <div className="q-res">{q.state === 'skipped' ? '已选择不回答' : a && <><Icon name="check" />{a.by} 回答：{[...a.choices.map(i => q.options[i]?.label ?? '?'), a.text].filter(Boolean).join('；')}</>}</div>
+      </div>
+    );
+  }
+  return (
+    <div className={`question ${compact ? 'compact' : ''}`}>
+      <div className="q-head">
+        <Icon name="help" /><span><b>{asker}</b> 问{to ? ` ${to}` : ''}</span>
+        {q.multi && <span className="tag">可多选</span>}
+      </div>
+      <div className="q-text">{q.question}</div>
+      {q.options.length > 0 && (
+        <div className="q-opts" role={q.multi ? 'group' : 'radiogroup'}>
+          {q.options.map((o, i) => (
+            <button key={i} className={`q-opt ${picked.includes(i) ? 'on' : ''}`} role={q.multi ? 'checkbox' : 'radio'} aria-checked={picked.includes(i)} onClick={() => toggle(i)}>
+              <span className={`q-mark ${q.multi ? 'multi' : ''} ${picked.includes(i) ? 'on' : ''}`} />
+              <span><b>{o.label}</b>{o.description && <small>{o.description}</small>}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <textarea className="q-input" rows={1} value={text} maxLength={2000}
+        placeholder={q.options.length ? '补充说明，或者不选、直接写你的回答（可不填）' : '写下你的回答'} onChange={e => setText(e.target.value)} />
+      <div className="btns">
+        <button className="btn primary" disabled={busy || (!picked.length && !text.trim())} onClick={() => send()}>回答</button>
+        <button className="link-btn" disabled={busy} title="不回答这个问题；它会从「待回答」里移走" onClick={() => send(true)}>不回答</button>
+      </div>
+    </div>
+  );
+}
+
+// ---- goal and decisions ----
+
+export function GoalSection({ g, part = 'both' }: { g: Group; part?: 'goal' | 'decisions' | 'both' }) {
+  const [editing, setEditing] = useState(false);
+  const [goal, setGoal] = useState(g.goal ?? '');
+  const [decision, setDecision] = useState('');
+  const [all, setAll] = useState(false);
+  useEffect(() => { if (!editing) setGoal(g.goal ?? ''); }, [g.goal, g.id, editing]);
+  const saveGoal = async () => {
+    try { await api('PATCH', `/api/groups/${g.id}`, { goal: goal.trim() }); setEditing(false); } catch (e) { alert((e as Error).message); }
+  };
+  const addDecision = async () => {
+    if (!decision.trim()) return;
+    try { await api('POST', `/api/groups/${g.id}/decisions`, { text: decision.trim() }); setDecision(''); } catch (e) { alert((e as Error).message); }
+  };
+  const decisions = g.decisions ?? [];
+  const shown = all ? decisions : decisions.slice(-5);
+  return (
+    <div className="goal-sec">
+      {part !== 'decisions' && <>
+      <h4>群目标 <small>每轮都给 AI 看</small></h4>
+      {editing ? (
+        <div className="goal-edit">
+          <textarea rows={3} value={goal} maxLength={1000} autoFocus placeholder="要做成什么、做到什么程度算完成" onChange={e => setGoal(e.target.value)} />
+          <div className="btns"><button className="btn primary" onClick={saveGoal}>保存</button><button className="btn ghost" onClick={() => setEditing(false)}>取消</button></div>
+        </div>
+      ) : (
+        <button className={`goal-text ${g.goal ? '' : 'muted'}`} title="点击修改" onClick={() => setEditing(true)}>{g.goal || '还没有目标，点击写一个（群主也可以写）'}</button>
+      )}
+      </>}
+      {part !== 'goal' && <>
+      {part === 'both' && <h4 className="dec-h">已定的事 <small>新加入或重新开始的 AI 会看到</small></h4>}
+      {!decisions.length && <div className="muted small">定下方案、口径时，群主会记在这里；你也可以自己记。</div>}
+      {decisions.length > shown.length && <button className="link-btn" onClick={() => setAll(true)}>还有 {decisions.length - shown.length} 条更早的</button>}
+      <ul className="decisions">
+        {shown.map(d => <li key={d.messageId}><span>{d.text}</span><small>{d.by}</small></li>)}
+      </ul>
+      <div className="dec-add">
+        <input value={decision} maxLength={500} placeholder="记一条已经定下来的事" onChange={e => setDecision(e.target.value)} onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && addDecision()} />
+        <button className="btn ghost" disabled={!decision.trim()} onClick={addDecision}>记下</button>
+      </div>
+      </>}
+    </div>
+  );
+}
+
+// ---- what an AI member is up to ----
+
+export function memberStatus(m: Member, g: Group): { text: string; cls: string } {
+  if (m.kind !== 'agent') return { text: '', cls: '' };
+  const queued = (g.queued ?? []).includes(m.id);
+  if ((g.approvals ?? []).some(a => a.memberId === m.id)) return { text: '等批准', cls: 'c-warn' };
+  if (m.state === 'busy') return { text: queued ? '处理中，之后还有消息' : '处理中', cls: 'c-run' };
+  if (queued) return { text: '排队中', cls: 'c-run' };
+  const rt = getState().catalog.runtimes.find(r => r.runtime === (m.runtime ?? 'claude-code'));
+  if (rt && !rt.available) return { text: '不可用', cls: 'c-err' };
+  if ((g.questions ?? []).some(q => q.askerId === m.id)) return { text: '等人回答', cls: 'c-warn' };
+  return { text: '空闲', cls: '' };
+}

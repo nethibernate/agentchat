@@ -1,0 +1,275 @@
+import { useEffect, useState } from 'react';
+import type { DefLibrary, Group, Member, Message, Task, WorktreeInfo } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL } from '@agentchat/shared';
+import { api } from './api.ts';
+import { actions, modelOf, useStore } from './store.ts';
+import { GoalSection, memberStatus } from './Collab.tsx';
+import { liveStep } from './Process.tsx';
+import { DrawerList, itemsOf } from './Attention.tsx';
+import { Avatar, ContextLine, ago, hasEfforts, modelLine, repoName, setEffort, setOwner, stopAgent, working } from './parts.tsx';
+import { Modal, useSubmit } from './Modals.tsx';
+import { Icon } from './Icon.tsx';
+import { useLayout } from './theme/ThemeProvider.tsx';
+
+// Beside the chat: the goal, tasks, members and working copies, as tabs or
+// as folding sections (the theme picks). Tasks show as a list with a
+// progress bar, or in lanes (stuck / doing / to do / done).
+
+type Tab = 'todo' | 'tasks' | 'members';
+
+export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Message[] | undefined; tab: Tab | null; onTab: (t: Tab) => void }) {
+  const { inspector, attention } = useLayout();
+  const open = useStore(s => s.inspectorOpen);
+  const drawer = attention.includes('drawer');
+  const waiting = itemsOf(g).length;
+  const done = g.tasks.filter(t => t.status === 'done').length;
+  const tabs: { id: Tab; label: string; count?: string; hot?: boolean }[] = [
+    ...(drawer ? [{ id: 'todo' as const, label: '待处理', count: waiting ? String(waiting) : undefined, hot: waiting > 0 }] : []),
+    { id: 'tasks', label: '任务与目标', count: g.tasks.length ? `${done}/${g.tasks.length}` : undefined },
+    { id: 'members', label: '成员', count: String(g.members.length) },
+  ];
+  const current = tabs.find(t => t.id === tab)?.id ?? (drawer && waiting ? 'todo' : 'tasks');
+  const body = (t: Tab) => t === 'todo' ? <DrawerList g={g} />
+    : t === 'tasks' ? <Plan g={g} />
+    : <><Members g={g} messages={messages} />{g.worktrees.length > 0 && <section className="plan-copies"><h4 className="plan-h">工作副本 <small>每轮结束自动合并</small></h4><Worktrees g={g} /></section>}</>;
+
+  if (inspector === 'sections') {
+    const parts: { id: string; label: string; aux?: string; node: React.ReactNode }[] = [
+      ...(drawer && waiting ? [{ id: 'todo', label: '待处理', aux: String(waiting), node: <DrawerList g={g} /> }] : []),
+      { id: 'tasks', label: '任务与目标', aux: g.tasks.length ? `${done}/${g.tasks.length}` : undefined, node: <Plan g={g} /> },
+      { id: 'members', label: '成员', aux: String(g.members.length), node: <Members g={g} messages={messages} /> },
+      ...(g.worktrees.length ? [{ id: 'copies', label: '工作副本', aux: '自动合并', node: <Worktrees g={g} /> }] : []),
+    ];
+    return (
+      <aside className={`inspector sections ${open ? 'open' : ''}`}>
+        <button className="icon-btn insp-close narrow-only" title="关闭" onClick={() => actions.toggleInspector(false)}><Icon name="x" /></button>
+        {parts.map(p => (
+          <details key={p.id} className="insp-sec" open>
+            <summary><Icon name="right" />{p.label}{p.aux && <span className="aux">{p.aux}</span>}</summary>
+            <div className="insp-body">{p.node}</div>
+          </details>
+        ))}
+      </aside>
+    );
+  }
+  return (
+    <aside className={`inspector tabs ${open ? 'open' : ''}`}>
+      <nav className="insp-tabs" role="tablist">
+        <button className="icon-btn insp-close narrow-only" title="关闭" onClick={() => actions.toggleInspector(false)}><Icon name="x" /></button>
+        {tabs.map(t => (
+          <button key={t.id} role="tab" aria-selected={current === t.id} className={`${current === t.id ? 'on' : ''} ${t.hot ? 'hot' : ''}`} onClick={() => onTab(t.id)}>
+            {t.label}{t.count && <span className="cnt">{t.count}</span>}
+          </button>
+        ))}
+      </nav>
+      <div className={`insp-pane pane-${current}`}>{body(current)}</div>
+    </aside>
+  );
+}
+
+// ---- tasks, with the goal they serve and what has been decided ----
+
+// One place for "what are we doing": the goal on top (it says what the tasks
+// are for), the tasks, then the decisions made along the way.
+function Plan({ g }: { g: Group }) {
+  return (
+    <div className="plan-pane">
+      <section className="plan-goal"><GoalSection g={g} part="goal" /></section>
+      <section className="plan-tasks"><h4 className="plan-h">任务</h4><TaskBoard g={g} /></section>
+      <section className="plan-decisions"><h4 className="plan-h">已定的事 <small>新加入或重新开始的 AI 会看到</small></h4><GoalSection g={g} part="decisions" /></section>
+    </div>
+  );
+}
+
+// ---- tasks ----
+
+const TASK_TEXT: Record<Task['status'], string> = { todo: '待办', doing: '进行中', blocked: '卡住了', done: '完成' };
+const LANES: Task['status'][] = ['blocked', 'doing', 'todo', 'done'];
+
+function TaskBoard({ g }: { g: Group }) {
+  const { tasks: style } = useLayout();
+  const owner = g.members.find(m => m.id === g.ownerId);
+  if (!g.tasks.length) return <div className="empty-note">群主拆解需求后，任务会出现在这里</div>;
+  const done = g.tasks.filter(t => t.status === 'done').length;
+  const counts = LANES.map(s => [s, g.tasks.filter(t => t.status === s).length] as const);
+  return (
+    <div className={`task-board tasks-${style}`}>
+      <div className="task-sum">
+        <span>{counts.filter(([, n]) => n).map(([s, n]) => `${n} ${TASK_TEXT[s]}`).join(' · ')}</span>
+        <small>{owner ? `${owner.name} 维护` : '群主维护'}</small>
+      </div>
+      {style === 'lanes' ? LANES.map(s => {
+        const list = g.tasks.filter(t => t.status === s);
+        if (!list.length) return null;
+        return (
+          <section key={s} className={`lane ${s}`}>
+            <h5 className="lane-h"><i />{TASK_TEXT[s]}<span className="cnt">{list.length}</span></h5>
+            {list.map(t => <TaskCard key={t.id} t={t} g={g} />)}
+          </section>
+        );
+      }) : <>
+        <div className="progress" title={`${done} / ${g.tasks.length} 完成`}>
+          {g.tasks.map(t => <i key={t.id} className={t.status} />)}
+        </div>
+        <ul className="task-list">{g.tasks.map(t => <li key={t.id}><TaskCard t={t} g={g} /></li>)}</ul>
+      </>}
+    </div>
+  );
+}
+
+function TaskCard({ t, g }: { t: Task; g: Group }) {
+  const [open, setOpen] = useState(false);
+  const who = g.members.find(m => m.id === t.assigneeId);
+  const waiting = who && (g.approvals ?? []).find(a => a.memberId === who.id);
+  return (
+    <div className={`task ${t.status}`}>
+      <span className="t-ico">{t.status === 'done' && <Icon name="check" />}</span>
+      <div className="t-body">
+        <button className="t-title" aria-expanded={t.detail ? open : undefined} disabled={!t.detail} title={t.detail ? '点击看说明' : undefined} onClick={() => setOpen(!open)}>
+          <span className="t-id">#{t.id}</span>{t.title}
+        </button>
+        <div className="t-who">
+          {t.status === 'blocked' && waiting ? `等你批准 ${waiting.detail.split('\n')[0]!.slice(0, 40)}` : <>{TASK_TEXT[t.status]} · {who?.name ?? '未指定'}</>}
+          {t.mode === 'read' && ' · 只读'}{t.note && <> · {t.note}</>}
+        </div>
+        {(t.files ?? []).length > 0 && <div className="t-files" title="这个任务负责的文件或目录">{t.files.join('、')}</div>}
+        {open && t.detail && <div className="t-detail">{t.detail}</div>}
+      </div>
+      {who && <Avatar m={who} size="sm" />}
+    </div>
+  );
+}
+
+// ---- members ----
+
+function Members({ g, messages }: { g: Group; messages: Message[] | undefined }) {
+  const me = useStore(s => s.me)!;
+  const users = useStore(s => s.users);
+  useStore(s => s.catalog);
+  const isOwner = me.role === 'owner';
+  const [saving, setSaving] = useState<Member | null>(null);
+  const online = new Set(users.filter(u => u.online).map(u => u.id));
+  const humans = g.members.filter(m => m.kind === 'human').length;
+  return (
+    <>
+      <ul className="members">
+        {g.members.map(m => {
+          const st = memberStatus(m, g);
+          const live = m.kind === 'agent' && m.state === 'busy' ? liveStep(working(messages, m.id), (g.approvals ?? []).find(a => a.memberId === m.id)) : null;
+          return (
+            <li key={m.id} className={`member ${m.kind}`}>
+              <Avatar m={m} owner={m.id === g.ownerId} online={m.kind === 'human' ? !!m.userId && online.has(m.userId) : undefined} />
+              <div className="m-info">
+                <div className="m-name">
+                  <b>{m.name}{m.userId === me.id && '（你）'}</b>
+                  {m.id === g.ownerId && <span className="tag owner">群主</span>}
+                  {m.def?.access === 'read' && <span className="tag">只读</span>}
+                  {m.def?.scope === 'group' && <span className="tag temp" title="群主创建的成员，只在本群；保存后成为 AI 成员库里的定义文件">未保存</span>}
+                  {m.def?.scope === 'group' && isOwner && <button className="link-btn" onClick={() => setSaving(m)}>保存…</button>}
+                </div>
+                {m.duty && <div className="m-duty" title={`本群职责（群主写下）：${m.duty}`}>{m.duty}</div>}
+                {m.kind === 'agent' ? (
+                  <div className="m-sub">
+                    {modelLine(m).split(' · ')[0]}
+                    {hasEfforts(m) && <>{' · '}
+                      {isOwner
+                        ? <select className="eff" aria-label="effort" value={m.effort ?? ''} onChange={e => setEffort(g.id, m.id, e.target.value)}>
+                            {modelOf(m)!.efforts.map(e => <option key={e}>{e}</option>)}
+                          </select>
+                        : m.effort}</>}
+                    {' · '}<span className={st.cls}>{st.text}</span>
+                    {' · '}<button className="link-btn" title="它每一轮做了什么" onClick={() => actions.showSide({ kind: 'member', id: m.id })}>记录</button>
+                  </div>
+                ) : (
+                  <div className="m-sub">{users.find(u => u.id === m.userId)?.disabled ? '已停用' : m.userId && online.has(m.userId) ? '在线' : '离线'}</div>
+                )}
+                {live && <div className={`m-live ${live.startsWith('等待批准') ? 'waiting' : ''}`} title={live}>{live}</div>}
+                {m.kind === 'agent' && <ContextLine g={g} m={m} canEdit={isOwner} />}
+              </div>
+              {m.state === 'busy'
+                ? <button className="m-act stop" onClick={() => stopAgent(g.id, m.id)}>停止</button>
+                : isOwner && m.kind === 'agent' && m.id !== g.ownerId && <button className="m-act" onClick={() => setOwner(g.id, m.id)}>设为群主</button>}
+            </li>
+          );
+        })}
+      </ul>
+      <p className="note">
+        {humans >= 2
+          ? g.listen ? '没有 @ 任何人的消息，群主旁听，需要时才参与。' : '旁听已关：人类之间没有 @ 的消息不叫群主。'
+          : '没有 @ 任何人的消息交给群主统筹。'}
+        每个 AI 在自己的 git 工作副本里改代码，每轮结束自动合并回主目录；执行命令、联网等操作会先请创建者批准。
+      </p>
+      {saving && <SaveMemberModal g={g} m={saving} onClose={() => setSaving(null)} />}
+    </>
+  );
+}
+
+const FILE_ID = /^[\p{L}\p{N}_.-]{1,64}$/u;
+
+// A member the owner created lives only in its group until saved to a file.
+function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () => void }) {
+  const [lib, setLib] = useState<DefLibrary | null>(null);
+  const [loc, setLoc] = useState(0);
+  const [fileId, setFileId] = useState(FILE_ID.test(m.name) ? m.name : '');
+  useEffect(() => {
+    api<DefLibrary>('GET', `/api/defs?workspaceId=${g.workspaceId}`).then(setLib).catch(() => setLib({ agents: [], skills: [], locations: [] }));
+  }, [g.workspaceId]);
+  const { busy, error, run } = useSubmit(async () => {
+    const l = lib!.locations[loc]!;
+    const body = { scope: l.scope, dir: l.dir, fileId: fileId.trim() };
+    const url = `/api/groups/${g.id}/members/${m.id}/save`;
+    try {
+      await api('POST', url, body);
+    } catch (e) {
+      if (!String((e as Error).message).includes('已经有') || !confirm(`${(e as Error).message}，覆盖？`)) throw e;
+      await api('POST', url, { ...body, overwrite: true });
+    }
+    onClose();
+  });
+  const label = (l: DefLibrary['locations'][number]) => (l.scope === 'project' ? `项目 · ${l.dir?.split(/[\\/]/).filter(Boolean).pop()}` : DEF_SCOPE_LABEL[l.scope]);
+  return (
+    <Modal title={`保存 ${m.name}`} sub="写成 AI 成员库里的一个定义文件。保存后它按文件里的设定工作，之后可以在 AI 成员库里修改指令和模型。" onClose={onClose}>
+      <div className="def-sub field-gap">
+        {m.def?.modelId}{m.effort ? ` · ${m.effort}` : ''}{m.def?.access === 'read' ? ' · 只读' : ''}{m.def?.description && <> · {m.def.description}</>}
+      </div>
+      {!lib ? <div className="muted small">读取中…</div> : <>
+        <div className="field"><label>保存到</label>
+          <select className="loc-select" value={loc} onChange={e => setLoc(Number(e.target.value))}>
+            {lib.locations.map((l, i) => <option key={l.path} value={i}>{label(l)} — {l.path}</option>)}
+          </select>
+          <small className="muted">项目目录里的文件可以提交到 git，和同事共用</small></div>
+        <div className="field"><label>文件名（不含 .md）</label>
+          <input value={fileId} placeholder="例如 perf-tester" maxLength={64} onChange={e => setFileId(e.target.value)} /></div>
+      </>}
+      {error && <div className="error">{error}</div>}
+      <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
+        <button className="btn primary" disabled={busy || !lib?.locations.length || !FILE_ID.test(fileId.trim())} onClick={run}>保存</button></div>
+    </Modal>
+  );
+}
+
+// ---- working copies ----
+
+const WT_TEXT: Record<WorktreeInfo['state'], string> = { clean: '已同步', pending: '有未合并改动', conflict: '冲突待解决', blocked: '合并受阻' };
+
+function Worktrees({ g }: { g: Group }) {
+  return (
+    <>
+      <ul className="worktrees">
+        {g.worktrees.map(w => {
+          const m = g.members.find(x => x.id === w.memberId);
+          const busy = m?.state === 'busy';
+          return (
+            <li key={w.memberId + w.repo} className={`wt ${busy ? 'busy' : w.state}`} title={`${w.path}\n分支 ${w.branch}`}>
+              <div className="wt-top">{m && <Avatar m={m} size="sm" />}<b>{repoName(w.repo)}</b>
+                <span className={`wt-st ${busy ? 'busy' : w.state}`}>{busy ? '工作中' : WT_TEXT[w.state]}</span></div>
+              <div className="wt-br"><Icon name="branch" />{w.branch}</div>
+              {w.note && <div className={`wt-note ${w.state}`}>{w.note}</div>}
+              {w.lastMergeSha && <div className="wt-br">上次合并 {w.lastMergeSha.slice(0, 7)} · {w.lastMergeFiles} 个文件 · {ago(w.lastMergeAt!)}</div>}
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}

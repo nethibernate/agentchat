@@ -38,7 +38,6 @@
   --ac-radius-lg: 12px;
   --ac-avatar-radius-ai: 10px;
   --ac-icon-stroke: 1.9;
-  --ac-list-w: 256px;
   --ac-inspector-w: 340px;
   --ac-chat-pad: 22px;
   --ac-band-bg: #111A2C;
@@ -58,6 +57,12 @@
   --dp-mine-mention: #9DBBFF;
   --dp-owner-line: #F2D48A;
   --dp-online: #3DD68C;
+  /* message text: the same reading type as 夜航 */
+  --ac-msg-font: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-msg-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+  --ac-msg-font-size: 13px;
+  --ac-inline-code-bg: transparent;
+  --ac-inline-code-ink: #8A5300;
 }
 
 [data-mode="dark"] {
@@ -97,6 +102,7 @@
   --dp-on-ink: #0D1320;
   --dp-mine-mention: #CFE0FF;
   --dp-owner-line: rgba(240, 180, 41, .45);
+  --ac-inline-code-ink: #E9C98F;
 }
 
 body { font-weight: 500; }
@@ -111,11 +117,11 @@ body { font-weight: 500; }
 .g-label.ok { border-radius: 10px; font-weight: 700; }
 
 /* the crew bar */
-.band { padding: 16px 22px 18px; border-bottom: 0; }
+.band { padding: 10px 22px 12px; border-bottom: 0; }
 .band-top { gap: 12px; }
 .band-top .mosaic { display: none; }
-.band .group-title { font-size: 19px; font-weight: 800; line-height: 26px; }
-.band .group-goal { font-size: 13px; margin-top: 4px; }
+.band .group-title { font-size: 17px; font-weight: 800; line-height: 24px; }
+.band .group-goal { font-size: 12.5px; margin-top: 1px; }
 .band .state-pill { height: 19px; padding: 0 7px; border-radius: 10px; font-weight: 700; }
 .band .state-pill.need-user { background: var(--ac-attn); color: #FFFFFF; box-shadow: 0 0 0 4px rgba(255, 106, 43, .18); }
 .band .stat b { font-size: 15px; }
@@ -124,8 +130,7 @@ body { font-weight: 500; }
 .band-stats { gap: 18px; }
 .band .perm-btn, .band .head-actions .icon-btn { border-radius: 8px; padding: 0 10px; }
 .band .head-actions .icon-btn { padding: 0; }
-.crew { margin-top: 6px; }
-.crew-card { padding: 11px 12px 10px; border-radius: 12px; }
+.crew-card { border-radius: 10px; }
 .crew-card.ask { border-color: var(--ac-attn); }
 .crew-card.ask .btn.primary { background: var(--ac-attn); border-color: var(--ac-attn); }
 .crew-card.humans .presence.on { background: var(--dp-online); }
@@ -152,3 +157,7 @@ body { font-weight: 500; }
 .lane-h { font-weight: 700; letter-spacing: .02em; }
 .tasks-lanes .task { border-radius: 10px; }
 .lane.blocked .task .t-who { font-weight: 600; }
+
+/* message text like 夜航: 13px, plain inline code in amber, quiet mentions */
+.bubble .md code { padding: 0; border-radius: 0; }
+.bubble .mention { font-weight: 400; }

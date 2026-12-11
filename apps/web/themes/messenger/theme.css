@@ -33,8 +33,6 @@
   --ac-radius: 6px;
   --ac-radius-lg: 10px;
   --ac-avatar-radius-ai: 10px;
-  --ac-rail-w: 68px;
-  --ac-list-w: 288px;
   --ac-inspector-w: 336px;
   --ac-chat-pad: 20px;
   --ms-tile: #FFFFFF;
@@ -43,6 +41,12 @@
   --ms-pin: #FFF3E5;
   --ms-ok-ink: #23831A;
   --ms-card-shadow: 0 2px 8px rgba(31, 35, 41, .05);
+  /* message text: the same reading type as 夜航 */
+  --ac-msg-font: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-msg-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+  --ac-msg-font-size: 13px;
+  --ac-inline-code-bg: transparent;
+  --ac-inline-code-ink: #8A5300;
 }
 
 [data-mode="dark"] {
@@ -75,6 +79,7 @@
   --ms-pin: rgba(255, 154, 46, .12);
   --ms-ok-ink: #7ED889;
   --ms-card-shadow: none;
+  --ac-inline-code-ink: #E9C98F;
 }
 
 .rail { border-right: 0; }
@@ -103,7 +108,8 @@
 .avatar.xs.ai::after, .avatar.sm.ai::after, .mosaic .avatar::after { display: none; }
 
 /* message cards: a colored strip on top */
-.question, .merge-card { width: 420px; max-width: 100%; box-shadow: var(--ms-card-shadow); }
+.merge-card { width: 420px; max-width: 100%; }
+.question, .merge-card { box-shadow: var(--ms-card-shadow); }
 .q-head { font-weight: 600; font-size: 14px; }
 .merge-card .mc-head { background: var(--ac-ok-soft); }
 .merge-card .mc-head .mc-title, .merge-card .mc-head .mc-title b { color: var(--ms-ok-ink); }
@@ -119,3 +125,7 @@
 .att-drawer > .att-item > .approval .ap-head b { color: var(--ac-ink); }
 .att-drawer > .att-item > .question { border: 0; }
 .att-drawer .btn.primary { background: var(--ac-accent-fill); }
+
+/* message text like 夜航: 13px, plain inline code in amber, quiet mentions */
+.bubble .md code { padding: 0; border-radius: 0; }
+.bubble .mention { font-weight: 400; }

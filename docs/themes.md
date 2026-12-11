@@ -77,7 +77,7 @@ mint/
 |---|---|
 | `groupList` 群列表 | `grouped` 按状态分组，每个群一个状态点 · `tree` 资源树，状态用符号表示 · `cards` 每个群一张卡，带成员头像和任务进度 · `conversations` IM 会话列表，群头像是成员头像拼图 |
 | `groupHeader` 群顶部 | `title` 群名、目标、权限、花费、正在工作的 AI · `tabs` 打开的群是编辑器标签页，下面一行面包屑和目标 · `crew` 队伍栏：每个 AI 一张工位卡，显示它在做什么、上下文用量 · `im` IM 头部，下面一条「N 件事等你处理」的置顶提示 |
-| `messages` 消息 | `document` 不用气泡，像文档 · `columns` 时间和名字对齐成两列，像 IRC · `bubbles` 气泡，自己的在右边 |
+| `messages` 消息 | `document` 不用气泡，像文档 · `columns` 时间和头像、名字对齐成两列，像 IRC · `bubbles` 气泡，自己的在右边 |
 | `attention` 等你处理（可多选） | `deck` 输入框上方一叠卡片，一次看一件 · `panel` 底部面板，像 IDE 的「问题」面板 · `crew` 审批放在提出请求的 AI 的工位卡上（要配合 `groupHeader: "crew"`） · `drawer` 右侧的「待处理」标签页 · `inbox` 群列表最上面一个「待处理」，汇总所有群 |
 | `inspector` 右侧 | `tabs` 标签页 · `sections` 可折叠的分区，全部展开 |
 | `tasks` 任务 | `list` 列表加进度条 · `lanes` 按「卡住了 / 进行中 / 待办 / 完成」分栏 |
@@ -146,13 +146,17 @@ AgentChat 的基础样式（`apps/web/src/base.css`）里所有颜色、字体�
 
 **字体与尺寸**：`--ac-font` `--ac-font-display`（群名、标题）`--ac-font-mono` `--ac-font-size` `--ac-line-height` `--ac-radius-sm` `--ac-radius` `--ac-radius-lg` `--ac-avatar-radius`（人）`--ac-avatar-radius-ai`（AI）`--ac-icon-stroke` `--ac-rail-w` `--ac-list-w` `--ac-inspector-w` `--ac-chat-pad`
 
+`--ac-rail-w` 默认 48px，左侧导航只显示图标（悬停看名字）。`--ac-list-w` 是群列表的默认宽度（默认 232px）；使用者拖动群列表右边缘可以调宽窄（180–480px，双击恢复），调过之后在这台电脑上对所有主题都生效。
+
+**消息正文**（只影响聊天里的消息）：`--ac-msg-font` `--ac-msg-font-mono` `--ac-msg-font-size`（不写就跟着上面的界面字体）`--ac-inline-code-bg` `--ac-inline-code-ink`（行内代码的底色和字色）。
+
 ### 可以写样式的 class
 
 这些 class 名是公开约定，改名会在更新说明里写出来。
 
 | 区域 | class |
 |---|---|
-| 外框 | `.app`（带 `list-<groupList>` `head-<groupHeader>` `has-status`）`.rail` `.ws-item` `.rail-btn` `.sidebar` `.side-head` `.new-group` `.chat` `.statusbar` `.toast` |
+| 外框 | `.app`（带 `list-<groupList>` `with-head-<groupHeader>` `has-status`）`.rail` `.ws-item` `.rail-btn` `.sidebar` `.side-head` `.new-group` `.chat` `.statusbar` `.toast` |
 | 群列表 | `.group-list` `.cv`（会话）`.g`（分组）`.row`（树）`.gc`（卡片）`.inbox-row` `.mosaic` `.g-label` `.g-prog`，状态写在 class 上：`.need-user` `.running` `.idle` `.done` `.on` |
 | 群顶部 | `.group-head` `.head-title` `.head-tabs` `.head-crew` `.head-im` `.group-title` `.group-goal` `.state-pill` `.perm-btn` `.meters` `.live-chip` `.tab` `.crumbs` `.band` `.stat` `.crew` `.crew-card`（`.ask` `.busy`）`.crew-crown` `.pinbar` |
 | 消息 | `.messages`（带 `layout-document` / `layout-columns` / `layout-bubbles`）`.msg`（`.mine` `.agent` `.human` `.owner-msg` `.streaming` `.error` `.cont`）`.msg-meta` `.bubble` `.mention` `.sys`（`.alert` `.ok` `.merge`）`.steps-line` `.question` `.q-opt` `.merge-card` |

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { MAX_AGENT_ROUNDS, PERMISSION_TIERS } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
@@ -34,14 +34,15 @@ export function Shell() {
   const ws = workspaces.find(w => w.id === activeWs) ?? null;
   const wsGroups = groups.filter(g => g.workspaceId === activeWs);
   const close = actions.closeModal;
+  const [listW, setListW] = useListWidth();
 
   const askNotify = () => {
     if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
   };
 
   return (
-    <div className={`app list-${layout.groupList} head-${layout.groupHeader} ${layout.statusBar ? 'has-status' : ''} ${side?.kind === 'diff' ? 'diff-open' : ''} ${inbox || activeGroup ? 'in-group' : ''}`}
-      data-layout={theme?.id} onClick={askNotify}>
+    <div className={`app list-${layout.groupList} with-head-${layout.groupHeader} ${layout.statusBar ? 'has-status' : ''} ${side?.kind === 'diff' ? 'diff-open' : ''} ${inbox || activeGroup ? 'in-group' : ''}`}
+      data-layout={theme?.id} onClick={askNotify} style={listW ? { '--ac-list-w': `${listW}px` } as CSSProperties : undefined}>
       <nav className="rail" aria-label="导航">
         <div className="rail-ws">
           {workspaces.map(w => {
@@ -76,6 +77,7 @@ export function Shell() {
         {isOwner && ws && <button className="new-group" onClick={() => actions.openModal('group')}><Icon name="plus" />新建群聊</button>}
         {ws && <GroupList groups={wsGroups} />}
         {ws && !wsGroups.length && <div className="empty-note">还没有群聊{isOwner ? '，点上面「新建群聊」开始' : ''}</div>}
+        <ListResizer width={listW} onChange={setListW} />
       </aside>
 
       <div className="mobile-bar">
@@ -100,6 +102,57 @@ export function Shell() {
       {modal === 'permissions' && activeGroup && <PermissionModal groupId={activeGroup} onClose={close} />}
       <Toasts />
     </div>
+  );
+}
+
+// The group list's width: the theme's by default; dragged wider or narrower,
+// it is kept on this computer for every theme.
+const LIST_W_KEY = 'agentchat.listWidth';
+const LIST_MIN = 180, LIST_MAX = 480;
+const clampListW = (w: number) => Math.round(Math.min(LIST_MAX, Math.max(LIST_MIN, w)));
+
+function useListWidth(): [number | null, (w: number | null) => void] {
+  const [w, setW] = useState<number | null>(() => {
+    try { const v = Number(localStorage.getItem(LIST_W_KEY)); return v ? clampListW(v) : null; } catch { return null; }
+  });
+  const set = (v: number | null) => {
+    const next = v === null ? null : clampListW(v);
+    setW(next);
+    try { if (next === null) localStorage.removeItem(LIST_W_KEY); else localStorage.setItem(LIST_W_KEY, String(next)); } catch { /* storage off */ }
+  };
+  return [w, set];
+}
+
+function ListResizer({ width, onChange }: { width: number | null; onChange: (w: number | null) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const current = () => width ?? ref.current?.parentElement?.getBoundingClientRect().width ?? 232;
+  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const el = e.currentTarget, app = el.closest('.app');
+    const startX = e.clientX, startW = current();
+    el.setPointerCapture(e.pointerId);
+    app?.classList.add('resizing');
+    const move = (ev: globalThis.PointerEvent) => onChange(startW + ev.clientX - startX);
+    const up = () => {
+      app?.classList.remove('resizing');
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', up);
+      el.removeEventListener('pointercancel', up);
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); onChange(current() - step); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); onChange(current() + step); }
+  };
+  return (
+    <div ref={ref} className="list-resizer" role="separator" aria-orientation="vertical" aria-label="调整群聊列表宽度"
+      aria-valuemin={LIST_MIN} aria-valuemax={LIST_MAX} aria-valuenow={Math.round(current())} tabIndex={0}
+      title="拖动调整宽度，双击恢复默认" onPointerDown={onPointerDown} onDoubleClick={() => onChange(null)} onKeyDown={onKeyDown} />
   );
 }
 

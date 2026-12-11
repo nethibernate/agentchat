@@ -98,7 +98,10 @@ function MessageView({ m, g, mine, cont }: { m: Message; g: Group; mine: boolean
     return (
       <div className={cls}>
         <span className="t">{time(m.createdAt)}</span>
-        <span className={`who av-ink-${avatarHue(sender.name)}`}>{mine ? me(sender) : sender.name}{isAgent && <small>{isOwnerMsg ? '群主' : shortModel(sender)}</small>}</span>
+        <span className={`who av-ink-${avatarHue(sender.name)}`}>
+          <Avatar m={sender} size="sm" />
+          <span className="who-text">{mine ? me(sender) : sender.name}{isAgent && <small>{isOwnerMsg ? '群主' : shortModel(sender)}</small>}</span>
+        </span>
         <div className="msg-main">{content}{(m.meta.costUsd !== undefined || m.meta.usageText) && <div className="msg-foot">{meta}</div>}</div>
       </div>
     );

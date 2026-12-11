@@ -114,6 +114,28 @@ test('streaming text reaches the browser before the turn ends', async () => {
   sock.ws.close();
 });
 
+test('a report written before a later tool call stays in the reply; short narration does not', async () => {
+  const g = await newGroup(['claude-opus-5.5']);
+  const report = '## 阶段 1 报告\n' + '调研结论。'.repeat(60);
+  script = async function* () {
+    yield { type: 'segment' } as AgentEvent;
+    yield { type: 'text_delta', text: '我先读文档。' } as AgentEvent;
+    yield { type: 'tool_call', id: 't1', name: 'Read', input: { file_path: 'D:/x/a.md' } } as AgentEvent;
+    yield { type: 'tool_result', id: 't1', ok: true } as AgentEvent;
+    yield { type: 'segment' } as AgentEvent;
+    yield { type: 'text_delta', text: report } as AgentEvent;
+    yield { type: 'tool_call', id: 't2', name: 'Read', input: { file_path: 'D:/x/b.md' } } as AgentEvent;
+    yield { type: 'tool_result', id: 't2', ok: true } as AgentEvent;
+    yield { type: 'segment' } as AgentEvent;
+    yield { type: 'text_delta', text: '任务 #1 已完成。' } as AgentEvent;
+    yield { type: 'result', text: '任务 #1 已完成。', isError: false, costUsd: 0, durationMs: 1 } as AgentEvent;
+  };
+  await say(g.id, '@claude-opus-5.5 调研');
+  await idle(g.id);
+  const m = (await messages(g.id)).find(x => x.senderId === g.member('claude-opus-5.5').id);
+  assert.equal(m.body, `${report.trim()}\n\n任务 #1 已完成。`);
+});
+
 test('a dangerous tool waits for the owner; deny is passed back to the agent', async () => {
   const g = await newGroup(['claude-opus-5.5']);
   let decision: boolean | undefined;

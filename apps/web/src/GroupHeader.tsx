@@ -238,27 +238,28 @@ function CrewCard({ g, m, messages, asks }: { g: Group; m: Member; messages: Mes
   const c = m.context;
   const pct = c ? (c.window === 100 ? c.used : Math.round((c.used / c.window) * 100)) : null;
   const sub = [m.def?.modelId ?? m.model ?? m.name, m.effort, m.def?.access === 'read' ? '只读' : null].filter(Boolean).join(' · ');
+  const now = live ?? st.text;
   return (
     <div className={`crew-card ${ask ? 'ask' : ''} ${m.state === 'busy' ? 'busy' : ''}`}>
       {owner && <span className="crew-crown"><Icon name="crown" />群主</span>}
       <div className="crew-top">
-        <Avatar m={m} />
-        <div className="crew-id"><b>{m.name}</b><small>{sub}</small></div>
+        <Avatar m={m} size="sm" />
+        <div className="crew-id" title={m.duty ? `${m.name}：${m.duty}` : m.name}><b>{m.name}</b><small>{sub}</small></div>
         {m.state === 'busy' && !ask && <button className="icon-btn crew-stop" title={`停止 ${m.name}`} onClick={() => stopAgent(g.id, m.id)}><Icon name="stop" /></button>}
       </div>
       {ask ? <>
         <div className="crew-now hot"><i className="lamp" /><span>{ask.kind === 'member' ? `想${ask.tool}` : ask.reason ? `想${ask.reason}` : '请求批准'}</span></div>
         <ApprovalCard a={ask} g={g} compact />
-      </> : <>
-        {m.duty && <div className="crew-duty" title={m.duty}>{m.duty}</div>}
+      </> : (
         <div className={`crew-now ${m.state === 'busy' ? 'run' : st.cls === 'c-warn' ? 'hot' : ''}`}>
-          <i className="lamp" /><span title={live ?? st.text}>{live ?? st.text}</span>
+          <i className="lamp" /><span title={m.duty && !live ? `${now}
+职责：${m.duty}` : now}>{now}</span>
+          <button className="link-btn crew-log" title={`它每一轮做了什么${pct === null ? '' : ` · 上下文已用 ${pct}%`}`} onClick={() => actions.showSide({ kind: 'member', id: m.id })}>
+            {pct !== null && <span className={`crew-ctx ${pct >= 80 ? 'hi' : ''}`}>{pct}%</span>}记录
+          </button>
         </div>
-        <div className="crew-foot">
-          <span>上下文</span><span className="ctx-bar"><i style={{ width: `${Math.min(100, pct ?? 0)}%` }} /></span><span>{pct === null ? '—' : `${pct}%`}</span>
-          <button className="link-btn" title="它每一轮做了什么" onClick={() => actions.showSide({ kind: 'member', id: m.id })}>记录</button>
-        </div>
-      </>}
+      )}
+      {!ask && pct !== null && <span className="crew-ctx-line" aria-hidden="true"><i style={{ width: `${Math.min(100, pct)}%` }} /></span>}
     </div>
   );
 }

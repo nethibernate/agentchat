@@ -46,8 +46,6 @@
   --ac-radius-lg: 6px;
   --ac-avatar-radius-ai: 6px;
   --ac-icon-stroke: 1.6;
-  --ac-rail-w: 48px;
-  --ac-list-w: 248px;
   --ac-inspector-w: 312px;
   --ac-chat-pad: 18px;
   --ns-tile: #1F2124;
@@ -102,12 +100,9 @@
 
 /* activity bar */
 .rail { padding-top: 8px; }
-.ws-item { width: 32px; height: 32px; border-radius: 7px; font-size: 13px; background: var(--ns-tile); }
+.ws-item { border-radius: 7px; background: var(--ns-tile); }
 .ws-item.on { background: var(--ac-accent); color: var(--ns-on-amber); border-radius: 7px; }
 .ws-item.on::before { left: -8px; width: 2px; top: 6px; bottom: 6px; height: auto; }
-.rail-btn { width: 40px; }
-.rail-btn span { display: none; }
-.rail-btn .ic { width: 20px; height: 20px; }
 .rail-btn:hover { background: none; color: var(--ac-ink); }
 
 /* explorer */
@@ -139,8 +134,9 @@
 .steps-line:hover { background: none; color: var(--ac-run); }
 .question { border-radius: 6px; max-width: 520px; font-family: var(--ac-font-mono); font-size: 12px; }
 .q-head { background: var(--ac-raised); color: var(--ac-ink); font-family: var(--ac-font); }
-.q-opt { border: 0; border-radius: 0; padding: 4px 10px; background: none; font-size: 12px; }
-.q-opt.on { color: var(--ac-ok); background: var(--ac-ok-soft); }
+.q-opts { border-radius: 4px; }
+.q-opt { padding: 6px 10px; background: none; font-size: 12px; }
+.q-opt.on { color: var(--ac-ok); background: var(--ac-ok-soft); box-shadow: inset 2px 0 var(--ac-ok); }
 .merge-card { border-radius: 6px; background: var(--ns-card); font-family: var(--ac-font-mono); }
 .merge-card .mc-head > .ic { color: var(--ns-git); }
 .caret { width: 7px; background: var(--ac-run); }
@@ -174,5 +170,4 @@
 .statusbar { border-top: 1px solid var(--ac-line); }
 .layout-columns .msg.mine .who { color: var(--ac-ink); }
 .att-panel-list { max-height: 30vh; }
-.att-panel-list > .att-item > .question .q-opts { grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); }
 .att-panel .q-input { min-height: 28px; }

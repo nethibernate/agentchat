@@ -25,6 +25,7 @@ export const LIMITS = {
   historyMax: 500,                  // new messages one turn carries at most
   streamFlushMs: 250,               // how often streaming text is pushed to browsers
   streamSaveMs: 5000,               // how often a streaming reply is written to the database
+  reportMinChars: 200,              // text before a later tool call this long is a report, kept in the reply (shorter is narration)
   approvalTimeoutMs: 30 * 60_000,
   unclaimedMs: 10_000,              // a reply that hands off to nobody → owner after this
   silentMs: 10 * 60_000,            // a running agent with no output for this long → owner
@@ -815,6 +816,12 @@ export class AgentRunner {
     const tools: ToolCall[] = [];
     let segment = '';          // text of the current assistant message
     let lastSegment = '';      // text of the last assistant message that had any
+    // Only the last assistant message is the runtime's answer. A report the agent
+    // wrote before a later tool call (e.g. "mark the task done") would be lost, so
+    // earlier messages long enough to be more than narration go in the reply too.
+    const reports: string[] = [];
+    const compose = (last: string) => [...reports, last.trim()]
+      .filter((s, i, all) => s && all.indexOf(s) === i).join('\n\n');
     let dirty = false;
     let budgetExceeded = false;
     let usageLimit: UsageLimit | undefined;
@@ -822,7 +829,7 @@ export class AgentRunner {
     const flush = () => {
       if (!dirty) return;
       dirty = false;
-      msg.body = segment || lastSegment;
+      msg.body = compose(segment || lastSegment);
       msg.meta = { ...msg.meta, tools: [...tools] };
       this.hub.messageChanged(msg);
       // Browsers get every flush; the database a copy now and then, so a
@@ -906,7 +913,10 @@ export class AgentRunner {
             this.store.setAgentSession(memberId, ev.id);
             break;
           case 'segment':
-            if (segment.trim()) lastSegment = segment;
+            if (segment.trim()) {
+              lastSegment = segment;
+              if (segment.trim().length >= LIMITS.reportMinChars) reports.push(segment.trim());
+            }
             segment = '';
             break;
           case 'text_delta':
@@ -933,7 +943,7 @@ export class AgentRunner {
           }
           case 'result':
             // The final answer is the result text; fall back to what streamed.
-            msg.body = (ev.isError ? '' : ev.text) || segment || lastSegment;
+            msg.body = compose((ev.isError ? '' : ev.text) || segment || lastSegment);
             msg.status = ev.isError ? 'error' : 'done';
             msg.meta = { ...msg.meta, costUsd: ev.costUsd, durationMs: ev.durationMs, ...(ev.usageText ? { usageText: ev.usageText } : {}), ...(ev.isError ? { error: ev.text } : {}) };
             budgetExceeded = !!ev.budgetExceeded;
@@ -943,14 +953,14 @@ export class AgentRunner {
             if (ev.resumeFailed) this.store.setAgentSession(memberId, null);
             usageLimit = ev.usageLimit;
             msg.status = 'error';
-            msg.body = segment || lastSegment;
+            msg.body = compose(segment || lastSegment);
             msg.meta = { ...msg.meta, error: ev.message };
             break;
         }
       }
       if (msg.status === 'streaming') {
         msg.status = abort.signal.aborted ? 'error' : 'done';
-        msg.body = segment || lastSegment;
+        msg.body = compose(segment || lastSegment);
       }
       // Group tools written as text by agents that cannot call them as tools.
       if (msg.status === 'done' && !run.stoppedBy) {

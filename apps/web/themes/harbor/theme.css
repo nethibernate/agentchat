@@ -32,8 +32,6 @@
   --ac-radius: 8px;
   --ac-radius-lg: 10px;
   --ac-avatar-radius-ai: 10px;
-  --ac-rail-w: 68px;
-  --ac-list-w: 280px;
   --ac-chat-pad: 20px;
   /* harbor's own */
   --hb-tile: #FFFFFF;                 /* workspace tiles, the "AI" badge */
@@ -56,6 +54,12 @@
   --ac-band-code-bg: rgba(0, 0, 0, .3);
   --ac-band-code-ink: #FFDDB5;
   --hb-ask-line: #FF8800;
+  /* message text: the same reading type as 夜航 */
+  --ac-msg-font: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-msg-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+  --ac-msg-font-size: 13px;
+  --ac-inline-code-bg: transparent;
+  --ac-inline-code-ink: #8A5300;
 }
 [data-opt-band="light"] {
   --ac-band-bg: #FFFFFF;
@@ -104,6 +108,7 @@
   --ac-band-card: #16213A;
   --ac-band-line: #263453;
   --ac-band-ask: linear-gradient(180deg, rgba(255, 136, 0, .16), #16213A 72%);
+  --ac-inline-code-ink: #E9C98F;
 }
 [data-mode="dark"][data-opt-band="light"] {
   /* matching the page */
@@ -121,7 +126,7 @@
   --hb-ask-line: rgba(255, 154, 46, .55);
 }
 
-/* rail: labelled icons, like an IM's left bar */
+/* rail: workspace tiles on the page color */
 .rail { border-right: 0; }
 .ws-item { background: var(--hb-tile); box-shadow: 0 0 0 1px var(--ac-line); }
 .ws-item.on { box-shadow: none; }
@@ -139,11 +144,11 @@
 .cv.on { background: var(--ac-selected); }
 
 /* crew bar */
-.band { padding: 14px 20px 16px; border-bottom: 0; }
+.band { padding: 10px 20px 12px; border-bottom: 0; }
 [data-opt-band="light"] .band { border-bottom: 1px solid var(--ac-line); }
 .band .state-pill.need-user { background: var(--hb-hot); color: #FFFFFF; font-weight: 500; }
-.band .group-title { font-size: 17px; font-weight: 600; }
-.crew-card { border-radius: 11px; }
+.band .group-title { font-size: 16px; font-weight: 600; }
+.crew-card { border-radius: 9px; }
 .crew-card.ask { border-color: var(--hb-ask-line); }
 
 /* chat */
@@ -161,3 +166,7 @@
 .insp-tabs { background: var(--ac-surface); }
 .insp-tabs button { flex: 1; justify-content: center; }
 .insp-tabs button.on { color: var(--ac-accent); border-bottom-color: var(--ac-accent); }
+
+/* message text like 夜航: 13px, plain inline code in amber, quiet mentions */
+.bubble .md code { padding: 0; border-radius: 0; }
+.bubble .mention { font-weight: 400; }

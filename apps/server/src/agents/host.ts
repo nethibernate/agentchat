@@ -1,0 +1,100 @@
+import type { Approval, AuditEntry, DirMode, Group, Member, PermissionTier, Runtime, SkillInfo, Workspace } from '@agentchat/shared';
+import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from './adapter.ts';
+import type { TreeOutcome } from './workspace.ts';
+
+// Where AI members' turns are executed: worktrees, runtimes, permission
+// checks, commits and merges. The runner (scheduling, group state, routing)
+// talks to it only through this interface, so the same runner can drive
+// members on this computer (LocalHost) or, later, on someone else's (a node).
+//
+// One turn is two steps: prepare() sets up the member's directories and
+// returns what the prompt needs to say about them; the runner then renders
+// the prompt and calls run(). Group tools, approvals that need a person and
+// the audit log stay with the runner and are reached through callbacks.
+
+export type PermitResult = { allow: boolean; message?: string };
+
+// What the runner provides to the host for permission requests.
+export interface PermitHooks {
+  // Read at each request: the tier and rules may change during a turn.
+  policy(): { tier: PermissionTier; rules: string[] };
+  audit(e: Omit<AuditEntry, 'id' | 'createdAt'>): number;
+  // A person has to decide. Resolves when they do (or the card expires).
+  ask(req: ApprovalRequest, detail: string, reason: string, kind: Approval['kind'], rule: string | null, auditId: number): Promise<PermitResult>;
+}
+
+// One folder a member works in this turn, and where its work is merged.
+// Solo groups take these from the group's workspace (always 'follow'); a
+// collaboration group takes them from the AI's own folder plan.
+export interface TurnDirSpec {
+  path: string;
+  isGitRepo: boolean;
+  mode: DirMode;
+  base: string;               // 'branch' mode: what the group branch starts from ('' = the main checkout's HEAD)
+  branch: string;             // 'branch' mode: the group branch for this repository
+}
+
+export interface PrepareRequest {
+  group: Group;
+  me: Member;
+  workspace: Workspace | null; // null in a collaboration group: the folders come with the AI
+  dirs: TurnDirSpec[];
+  runtime: Runtime;
+  readOnly: boolean;          // the member's definition says it only reads
+  skills: SkillInfo[];
+  permits: PermitHooks;
+}
+
+// The directory part of the prompt, and where the runtime starts.
+export interface TurnDirInfo {
+  cwd: string;
+  lines: string[];
+  conflicts: { repo: string; path: string; files: string[] }[];
+  usesWorktrees: boolean;
+  warnings: string[];
+  skillRoot?: string;         // set: the runtime loads the skills itself; unset: list them in the prompt
+}
+
+export interface RunSpec {
+  model: string;
+  effort: string;
+  prompt: string;
+  systemAppend: string;
+  resumeId: string | null;
+  signal: AbortSignal;
+  budgetUsd: number;
+  tools: GroupTool[];         // executed by the runner, whatever the host
+}
+
+export interface PreparedTurn {
+  dirs: TurnDirInfo;
+  // The permission path for anything run on the member's behalf outside the
+  // runtime (e.g. lark-cli): the same checks as the runtime's own requests.
+  approve(req: ApprovalRequest): Promise<PermitResult>;
+  run(spec: RunSpec): AsyncIterable<AgentEvent>;
+  hasTrees(): boolean;
+  // After a finished turn: commit and merge. `tasks`: the member's tasks touched this turn.
+  finish(reply: string, tasks: string[]): Promise<TreeOutcome[]>;
+  // After a failed or stopped turn: keep what was done for next time.
+  afterFailure(): Promise<void>;
+  // Always, once the turn is over (or abandoned before run()).
+  release(): void;
+}
+
+export interface CompactSpec {
+  runtime: Runtime;
+  model: string;
+  sessionId: string;
+  workspace: Workspace | null;
+  cwd: string;                // where the session lives (a bound folder in a collaboration group)
+  signal: AbortSignal;
+}
+
+export interface AgentHost {
+  available(runtime: Runtime): boolean;
+  canCompact(runtime: Runtime): boolean;
+  prepare(req: PrepareRequest): Promise<PreparedTurn>;
+  compact(spec: CompactSpec): Promise<CompactResult>;
+  // The group is being deleted: remove its worktrees. Returns branches kept because they hold unmerged work.
+  removeGroup(groupId: string): Promise<string[]>;
+}

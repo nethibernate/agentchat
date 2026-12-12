@@ -133,6 +133,41 @@ export interface Workspace {
   createdAt: number;
 }
 
+// ---- my AI (M12b) ----
+// A personal AI belongs to a person and brings that person's own folders into
+// every group it joins. Inside one group it is an instance with its own
+// session, branch and worktree (see member_dirs on the server).
+// How a bound folder's work is merged at the end of a turn:
+//   branch  merge into the group's own branch; the main checkout never moves
+//   follow  merge into the main checkout's current branch, as single-person
+//           groups do; only one group at a time may follow a folder
+export type DirMode = 'branch' | 'follow';
+
+export interface MyAgentDir {
+  path: string;
+  isGitRepo: boolean;
+}
+
+export interface MyAgent {
+  id: string;
+  userId: string;
+  name: string;
+  defId: string;              // library definition id (M8 Markdown file)
+  dirs: MyAgentDir[];
+  ceiling: PermissionTier;    // the strictest tier this AI may ever run at
+  shareDiff: boolean;         // upload merged diffs (false: names and line counts only)
+  groupBudgetUsd: number;     // most this AI may spend in one group; 0 = only the group budget
+  avatar: string;
+  createdAt: number;
+}
+
+// The folder plan of one group instance, fixed when the AI joins the group.
+export interface MemberDirPlan extends MyAgentDir {
+  mode: DirMode;
+  base: string;               // 'branch' mode: the branch the group branch starts from ('' = main checkout's HEAD)
+  branch: string;             // 'branch' mode: the group branch for this repository
+}
+
 // running: an agent is working; need-user: something waits on a person
 // (an approval, or an AI @-mentioned a person); done: the owner agent marked
 // the request solved (cleared by the next human message).
@@ -144,6 +179,7 @@ export interface Member {
   id: string;
   kind: 'human' | 'agent';
   userId: string | null;
+  myAgentId: string | null; // agents in a collaboration group: the personal AI (my_agents) it is an instance of
   name: string;
   model: string | null;   // agents only: the model id passed to the runtime
   runtime: Runtime | null; // agents only: which program runs it
@@ -165,8 +201,9 @@ export interface ContextUse { used: number; window: number; at: number }
 //   global    ~/.agentchat/agents/<id>.md
 // plus the roles that ship with AgentChat (builtin: read-only, apps/server/builtin/agents/).
 // Same id in several places: project > workspace > global > builtin.
-export type DefScope = 'project' | 'workspace' | 'global' | 'builtin';
-export const DEF_SCOPE_LABEL: Record<DefScope, string> = { project: '项目', workspace: '工作区', global: '全局', builtin: '内置' };
+// personal: one person's own roles, which only they see and edit.
+export type DefScope = 'project' | 'personal' | 'workspace' | 'global' | 'builtin';
+export const DEF_SCOPE_LABEL: Record<DefScope, string> = { project: '项目', personal: '个人', workspace: '工作区', global: '全局', builtin: '内置' };
 // The built-in role offered as the owner of a new group.
 export const CAPTAIN_DEF = 'captain';
 export type Access = 'read' | 'write';
@@ -286,9 +323,16 @@ export type OwnerPolicy = 'allow' | 'approve' | 'deny';
 // Something decided in the group, kept for AIs that join later or start over.
 export interface Decision { messageId: number; text: string; by: string; at: number }
 
+// solo: the group works in a workspace's folders, changes merge into the main
+// checkout (single-person mode). collab: the group has no workspace; each AI
+// brings its owner's folders and merges into the group's own branch.
+export type GroupMode = 'solo' | 'collab';
+
 export interface Group {
   id: string;
-  workspaceId: string;
+  workspaceId: string | null; // collab groups have none
+  mode: GroupMode;
+  featureBranch: string;  // collab groups: the branch every AI's work collects on ('' = agentchat/<group>)
   name: string;
   goal: string;           // what the group is working towards ('' = not set)
   decisions: Decision[];  // the most recent ones, oldest first
@@ -323,6 +367,9 @@ export interface WorktreeInfo {
   repo: string;
   path: string;
   branch: string;
+  // Where this worktree's work is merged: 'main' (the checkout the person uses)
+  // or a branch name (the group's own branch).
+  mergeTarget: string;
   state: 'clean' | 'pending' | 'conflict' | 'blocked';
   note: string;
   lastMergeSha: string | null;

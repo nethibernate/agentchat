@@ -61,17 +61,49 @@ export function filesWithMarkers(wt: string, files: string[]): string[] {
   });
 }
 
-export interface Tree { repo: string; path: string; branch: string }
+// Where a worktree's work is merged at the end of a turn: into the main
+// checkout (single-person groups, "follow" folders), or into the group's own
+// branch, which leaves the main checkout alone (collaboration groups).
+export type MergeTarget = { kind: 'main' } | { kind: 'branch'; branch: string };
+
+export const mergeTargetName = (t: MergeTarget) => (t.kind === 'main' ? 'main' : t.branch);
+export const targetFromName = (name: string): MergeTarget => (name && name !== 'main' ? { kind: 'branch', branch: name } : { kind: 'main' });
+
+export interface Tree { repo: string; path: string; branch: string; target: MergeTarget }
+
+// The commit of a branch, or null when it does not exist.
+export async function branchTip(repo: string, branch: string): Promise<string | null> {
+  const r = await git(repo, ['rev-parse', '--verify', '-q', `refs/heads/${branch}`]);
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+// The branch the main checkout has checked out ('HEAD' when detached).
+export async function mainBranch(repo: string): Promise<string | null> {
+  const r = await git(repo, ['symbolic-ref', '-q', '--short', 'HEAD']);
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+// Create a branch at `at` if it is not there yet; returns its commit.
+async function ensureBranch(repo: string, branch: string, at: string): Promise<string | null> {
+  const has = await branchTip(repo, branch);
+  if (has) return has;
+  const r = await git(repo, ['branch', '--', branch, at]);
+  return r.code === 0 ? at : null;
+}
 
 // Create the member's worktree if it is missing. Heavy ignored folders that
 // tests need (node_modules) are linked from the main checkout.
 export async function ensureWorktree(t: Tree): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (existsSync(join(t.path, '.git'))) return { ok: true };
-  if (!(await head(t.repo))) return { ok: false, reason: '仓库还没有任何提交' };
+  const repoHead = await head(t.repo);
+  if (!repoHead) return { ok: false, reason: '仓库还没有任何提交' };
   await git(t.repo, ['worktree', 'prune']);
   mkdirSync(dirname(t.path), { recursive: true });
+  // A group branch starts where the main checkout is; once it exists, new
+  // worktrees start from it, so everyone in the group works on the same code.
+  const base = t.target.kind === 'branch' ? (await ensureBranch(t.repo, t.target.branch, repoHead)) ?? repoHead : repoHead;
   const hasBranch = (await git(t.repo, ['rev-parse', '--verify', '-q', `refs/heads/${t.branch}`])).code === 0;
-  const r = await git(t.repo, hasBranch ? ['worktree', 'add', t.path, t.branch] : ['worktree', 'add', '-b', t.branch, t.path, 'HEAD']);
+  const r = await git(t.repo, hasBranch ? ['worktree', 'add', t.path, t.branch] : ['worktree', 'add', '-b', t.branch, t.path, base]);
   if (r.code !== 0) return { ok: false, reason: r.stderr.trim().split('\n').pop() ?? 'git worktree add 失败' };
   const nm = join(t.repo, 'node_modules');
   if (existsSync(nm) && !existsSync(join(t.path, 'node_modules'))) {
@@ -101,15 +133,21 @@ export async function moveWorktree(repo: string, from: string, to: string): Prom
   return (await git(repo, ['worktree', 'move', from, to])).code === 0;
 }
 
-// Before a turn: bring a clean worktree up to the main checkout's HEAD, so the
-// agent starts from everyone's merged work. Work in progress is left alone.
-export async function syncToMain(t: Tree): Promise<'synced' | 'current' | 'busy'> {
-  const main = await head(t.repo);
+// The commit a worktree's work merges into: the main checkout's HEAD, or the
+// group branch's tip.
+export async function targetHead(t: Tree): Promise<string | null> {
+  return t.target.kind === 'branch' ? branchTip(t.repo, t.target.branch) : head(t.repo);
+}
+
+// Before a turn: bring a clean worktree up to the target's tip, so the agent
+// starts from everyone's merged work. Work in progress is left alone.
+export async function syncToTarget(t: Tree): Promise<'synced' | 'current' | 'busy'> {
+  const target = await targetHead(t);
   const mine = await head(t.path);
-  if (!main || !mine || main === mine) return 'current';
+  if (!target || !mine || target === mine) return 'current';
   if ((await dirtyFiles(t.path)).length || (await merging(t.path))) return 'busy';
-  if (!(await isAncestor(t.path, mine, main))) return 'busy'; // has unmerged commits
-  return (await git(t.path, ['merge', '--ff-only', '-q', main])).code === 0 ? 'synced' : 'busy';
+  if (!(await isAncestor(t.path, mine, target))) return 'busy'; // has unmerged commits
+  return (await git(t.path, ['merge', '--ff-only', '-q', target])).code === 0 ? 'synced' : 'busy';
 }
 
 export type MergeOutcome =
@@ -156,8 +194,12 @@ function serial<T>(repo: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-// After a turn: commit everything in the worktree, bring main's new commits
-// in (conflicts stay in the worktree for the agent), then fast-forward main.
+// After a turn: commit everything in the worktree, bring the target's new
+// commits in (conflicts stay in the worktree for the agent), then publish:
+//  - main   fast-forward the main checkout (its uncommitted work is protected)
+//  - branch fast-forward the group branch; the main checkout stays untouched,
+//           unless the person has that very branch checked out — then it is
+//           the main checkout that fast-forwards.
 export function commitAndMerge(t: Tree, author: { name: string; email: string }, message: string, conflictFiles: string[]): Promise<MergeOutcome> {
   return serial(t.repo, async () => {
     if (conflictFiles.length) {
@@ -169,13 +211,16 @@ export function commitAndMerge(t: Tree, author: { name: string; email: string },
       const c = await git(t.path, ['commit', '-q', '--no-verify', '-m', message], author);
       if (c.code !== 0 && !/nothing to commit/.test(c.stdout + c.stderr)) return { kind: 'blocked', reason: (c.stderr || c.stdout).trim().slice(0, 300) };
     }
+    const target = t.target;
+    const groupBranch = target.kind === 'branch' ? target.branch : null;
+    const where = groupBranch ? `分支 ${groupBranch}` : '主目录';
     for (let attempt = 0; attempt < 2; attempt++) {
-      const main = await head(t.repo);
+      const base = await targetHead(t);
       const mine = await head(t.path);
-      if (!main || !mine) return { kind: 'nothing' };
-      if (await isAncestor(t.path, mine, main)) return { kind: 'nothing' };   // nothing new
-      if (!(await isAncestor(t.path, main, mine))) {
-        const m = await git(t.path, ['merge', '--no-edit', '-q', main, '-m', `合并主目录的最新改动（${author.name}）`], author);
+      if (!base || !mine) return { kind: 'nothing' };
+      if (await isAncestor(t.path, mine, base)) return { kind: 'nothing' };   // nothing new
+      if (!(await isAncestor(t.path, base, mine))) {
+        const m = await git(t.path, ['merge', '--no-edit', '-q', base, '-m', `合并${where}的最新改动（${author.name}）`], author);
         if (m.code !== 0) {
           const files = await conflictedFiles(t.path);
           if (files.length) return { kind: 'conflict', files };
@@ -183,30 +228,45 @@ export function commitAndMerge(t: Tree, author: { name: string; email: string },
         }
       }
       const tip = (await head(t.path))!;
-      const ff = await git(t.repo, ['merge', '--ff-only', '-q', tip]);
-      if (ff.code === 0) {
-        const stats = await diffStat(t.repo, main, tip);
-        return { kind: 'merged', sha: tip, base: main, files: stats.map(s => s.path), stats };
+      // A group branch checked out by the person right now is moved through
+      // the checkout itself, so its working tree follows along.
+      const viaCheckout = !groupBranch || (await mainBranch(t.repo)) === groupBranch;
+      if (viaCheckout) {
+        const ff = await git(t.repo, ['merge', '--ff-only', '-q', tip]);
+        if (ff.code === 0) {
+          const stats = await diffStat(t.repo, base, tip);
+          return { kind: 'merged', sha: tip, base, files: stats.map(s => s.path), stats };
+        }
+        if ((await head(t.repo)) === base) {
+          // The checkout did not move, so git refused for another reason
+          // (usually uncommitted changes in it that overlap).
+          return { kind: 'blocked', reason: (ff.stderr || ff.stdout).trim().split('\n').slice(0, 4).join(' ').slice(0, 300) };
+        }
+        // Someone committed meanwhile: try once more.
+        continue;
       }
-      if ((await head(t.repo)) === main) {
-        // Main did not move, so git refused for another reason (usually
-        // uncommitted changes in the main checkout that overlap).
-        return { kind: 'blocked', reason: (ff.stderr || ff.stdout).trim().split('\n').slice(0, 4).join(' ').slice(0, 300) };
+      // Not checked out anywhere the person uses: move the branch ref itself.
+      const moved = await git(t.repo, ['update-ref', `refs/heads/${groupBranch}`, tip, base]);
+      if (moved.code === 0) {
+        const stats = await diffStat(t.repo, base, tip);
+        return { kind: 'merged', sha: tip, base, files: stats.map(s => s.path), stats };
       }
-      // Someone committed to main meanwhile: try once more.
+      if ((await branchTip(t.repo, groupBranch!)) !== base) continue;   // moved meanwhile
+      return { kind: 'blocked', reason: (moved.stderr || moved.stdout).trim().slice(0, 300) || `无法更新分支 ${groupBranch}` };
     }
-    return { kind: 'blocked', reason: '主目录在合并期间不断变化' };
+    return { kind: 'blocked', reason: `${where}在合并期间不断变化` };
   });
 }
 
 // root: outside any project folder (default ~/.agentchat/wt), so Claude Code
 // and Codex, which look for CLAUDE.md / AGENTS.md in every parent folder, only
 // find the repository's own.
-export function treeFor(root: string, groupId: string, memberName: string, repo: string, index: number): Tree {
+export function treeFor(root: string, groupId: string, memberName: string, repo: string, index: number, target: MergeTarget = { kind: 'main' }): Tree {
   const g = groupId.slice(0, 8);
   return {
     repo,
     path: join(root, g, memberName, `${index}-${basename(repo)}`),
     branch: `agentchat/${g}/${memberName}`,
+    target,
   };
 }

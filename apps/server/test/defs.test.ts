@@ -216,10 +216,15 @@ test('import, export and copy; Claude Code subagents convert', async () => {
   assert.match(conv.content, /\nYou review code\.\n$/);
   assert.ok(conv.notes.some(n => n.includes('color')));
 
-  // Only the creator manages definitions.
+  // A member manages only their own (personal) roles; the shared ones are the creator's.
   const { code } = (await h.owner.req('POST', '/api/invites')).data;
   const m = h.srv.client();
   await m.req('POST', `/api/invites/${code}/redeem`, { name: `m${Date.now() % 100000}`, password: 'password123' });
-  assert.equal((await m.req('GET', `/api/defs?workspaceId=${h.wsId}`)).status, 403);
+  const seen = await m.req('GET', `/api/defs?workspaceId=${h.wsId}`);
+  assert.equal(seen.status, 200);
+  assert.deepEqual(seen.data.locations.map((l: any) => l.scope), ['personal']);
+  const role = ['---', 'name: 我的角色', 'model: claude-opus-5.5', '---', 'hi'].join('\n');
+  assert.equal((await m.req('PUT', '/api/defs/file', { where: { scope: 'global' }, id: 'x', content: role })).status, 403);
+  assert.equal((await m.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'x', content: role })).status, 200);
   void strFromU8;
 });

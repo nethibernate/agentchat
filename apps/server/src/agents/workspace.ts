@@ -3,8 +3,9 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Group, Member, Workspace, WorktreeInfo } from '@agentchat/shared';
 import type { Store } from '../store.ts';
 import type { ApprovalRequest } from './adapter.ts';
+import type { TurnDirSpec } from './host.ts';
 import {
-  commitAndMerge, dirtyFiles, ensureWorktree, gitAvailable, moveWorktree, removeWorktree, syncToMain, treeFor,
+  commitAndMerge, dirtyFiles, ensureWorktree, gitAvailable, mergeTargetName, moveWorktree, removeWorktree, syncToTarget, treeFor,
   type MergeOutcome, type Tree,
 } from '../git/worktree.ts';
 
@@ -42,22 +43,25 @@ export class AgentWorkspaces {
   // neither read nor write them, even when they sit inside a workspace.
   constructor(private store: Store, private root: string, private protectedPaths: string[] = []) {}
 
-  async prepare(group: Group, me: Member, workspace: Workspace, opts: { readOnly?: boolean } = {}): Promise<TurnDirs> {
+  async prepare(group: Group, me: Member, specs: TurnDirSpec[], opts: { readOnly?: boolean } = {}): Promise<TurnDirs> {
     const d: TurnDirs = { cwds: [], trees: [], owned: [], readOnly: [], lines: [], conflicts: [], warnings: [], editsAllowed: true };
     // A read-only member (access: read in its definition) works in the main
     // dirs, takes no worktree and no write lock.
     if (opts.readOnly) {
-      d.cwds = workspace.dirs.map(x => x.path);
-      d.lines = workspace.dirs.map(x => `${x.path}（只读：你的设定是只读成员，不修改任何文件）`);
+      d.cwds = specs.map(x => x.path);
+      d.lines = specs.map(x => `${x.path}（只读：你的设定是只读成员，不修改任何文件）`);
       d.editsAllowed = false;
       return d;
     }
     const useGit = await gitAvailable();
-    if (!useGit && workspace.dirs.some(x => x.isGitRepo)) this.warnOnce(d, group.id, 'nogit', '本机找不到 git，AI 将直接修改 git 仓库目录，同一时间只允许一个成员修改。');
+    if (!useGit && specs.some(x => x.isGitRepo)) this.warnOnce(d, group.id, 'nogit', '本机找不到 git，AI 将直接修改 git 仓库目录，同一时间只允许一个成员修改。');
 
-    for (const [i, dir] of workspace.dirs.entries()) {
+    for (const [i, dir] of specs.entries()) {
       if (dir.isGitRepo && useGit) {
-        const t = treeFor(this.root, group.id, me.name, dir.path, i);
+        const t: Tree = treeFor(this.root, group.id, me.name, dir.path, i);
+        // A collaboration group collects its work on its own branch; a solo
+        // group (and a "follow" folder) merges into the main checkout.
+        t.target = dir.mode === 'branch' && dir.branch ? { kind: 'branch', branch: dir.branch } : { kind: 'main' };
         const prev = this.store.getWorktree(me.id, t.repo);
         // Made under an earlier root: move it here, or keep using it where it is.
         if (prev && prev.path !== t.path && existsSync(join(prev.path, '.git')) && !existsSync(join(t.path, '.git'))
@@ -66,10 +70,11 @@ export class AgentWorkspaces {
         if (made.ok) {
           const rec = this.store.getWorktree(me.id, t.repo);
           const conflictFiles = rec?.state === 'conflict' ? rec.conflictFiles : [];
-          if (!conflictFiles.length) await syncToMain(t);
-          this.store.saveWorktree({ memberId: me.id, groupId: group.id, repo: t.repo, path: t.path, branch: t.branch });
+          if (!conflictFiles.length) await syncToTarget(t);
+          this.store.saveWorktree({ memberId: me.id, groupId: group.id, repo: t.repo, path: t.path, branch: t.branch, mergeTarget: mergeTargetName(t.target) });
           d.trees.push(t);
-          d.lines.push(`${t.repo}（git 仓库）→ 你的工作副本：${t.path}（分支 ${t.branch}）`);
+          const into = t.target.kind === 'branch' ? `合并到本群分支 ${t.target.branch}` : '合并回主目录';
+          d.lines.push(`${t.repo}（git 仓库）→ 你的工作副本：${t.path}（分支 ${t.branch}；本轮结束${into}）`);
           if (conflictFiles.length) d.conflicts.push({ repo: t.repo, path: t.path, files: conflictFiles });
           continue;
         }
@@ -111,14 +116,14 @@ export class AgentWorkspaces {
   // fine; edits in the agent's own writable dirs are fine when `canEdit`;
   // writes to a dir another agent holds, or to a main checkout instead of the
   // agent's own worktree, are refused with a hint.
-  autoDecide(groupId: string, workspace: Workspace, d: TurnDirs, req: ApprovalRequest, canEdit = true): { allow: boolean; message?: string } | null {
+  autoDecide(groupId: string, workspace: Workspace | null, d: TurnDirs, req: ApprovalRequest, canEdit = true): { allow: boolean; message?: string } | null {
     const raw = req.input.file_path ?? req.input.notebook_path ?? req.input.path ?? req.blockedPath;
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) return null;
     // A search of a parent folder (Grep over the repository) or a shell command
     // can still reach these files; this only stops direct file access.
     if (this.protectedPaths.some(p => inside(raw, p))) return { allow: false, message: '这是 AgentChat 自己的数据（群聊记录、账号、会话），不能读写。' };
     if (READ_TOOLS.test(req.tool)) {
-      const roots = [...workspace.dirs.map(x => x.path), ...this.store.listWorktrees(groupId).map(w => w.path), ...(d.readRoots ?? [])];
+      const roots = [...(workspace?.dirs.map(x => x.path) ?? []), ...this.store.listWorktrees(groupId).map(w => w.path), ...(d.readRoots ?? [])];
       return roots.some(r => inside(raw, r)) ? { allow: true } : null;
     }
     if (WRITE_TOOLS.test(req.tool)) {

@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { isReservedName, NAME_RULE, type AgentModel, type FileDiff, type User, type Workspace } from '@agentchat/shared';
+import { isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type MemberDirPlan, type Message, type User, type Workspace } from '@agentchat/shared';
 import { fileDiff, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -204,8 +204,21 @@ export async function buildApp(opts: AppOptions) {
   const visibleWorkspaces = (user: User) => {
     const all = store.listWorkspaces();
     if (user.role === 'owner') return all;
-    const ids = new Set(store.listGroups(user.id).map(g => g.workspaceId));
+    const ids = new Set(store.listGroups(user.id).map(g => g.workspaceId).filter((id): id is string => !!id));
     return all.filter(w => ids.has(w.id));
+  };
+
+  // The folders a collaboration member's definitions are resolved from: its
+  // own bound folders (a solo group has a workspace instead).
+  const planWorkspace = (group: Group, memberId: string): Workspace | null => {
+    const plan = store.memberDirs(memberId);
+    if (!plan.length) return null;
+    return { id: `agent-${memberId}`, name: group.name, createdAt: 0, dirs: plan.map(d => ({ path: d.path, isGitRepo: d.isGitRepo })) };
+  };
+  const workspaceOf = (group: Group): Workspace | null => {
+    if (group.workspaceId) return store.getWorkspace(group.workspaceId);
+    const member = group.members.find(m => m.myAgentId);
+    return member ? planWorkspace(group, member.id) : null;
   };
 
   // ---- auth ----
@@ -337,7 +350,7 @@ export async function buildApp(opts: AppOptions) {
   });
 
   // ---- AI member definitions (creator) ----
-  registerDefRoutes(app, { store, library, models, requireOwner });
+  registerDefRoutes(app, { store, library, models, requireUser });
 
   // ---- themes ----
   registerThemeRoutes(app, { auth, themes, requireUser, requireOwner });
@@ -374,30 +387,174 @@ export async function buildApp(opts: AppOptions) {
     return { workspace };
   });
 
+  // ---- my AI (M12b): a person's own AI, with that person's folders ----
+  app.get('/api/my-agents', async req => {
+    const user = requireUser(req);
+    return {
+      agents: store.listMyAgents(user.id).map(a => ({ ...a, instances: store.instancesOf(a.id) })),
+    };
+  });
+
+  const myAgentBody = z.object({
+    name,
+    defId: z.string().regex(ID_RULE, '定义 id 只能用字母、数字、中文、- _ .'),
+    dirs: z.array(z.string().trim().min(1).max(4096)).min(1),
+    ceiling: tier.default('default'),
+    shareDiff: z.boolean().default(false),
+    groupBudgetUsd: z.number().min(0).max(10_000).default(5),   // 0 = only the group budget limits it
+    avatar: z.string().max(40).optional(),
+  });
+
+  app.post('/api/my-agents', async req => {
+    const user = requireUser(req);
+    const body = myAgentBody.parse(req.body);
+    return { agent: store.saveMyAgent(user.id, body) };
+  });
+
+  app.put('/api/my-agents/:id', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    store.getMyAgent(user.id, id);
+    const body = myAgentBody.parse(req.body);
+    return { agent: store.saveMyAgent(user.id, { ...body, id }) };
+  });
+
+  app.delete('/api/my-agents/:id', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    store.deleteMyAgent(user.id, id);
+    return { ok: true };
+  });
+
+  // Bring one of my AIs into a collaboration group. Each folder may be merged
+  // into the group's own branch (default) or follow the main checkout.
+  app.post('/api/groups/:id/my-agents', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const actor = requireMember(id, user);
+    const group = store.getGroup(id, user.id);
+    if (group.mode !== 'collab') throw new HttpError(400, '单人群用工作区的目录；「我的 AI」只能拉进协作群');
+    const body = z.object({
+      agentId: z.string(),
+      dirs: z.array(z.object({
+        path: z.string(),
+        mode: z.enum(['branch', 'follow']).optional(),
+        base: z.string().trim().max(200).optional(),
+        branch: z.string().trim().max(200).optional(),
+      })).optional(),
+      effort: z.string().optional(),
+    }).parse(req.body);
+    const agent = store.getMyAgent(user.id, body.agentId);
+    if (store.members(id).some(m => m.myAgentId === agent.id)) throw new HttpError(409, `${agent.name} 已经在这个群里了`);
+    if (group.members.some(m => m.kind === 'agent' && m.name === agent.name)) throw new HttpError(409, `群里已经有叫 ${agent.name} 的成员`);
+    const g8 = id.slice(0, 8);
+    const fallbackBranch = group.featureBranch || `agentchat/${g8}/group`;
+    const plan: MemberDirPlan[] = agent.dirs.map(d => {
+      const want = body.dirs?.find(x => samePath(x.path, d.path));
+      // A folder without git has no branches: it can only follow the main checkout.
+      const mode = !d.isGitRepo ? 'follow' : want?.mode ?? 'branch';
+      if (mode === 'follow') {
+        const holder = store.followHolder(d.path, id);
+        if (holder) throw new HttpError(409, `${d.path} 正被群「${holder.groupName}」直接修改。同一时间只能有一个群用主目录，请改用本群分支。`);
+        return { ...d, mode, base: '', branch: '' };
+      }
+      return { ...d, mode, base: want?.base ?? '', branch: want?.branch || fallbackBranch };
+    });
+    // The role is looked up the way its turns will: the AI's own folders, then its owner's personal roles.
+    const ownWs: Workspace = { id: `agent-${agent.id}`, name: group.name, createdAt: 0, dirs: agent.dirs.map(x => ({ path: x.path, isGitRepo: x.isGitRepo })) };
+    const d = library.resolve(agent.defId, ownWs, models, user.id);
+    if (!d) throw new HttpError(400, `找不到 ${agent.name} 的 AI 成员定义：${agent.defId}`);
+    if (d.problems.length || !d.model) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
+    const model = catalog.get(d.model)!;
+    const snapshot = {
+      scope: d.scope, name: agent.name, description: d.description, access: d.access, avatar: agent.avatar || d.avatar,
+      instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort, ...(d.scope === 'personal' ? { userId: user.id } : {}),
+    };
+    const msgs = store.addAgents(id, [{ model, effort: body.effort, def: { id: d.id, snapshot }, myAgentId: agent.id, dirs: plan }], actor);
+    hub.groupChanged(id, msgs);
+    const member = store.members(id).find(m => m.myAgentId === agent.id)!;
+    return { group: store.getGroup(id, user.id), memberId: member.id, dirs: plan };
+  });
+
   // ---- groups ----
   app.get('/api/groups', async req => ({ groups: store.listGroups(requireUser(req).id) }));
 
   // An AI member definition (by id) as visible from a workspace, ready for store.addAgents.
-  const defPick = (defId: string, ws: Workspace, effort?: string) => {
-    const d = library.resolve(defId, ws, models);
+  // userId: also look in that person's personal roles.
+  const defPick = (defId: string, ws: Workspace | null, effort?: string, userId?: string) => {
+    const d = library.resolve(defId, ws, models, userId);
     if (!d) throw new HttpError(400, `找不到 AI 成员定义：${defId}`);
     if (d.problems.length || !d.model) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
     const model = catalog.get(d.model)!;
     return {
       model, effort,
-      def: { id: d.id, snapshot: { scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort } },
+      def: {
+        id: d.id,
+        snapshot: {
+          scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions,
+          skills: d.skills, model: model.id, effort: d.effort, ...(d.scope === 'personal' && userId ? { userId } : {}),
+        },
+      },
     };
   };
 
+  // ---- the owner of a collaboration group: optional, at most one ----
+  // Anyone in the group may bring one in (a built-in role such as the captain,
+  // or one of their personal roles) while there is none; its approvals then go
+  // to them. They, or the app's creator, may take the role away again.
+  app.post('/api/groups/:id/owner', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const actor = requireMember(id, user);
+    if (store.getGroupMode(id) !== 'collab') throw new HttpError(400, '只有协作群可以这样设置群主');
+    const body = z.object({ def: z.string().optional(), memberId: z.string().optional(), effort: z.string().optional() })
+      .refine(b => !!b.def !== !!b.memberId, '选一个角色，或群里已有的一个 AI').parse(req.body);
+    const current = store.owner(id);
+    if (current) throw new HttpError(409, `群主已经是 ${current.name}，一个群只能有一个群主。先取消再设置`);
+    const msgs: Message[] = [];
+    let memberId = body.memberId;
+    if (body.def) {
+      const pick = defPick(body.def, null, body.effort, user.id);
+      if (store.members(id).some(m => m.kind === 'agent' && m.name === pick.def.snapshot.name)) {
+        throw new HttpError(409, `群里已经有叫 ${pick.def.snapshot.name} 的成员`);
+      }
+      const before = new Set(store.members(id).map(m => m.id));
+      msgs.push(...store.addAgents(id, [pick], actor));
+      memberId = store.members(id).find(m => !before.has(m.id) && m.kind === 'agent')!.id;
+    } else {
+      const m = store.getMember(id, memberId!);
+      // An AI someone else brought in becomes the owner only with its owner's say.
+      const mine = m.myAgentId ? store.myAgentOf(m.myAgentId)?.userId : undefined;
+      if (mine && mine !== user.id) throw new HttpError(403, `${m.name} 属于别人，只有它的主人可以把它设为群主`);
+    }
+    msgs.push(store.setOwner(id, memberId!, actor, user.id));
+    hub.groupChanged(id, msgs);
+    return { group: store.getGroup(id, user.id), memberId };
+  });
+
+  app.delete('/api/groups/:id/owner', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const actor = requireMember(id, user);
+    const by = store.ownerBy(id);
+    if (user.role !== 'owner' && by !== user.id) throw new HttpError(403, '只有设置群主的人或创建者可以取消群主');
+    const msg = store.clearOwner(id, actor);
+    hub.groupChanged(id, [msg]);
+    return { group: store.getGroup(id, user.id) };
+  });
+
+  // A single-person group works in a workspace; a collaboration group has no
+  // workspace and names the branch its AIs' work collects on.
   app.post('/api/groups', async req => {
     const user = requireOwner(req);
     const body = z.object({
-      workspaceId: z.string(), name: groupName, permission: tier.optional(),
+      workspaceId: z.string().nullable().default(null), name: groupName, permission: tier.optional(),
+      featureBranch: z.string().trim().max(200).optional(),
       // The group's owner from the start, e.g. the built-in captain; none = the first AI added later.
       owner: z.object({ def: z.string(), effort: z.string().optional() }).optional(),
     }).parse(req.body);
-    const ownerPick = body.owner ? defPick(body.owner.def, store.getWorkspace(body.workspaceId), body.owner.effort) : null;
-    const id = store.createGroup(body.workspaceId, body.name, user, body.permission);
+    const ownerPick = body.owner ? defPick(body.owner.def, body.workspaceId ? store.getWorkspace(body.workspaceId) : null, body.owner.effort) : null;
+    const id = store.createGroup({ workspaceId: body.workspaceId, name: body.name, permission: body.permission, featureBranch: body.featureBranch }, user);
     const msgs = store.listMessages(id, null, 1);
     if (ownerPick) msgs.push(...store.addAgents(id, [ownerPick], store.memberForUser(id, user.id)!));
     hub.groupChanged(id, msgs);
@@ -460,7 +617,7 @@ export async function buildApp(opts: AppOptions) {
     // Only look again (slow) when a requested model is not known yet.
     if (body.agents.some(a => a.id && !catalog.get(a.id))) await catalog.refreshIfStale();
     const catalogNow = catalog.snapshot();
-    const groupWs = store.getWorkspace(store.getGroup(id, user.id).workspaceId);
+    const groupWs = workspaceOf(store.getGroup(id, user.id));
     const picks = body.agents.map(a => {
       if (a.def) return defPick(a.def, groupWs, a.effort);
       const model = catalog.get(a.id!);
@@ -472,8 +629,8 @@ export async function buildApp(opts: AppOptions) {
     const msgs = [...store.addHumans(id, users, actor), ...store.addAgents(id, picks, actor)];
     const group = store.getGroup(id, user.id);
     // New members may not have seen this workspace before.
-    const workspace = store.getWorkspace(group.workspaceId);
-    for (const u of users) hub.send(u.id, { type: 'workspace.upserted', workspace });
+    const workspace = group.workspaceId ? store.getWorkspace(group.workspaceId) : null;
+    if (workspace) for (const u of users) hub.send(u.id, { type: 'workspace.upserted', workspace });
     hub.groupChanged(id, msgs);
     return { group };
   });
@@ -526,7 +683,9 @@ export async function buildApp(opts: AppOptions) {
     const b = z.object({ scope: z.enum(['project', 'workspace', 'global']), dir: z.string().nullable().optional(), fileId: z.string().regex(ID_RULE, '文件名只能用字母、数字、中文、- _ .'), overwrite: z.boolean().optional() }).parse(req.body);
     const agent = store.getAgent(memberId);
     if (agent.groupId !== id || !agent.snapshot || agent.snapshot.scope !== 'group') throw new HttpError(400, '只有群主创建、还没保存的成员需要保存');
-    const ws = store.getWorkspace(store.getGroup(id, user.id).workspaceId);
+    const group = store.getGroup(id, user.id);
+    const ws = workspaceOf(group) ?? planWorkspace(group, memberId);
+    if (!ws) throw new HttpError(400, '这个群还没有绑定目录，没法保存项目定义');
     const where = { scope: b.scope, workspaceId: ws.id, dir: b.dir ?? null };
     if (b.scope === 'project' && !ws.dirs.some(d => d.path === b.dir)) throw new HttpError(400, '项目目录不在这个工作区里');
     if (!b.overwrite && library.exists(where, ws, b.fileId)) throw new HttpError(409, `那里已经有 ${b.fileId}.md`);
@@ -582,7 +741,7 @@ export async function buildApp(opts: AppOptions) {
 
   // Only the app owner approves dangerous operations.
   app.post('/api/approvals/:approvalId', async req => {
-    const user = requireOwner(req);
+    const user = requireUser(req);
     const { approvalId } = z.object({ approvalId: z.string() }).parse(req.params);
     const { allow, always, edits } = z.object({
       allow: z.boolean(), always: z.boolean().optional(),
@@ -598,6 +757,12 @@ export async function buildApp(opts: AppOptions) {
     const card = store.approvalMessage(approvalId);
     if (!card) throw new HttpError(404, '审批不存在');
     requireMember(card.groupId, user);
+    // An AI's requests are its owner's to decide, nobody else's.
+    if (!store.approversFor(card.groupId, card.meta.approval!.memberId).includes(user.id)) {
+      throw new HttpError(403, '这个请求只能由这个 AI 的主人处理');
+    }
+    // "Always allow" adds a rule for every AI in the group: the creator's call.
+    if (always && user.role !== 'owner') throw new HttpError(403, '只有创建者可以设置整个群的始终允许');
     if (edits && !card.meta.approval?.spec) throw new HttpError(400, '这个审批没有可以修改的设定');
     const msg = runner.decide(approvalId, allow, user.name, !!always, requireMember(card.groupId, user), edits);
     if (!msg) throw new HttpError(409, '这个审批已经处理过或已失效');
@@ -686,7 +851,12 @@ export async function buildApp(opts: AppOptions) {
     const sha = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
     if (!sha.test(merge.base) || !sha.test(merge.tip)) throw new HttpError(400, '合并记录不完整');
     const g = store.getGroup(id, user.id);
-    if (!store.getWorkspace(g.workspaceId).dirs.some(d => samePath(d.path, merge.repo))) throw new HttpError(410, '这个目录已经不在本群的工作区里了');
+    // The repository must still be one this group's members work in (a
+    // workspace dir, or one of a member's bound folders).
+    const known = g.workspaceId
+      ? store.getWorkspace(g.workspaceId).dirs.some(d => samePath(d.path, merge.repo))
+      : g.members.some(m => m.kind === 'agent' && store.memberDirs(m.id).some(d => samePath(d.path, merge.repo)));
+    if (!known) throw new HttpError(410, '这个目录已经不在本群成员的目录里了');
     if (file.binary) return { path: file.path, diff: '', binary: true, truncated: false };
     const d = await fileDiff(merge.repo, merge.base, merge.tip, file.path, DIFF_MAX_CHARS);
     if (!d) throw new HttpError(410, '找不到这次合并的提交，主目录的历史可能被改写过');

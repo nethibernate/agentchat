@@ -229,6 +229,65 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE users ADD COLUMN color_mode TEXT NOT NULL DEFAULT 'system';
   `,
+  // v18 → v19 (M12b): collaboration groups have no workspace, so groups is
+  // rebuilt with a nullable workspace_id (SQLite cannot drop NOT NULL in
+  // place) plus the group's branch. Personal AIs and each instance's folder
+  // plan; worktrees record where their work goes (main checkout or a branch).
+  `
+  CREATE TABLE groups_new (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'idle',
+    created_at INTEGER NOT NULL,
+    agent_rounds INTEGER NOT NULL DEFAULT 0,
+    owner_member_id TEXT,
+    budget_usd REAL NOT NULL DEFAULT 20,
+    permission TEXT NOT NULL DEFAULT 'default',
+    owner_invite TEXT NOT NULL DEFAULT 'allow',
+    owner_create TEXT NOT NULL DEFAULT 'approve',
+    listen INTEGER NOT NULL DEFAULT 1,
+    unlisted_spent_usd REAL NOT NULL DEFAULT 0,
+    turn_budget_usd REAL NOT NULL DEFAULT 5,
+    goal TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'solo',
+    feature_branch TEXT NOT NULL DEFAULT ''
+  );
+  INSERT INTO groups_new (id, workspace_id, name, state, created_at, agent_rounds, owner_member_id, budget_usd,
+      permission, owner_invite, owner_create, listen, unlisted_spent_usd, turn_budget_usd, goal)
+    SELECT id, workspace_id, name, state, created_at, agent_rounds, owner_member_id, budget_usd,
+      permission, owner_invite, owner_create, listen, unlisted_spent_usd, turn_budget_usd, goal FROM groups;
+  DROP TABLE groups;
+  ALTER TABLE groups_new RENAME TO groups;
+  CREATE TABLE my_agents (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    def_id TEXT NOT NULL,
+    dirs TEXT NOT NULL DEFAULT '[]',
+    ceiling TEXT NOT NULL DEFAULT 'default',
+    share_diff INTEGER NOT NULL DEFAULT 0,
+    group_budget_usd REAL NOT NULL DEFAULT 5,
+    avatar TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    UNIQUE (user_id, name)
+  );
+  CREATE TABLE member_dirs (
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    is_git_repo INTEGER NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'follow',
+    base TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (member_id, position)
+  );
+  ALTER TABLE members ADD COLUMN my_agent_id TEXT REFERENCES my_agents(id) ON DELETE SET NULL;
+  ALTER TABLE worktrees ADD COLUMN merge_target TEXT NOT NULL DEFAULT 'main';
+  `,
+  // v19 → v20: who brought the group owner in; its approvals go to them.
+  `ALTER TABLE groups ADD COLUMN owner_by TEXT REFERENCES users(id) ON DELETE SET NULL;`,
 ];
 
 export function openDb(file: string): DB {
@@ -237,12 +296,23 @@ export function openDb(file: string): DB {
   db.exec(SCHEMA); // the v1 schema; CREATE IF NOT EXISTS
   let version = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
   if (version === 0) version = 1;
-  for (let v = version; v - 1 < MIGRATIONS.length; v++) {
-    tx(db, () => {
-      db.exec(MIGRATIONS[v - 1]!);
-      db.exec(`PRAGMA user_version = ${v + 1}`);
-    });
+  // A migration that rebuilds a table must drop it without its children
+  // cascading away, and DROP TABLE's implicit DELETE follows foreign keys
+  // whenever they are on. They are switched off for the whole upgrade and
+  // the result is checked before it is used.
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    for (let v = version; v - 1 < MIGRATIONS.length; v++) {
+      tx(db, () => {
+        db.exec(MIGRATIONS[v - 1]!);
+        db.exec(`PRAGMA user_version = ${v + 1}`);
+      });
+    }
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
   }
+  const broken = db.prepare('PRAGMA foreign_key_check').all();
+  if (broken.length) throw new Error(`数据库升级后外键检查失败：${JSON.stringify(broken.slice(0, 3))}`);
   return db;
 }
 

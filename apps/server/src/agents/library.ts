@@ -25,10 +25,11 @@ export interface ModelLookup {
 }
 
 export const ID_RULE = /^[\p{L}\p{N}_.-]{1,64}$/u;
-const SCOPE_ORDER: DefScope[] = ['project', 'workspace', 'global', 'builtin'];
+const SCOPE_ORDER: DefScope[] = ['project', 'personal', 'workspace', 'global', 'builtin'];
 export const BUILTIN_DIR = fileURLToPath(new URL('../../builtin', import.meta.url));
 
-export interface Where { scope: DefScope; workspaceId?: string; dir?: string | null }
+// userId: whose personal roles (scope 'personal').
+export interface Where { scope: DefScope; workspaceId?: string; dir?: string | null; userId?: string }
 
 export class DefinitionLibrary {
   constructor(
@@ -39,16 +40,28 @@ export class DefinitionLibrary {
 
   // Folders that hold definitions for a workspace, highest priority first.
   // These are the places one can write to; the built-in folder is not among them.
-  locations(ws: Workspace | null): DefLocation[] {
+  // With a user, their personal folder comes right after the project folders.
+  // Until AIs run on people's own computers (M12c) it lives on this machine.
+  locations(ws: Workspace | null, userId?: string): DefLocation[] {
     const out: DefLocation[] = [];
     for (const d of ws?.dirs ?? []) out.push({ scope: 'project', dir: d.path, path: join(d.path, '.agentchat') });
+    if (userId) out.push({ scope: 'personal', dir: null, path: this.personalDir(userId) });
     if (ws) out.push({ scope: 'workspace', dir: null, path: join(this.dataDir, 'workspaces', ws.id) });
     out.push({ scope: 'global', dir: null, path: this.globalDir });
     return out;
   }
 
+  personalDir(userId: string): string {
+    if (!/^[\w-]+$/.test(userId)) throw new Error('用户 id 不对');
+    return join(this.dataDir, 'users', userId);
+  }
+
   rootFor(where: Where, ws: Workspace | null): string {
     if (where.scope === 'builtin') return this.builtinDir;
+    if (where.scope === 'personal') {
+      if (!where.userId) throw new Error('需要指定用户');
+      return this.personalDir(where.userId);
+    }
     if (where.scope === 'global') return this.globalDir;
     if (!ws) throw new Error('需要指定工作区');
     if (where.scope === 'workspace') return join(this.dataDir, 'workspaces', ws.id);
@@ -58,10 +71,10 @@ export class DefinitionLibrary {
   }
 
   // Everything visible from a workspace (or only global), with shadowing marked.
-  library(ws: Workspace | null, models: ModelLookup): DefLibrary {
-    const skills = this.skills(ws);
+  library(ws: Workspace | null, models: ModelLookup, userId?: string): DefLibrary {
+    const skills = this.skills(ws, userId);
     const agents: AgentDefInfo[] = [];
-    for (const loc of [...this.locations(ws), { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
+    for (const loc of [...this.locations(ws, userId), { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
       const dir = join(loc.path, 'agents');
       for (const f of listFiles(dir, '.md')) {
         agents.push(readDef(join(dir, f), loc, models, skills));
@@ -74,17 +87,17 @@ export class DefinitionLibrary {
       const twin = live.find(b => b !== a && b.name === a.name);
       if (twin) a.warnings.push(`和 ${twin.id}（${scopeLabel(twin.scope)}）同名，不能进同一个群`);
     }
-    return { agents, skills, locations: this.locations(ws) };
+    return { agents, skills, locations: this.locations(ws, userId) };
   }
 
   // The definition that wins for an id in this workspace.
-  resolve(id: string, ws: Workspace | null, models: ModelLookup): AgentDefInfo | null {
-    return this.library(ws, models).agents.find(a => a.id === id && !a.shadowedBy) ?? null;
+  resolve(id: string, ws: Workspace | null, models: ModelLookup, userId?: string): AgentDefInfo | null {
+    return this.library(ws, models, userId).agents.find(a => a.id === id && !a.shadowedBy) ?? null;
   }
 
-  skills(ws: Workspace | null): SkillInfo[] {
+  skills(ws: Workspace | null, userId?: string): SkillInfo[] {
     const out: SkillInfo[] = [];
-    for (const loc of this.locations(ws)) {
+    for (const loc of this.locations(ws, userId)) {
       const root = join(loc.path, 'skills');
       for (const name of listDirs(root)) {
         const dir = join(root, name);
@@ -102,8 +115,8 @@ export class DefinitionLibrary {
   }
 
   // The skill folders a definition asks for (winning ones only).
-  skillsFor(def: Pick<AgentDefInfo, 'skills'>, ws: Workspace | null): SkillInfo[] {
-    const all = this.skills(ws).filter(s => !s.shadowedBy && !s.problems.length);
+  skillsFor(def: Pick<AgentDefInfo, 'skills'>, ws: Workspace | null, userId?: string): SkillInfo[] {
+    const all = this.skills(ws, userId).filter(s => !s.shadowedBy && !s.problems.length);
     return def.skills.map(n => all.find(s => s.name === n)).filter((s): s is SkillInfo => !!s);
   }
 
@@ -167,7 +180,7 @@ export class DefinitionLibrary {
 }
 
 function readOnly(where: Where): void {
-  if (where.scope === 'builtin') throw new Error('内置角色不能修改；复制到项目、工作区或全局后再改，同名文件会替代内置的');
+  if (where.scope === 'builtin') throw new Error('内置角色不能修改；复制到项目、个人、工作区或全局后再改，同名文件会替代内置的');
 }
 
 // ---- parsing ----

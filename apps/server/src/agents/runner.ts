@@ -1,18 +1,17 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Member, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type Member, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
 import { GROUP_TOOL_PREFIX, summarizeTool, toolLabel } from './adapter.ts';
 import { groupTools, parseTextTools, READ_ONLY_TOOLS, runTextCall, TOOLS_REV, type AskSpec, type NewMemberSpec, type OwnerActions } from './group-tools.ts';
 import { renderPrompt, systemAppend } from './prompt.ts';
-import { AgentWorkspaces, repoName, type TreeOutcome, type TurnDirs } from './workspace.ts';
-import { decide } from './permissions.ts';
+import { repoName, type TreeOutcome } from './workspace.ts';
 import { runtimeKind } from './catalog.ts';
 import type { GroupToolServer } from './mcp-http.ts';
-import { insideAny } from './commands.ts';
+import type { AgentHost, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
+import { LocalHost } from './local-host.ts';
 import { ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
 import { describeModel } from './model-meta.ts';
 import { larkCli } from './lark.ts';
@@ -84,6 +83,7 @@ export interface RunnerOptions {
   triage?: () => Triage | null;                               // listening in: who decides (null = the owner itself)
   worktreeRoot?: string;                                      // AI members' git worktrees; default <dataDir>/wt
   protectedPaths?: string[];                                  // AgentChat's own data: file tools may not touch it
+  host?: AgentHost;                                           // where turns run; default this computer (LocalHost)
 }
 
 // Runs agent turns and decides, deterministically, who should act next.
@@ -93,7 +93,7 @@ export class AgentRunner {
   private starting = new Map<string, symbol>();   // memberIds setting up a turn (git work is async)
   private queued = new Set<string>();             // memberIds woken while busy
   private conflictTries = new Map<string, number>(); // memberId → turns that ended with conflicts left
-  private workspaces: AgentWorkspaces;
+  private host: AgentHost;
   private approvals = new Map<string, (ok: boolean, edits?: MemberEdits) => void>();
   private approvalAudit = new Map<string, number>(); // approval id → audit row
   private unclaimed = new Map<string, { timer: NodeJS.Timeout; names: Set<string> }>(); // groupId →
@@ -111,16 +111,16 @@ export class AgentRunner {
   private closing = new Set<string>();                  // members of a group being deleted: start nothing new
   private limited = new Map<string, Limited>();         // runtime → out of usage (an account limit, not a group budget)
   private compacting = new Map<string, AbortController>(); // memberId → compaction in progress
-  private mcp?: GroupToolServer;
   private defs?: { library: DefinitionLibrary; models: ModelLookup };
   private triage: () => Triage | null;
 
-  constructor(private store: Store, private hub: Hub, private adapters: Record<string, AgentAdapter>, private dataDir: string,
+  constructor(private store: Store, private hub: Hub, adapters: Record<string, AgentAdapter>, dataDir: string,
     opts: RunnerOptions = {}) {
-    this.mcp = opts.mcp;
     this.defs = opts.defs;
     this.triage = opts.triage ?? (() => null);
-    this.workspaces = new AgentWorkspaces(store, opts.worktreeRoot ?? join(dataDir, 'wt'), opts.protectedPaths);
+    this.host = opts.host ?? new LocalHost(store, adapters, dataDir, {
+      mcp: opts.mcp, worktreeRoot: opts.worktreeRoot ?? join(dataDir, 'wt'), protectedPaths: opts.protectedPaths,
+    });
     this.watchdog = setInterval(() => this.check(), LIMITS.watchdogMs);
     this.watchdog.unref();
     store.queuedIn = gid => (this.queued.size ? store.members(gid).filter(m => this.queued.has(m.id)).map(m => m.id) : []);
@@ -131,14 +131,29 @@ export class AgentRunner {
   // Read the member's definition again and apply it. Returns null for members
   // added as bare models. A missing or broken file keeps the last snapshot
   // (and says so once); switching to another runtime starts a new session.
-  private refreshDefinition(memberId: string, workspace: Workspace): { snapshot: DefSnapshot; skills: SkillInfo[]; instructionsChanged: boolean } | null {
+  // Where a member's definition files are looked up. A collaboration group has
+  // no workspace: its folders are the AI's own, and definitions it keeps for
+  // itself live under a folder of its own.
+  private defWorkspace(group: Group, me: Member): Workspace | null {
+    if (group.workspaceId) return this.store.getWorkspace(group.workspaceId);
+    const plan = this.store.memberDirs(me.id);
+    if (!plan.length) return null;
+    return {
+      id: `agent-${me.myAgentId ?? me.id}`, name: group.name, createdAt: 0,
+      dirs: plan.map(d => ({ path: d.path, isGitRepo: d.isGitRepo })),
+    };
+  }
+
+  private refreshDefinition(memberId: string, workspace: Workspace | null): { snapshot: DefSnapshot; skills: SkillInfo[]; instructionsChanged: boolean } | null {
     const agent = this.store.getAgent(memberId);
     if (!agent.defId || !agent.snapshot) return null;
     const prev = agent.snapshot;
     // Created by the owner and not saved yet: it lives only in this group.
     if (prev.scope === 'group') return { snapshot: prev, skills: [], instructionsChanged: false };
     const lib = this.defs;
-    const info = lib?.library.resolve(agent.defId, workspace, lib.models) ?? null;
+    // A personal role is read from its owner's folder on every turn.
+    const userId = (agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.userId : undefined) ?? prev.userId;
+    const info = lib?.library.resolve(agent.defId, workspace, lib.models, userId) ?? null;
     const model = info?.model ? lib!.models.get(info.model) : undefined;
     if (!lib || !info || info.problems.length || !model) {
       const why = !info ? '定义文件找不到了' : `定义文件有问题：${info.problems.join('；')}`;
@@ -146,12 +161,13 @@ export class AgentRunner {
         this.defNoticed.set(memberId, why);
         this.post(agent.groupId, `⚠ ${agent.name} 的${why}，继续使用上次读到的设置（${prev.model}）。`);
       }
-      return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, workspace) : [], instructionsChanged: false };
+      return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, workspace, userId) : [], instructionsChanged: false };
     }
     this.defNoticed.delete(memberId);
     const snapshot: DefSnapshot = {
       scope: info.scope, name: agent.name, description: info.description, access: info.access, avatar: info.avatar,
       instructions: info.instructions, skills: info.skills, model: model.id, effort: info.effort,
+      ...(info.scope === 'personal' && userId ? { userId } : {}),
     };
     if (model.runtime !== agent.runtime && agent.sessionId) {
       // Another program now runs this member: its old conversation cannot be
@@ -161,26 +177,7 @@ export class AgentRunner {
       this.post(agent.groupId, `ℹ ${agent.name} 改用 ${model.id}（${model.client}），开始新的会话。`);
     }
     this.store.updateAgentDef(memberId, snapshot, model, info.effort);
-    return { snapshot, skills: lib.library.skillsFor(info, workspace), instructionsChanged: prev.instructions !== info.instructions };
-  }
-
-  // A folder that is both a Claude Code plugin and a Codex skills root,
-  // linking to the chosen skill folders (same set → same folder).
-  private skillRoot(skills: SkillInfo[]): string {
-    const key = createHash('sha1').update(skills.map(s => `${s.name}=${s.dir}`).sort().join('\n')).digest('hex').slice(0, 12);
-    const root = join(this.dataDir, 'skill-roots', key);
-    if (existsSync(join(root, '.claude-plugin', 'plugin.json'))) return root;
-    mkdirSync(join(root, '.claude-plugin'), { recursive: true });
-    mkdirSync(join(root, 'skills'), { recursive: true });
-    for (const s of skills) {
-      const link = join(root, 'skills', s.name);
-      if (existsSync(link)) continue;
-      try { symlinkSync(s.dir, link, 'junction'); } catch { cpSync(s.dir, link, { recursive: true }); }
-    }
-    writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({
-      name: 'agentchat-skills', version: '0.1.0', description: 'Skills chosen for this AgentChat member',
-    }, null, 2));
-    return root;
+    return { snapshot, skills: lib.library.skillsFor(info, workspace, userId), instructionsChanged: prev.instructions !== info.instructions };
   }
 
   close(): void {
@@ -484,7 +481,7 @@ export class AgentRunner {
         if (Date.now() > end) throw new HttpError(409, 'AI 还在收尾，请稍后再删除');
         await new Promise(r => setTimeout(r, 50));
       }
-      const keptBranches = await this.workspaces.removeAll(groupId, this.store.listWorktrees(groupId));
+      const keptBranches = await this.host.removeGroup(groupId);
       this.store.deleteGroup(groupId);
       this.reminded.delete(groupId);
       this.budgetNoticed.delete(groupId);
@@ -545,32 +542,14 @@ export class AgentRunner {
     }
   }
 
-  // Settle a permission request: workspace rules first (reads, worktree
-  // redirects, dir locks), then the group's tier and rules. Every decision
-  // except routine workspace reads is written to the audit log.
-  private permit(groupId: string, memberId: string, workspace: Workspace, dirs: TurnDirs, req0: ApprovalRequest): Promise<{ allow: boolean; message?: string }> {
-    const roots = [...workspace.dirs.map(d => d.path), ...this.store.listWorktrees(groupId).map(w => w.path), ...(dirs.readRoots ?? [])];
-    // Claude Code reports a "blocked path" for file commands even inside the
-    // working dirs; only a path outside every workspace dir is really outside.
-    const req = req0.blockedPath && insideAny(req0.blockedPath, roots) ? { ...req0, blockedPath: undefined } : req0;
-    const detail = req.blockedPath ? `${summarizeTool(req.tool, req.input)}（工作区外：${req.blockedPath}）` : summarizeTool(req.tool, req.input);
-    const canEdit = dirs.editsAllowed && this.store.permission(groupId) !== 'readonly';
-    const auto = this.workspaces.autoDecide(groupId, workspace, dirs, req, canEdit);
-    if (auto) {
-      if (!auto.allow) this.store.audit(groupId, { memberId, tool: req.tool, detail, level: 'workspace', reason: auto.message ?? '', decision: 'auto-deny', decidedBy: null });
-      return Promise.resolve(auto);
-    }
-    const d = decide(this.store.permission(groupId), this.store.listRules(groupId), req, roots);
-    if (d.kind === 'allow') {
-      this.store.audit(groupId, { memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: d.byRule ? 'rule' : 'auto-allow', decidedBy: d.byRule ? `规则「${d.byRule}」` : null });
-      return Promise.resolve({ allow: true });
-    }
-    if (d.kind === 'deny') {
-      this.store.audit(groupId, { memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: 'auto-deny', decidedBy: null });
-      return Promise.resolve({ allow: false, message: d.message });
-    }
-    const auditId = this.store.audit(groupId, { memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: 'pending', decidedBy: null });
-    return this.askApproval(groupId, memberId, req, detail, d.reason, d.approvalKind, d.rule, auditId);
+  // What the host needs from the group to settle a member's permission
+  // requests: the policy (read live), the audit log, and people's approval.
+  private permits(groupId: string, memberId: string): PermitHooks {
+    return {
+      policy: () => ({ tier: this.store.permission(groupId), rules: this.store.listRules(groupId) }),
+      audit: e => this.store.audit(groupId, e),
+      ask: (req, detail, reason, kind, rule, auditId) => this.askApproval(groupId, memberId, req, detail, reason, kind, rule, auditId),
+    };
   }
 
   // ---- a member's session: start over, or compact ----
@@ -588,10 +567,12 @@ export class AgentRunner {
     const agent = this.store.getAgent(memberId);
     if (this.running.has(memberId) || this.starting.has(memberId)) throw new HttpError(409, `${agent.name} 正在工作，等它这一轮结束`);
     if (!agent.sessionId) throw new HttpError(400, `${agent.name} 还没有会话，不需要压缩`);
-    const adapter = this.adapters[runtimeKind(agent.runtime ?? 'claude-code')];
-    if (!adapter?.compact) throw new HttpError(400, `${agent.name} 的运行方式不支持手动压缩；可以「重开会话」`);
+    const runtime = agent.runtime ?? 'claude-code';
+    if (!this.host.canCompact(runtime)) throw new HttpError(400, `${agent.name} 的运行方式不支持手动压缩；可以「重开会话」`);
     const group = this.store.getGroup(agent.groupId, '');
-    const cwd = this.store.getWorkspace(group.workspaceId).dirs[0]?.path ?? process.cwd();
+    const me = this.store.getMember(agent.groupId, memberId);
+    const workspace = this.defWorkspace(group, me);
+    const cwd = this.store.memberDirs(memberId)[0]?.path ?? workspace?.dirs[0]?.path ?? process.cwd();
     const before = agent.context;
     // Hold the member like a turn being set up: a wake() meanwhile queues
     // instead of resuming the same session next to the compaction.
@@ -602,7 +583,7 @@ export class AgentRunner {
     this.store.setAgentState(memberId, 'busy');
     this.hub.groupChanged(agent.groupId);
     try {
-      const r = await adapter.compact({ runtime: agent.runtime ?? 'claude-code', model: agent.model ?? '', sessionId: agent.sessionId, cwd, signal: abort.signal });
+      const r = await this.host.compact({ runtime, model: agent.model ?? '', sessionId: agent.sessionId, workspace, cwd, signal: abort.signal });
       if (r.window) this.store.setContext(memberId, { used: r.used ?? 0, window: r.window, at: Date.now() });
       this.store.addUnlistedSpend(agent.groupId, r.costUsd ?? 0);
       const fmt = (u: { used: number; window: number } | null | undefined) => (u ? (u.window === 100 ? `${u.used}%` : `${Math.round(u.used / 1000)}k`) : '?');
@@ -624,7 +605,7 @@ export class AgentRunner {
 
   // Definitions the owner could pull in: effective, usable, not in the group yet.
   // Built-in roles are not offered (the built-in one is the captain, picked by people).
-  invitable(groupId: string, workspace: Workspace): AgentDefInfo[] {
+  invitable(groupId: string, workspace: Workspace | null): AgentDefInfo[] {
     if (!this.defs) return [];
     const names = new Set(this.store.members(groupId).map(m => m.name));
     return this.defs.library.library(workspace, this.defs.models).agents
@@ -637,7 +618,7 @@ export class AgentRunner {
     return this.defs.models.all().map(m => this.defs!.models.get(m.id)!).filter(m => m?.ownerUse && this.defs!.models.available(m));
   }
 
-  private ownerActions(groupId: string, owner: Member, workspace: Workspace): OwnerActions {
+  private ownerActions(groupId: string, owner: Member, workspace: Workspace | null): OwnerActions {
     const creators = () => this.store.creatorMembers(groupId);
     const mention = () => creators().map(c => '@' + c.name).join(' ');
     const agents = () => this.store.members(groupId).filter(m => m.kind === 'agent');
@@ -753,14 +734,14 @@ export class AgentRunner {
     this.listening.delete(memberId);
     const groupId = this.store.getAgent(memberId).groupId;
     const group = this.store.getGroup(groupId, '');
-    const workspace = this.store.getWorkspace(group.workspaceId);
+    const me = this.store.getMember(groupId, memberId);
+    const workspace = this.defWorkspace(group, me);
     // A member from a definition file: read the file again (it may have changed).
     const def = this.refreshDefinition(memberId, workspace);
     const agent = this.store.getAgent(memberId);
     const runtime = agent.runtime ?? 'claude-code';
     const kind = runtimeKind(runtime);
-    const adapter = this.adapters[kind];
-    if (!adapter) {
+    if (!this.host.available(runtime)) {
       if (!this.unavailableNoticed.has(memberId)) {
         this.unavailableNoticed.add(memberId);
         this.post(groupId, `⚠ ${agent.name} 的运行方式（${runtime}）在这台电脑上不可用，它不会回复。`);
@@ -789,18 +770,21 @@ export class AgentRunner {
       }
       return;
     }
-    const me = this.store.getMember(groupId, memberId);
-    const dirs = await this.workspaces.prepare(group, me, workspace, { readOnly: def?.snapshot.access === 'read' });
-    for (const w of dirs.warnings) this.post(groupId, `⚠ ${w}`);
-    // Skills: Claude Code and Codex load them natively from a generated folder;
-    // other runtimes get a list in the prompt and read SKILL.md themselves.
+    // Where this member works: its own folder plan in a collaboration group,
+    // the group's workspace dirs otherwise (merged into the main checkout).
+    const plan = this.store.memberDirs(memberId);
+    const turnDirs = (plan.length ? plan : (workspace?.dirs ?? []).map(d => ({ ...d, mode: 'follow' as const, base: '', branch: '' })))
+      .map(d => ({ path: d.path, isGitRepo: d.isGitRepo, mode: d.mode, base: d.base, branch: d.branch }));
     const skills = def?.skills ?? [];
-    const skillRoot = skills.length && (kind === 'claude-code' || kind === 'codex') ? this.skillRoot(skills) : undefined;
-    dirs.readRoots = [...skills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
+    const prepared: PreparedTurn = await this.host.prepare({
+      group, me, workspace, dirs: turnDirs, runtime, readOnly: def?.snapshot.access === 'read', skills, permits: this.permits(groupId, memberId),
+    });
+    const dirs = prepared.dirs;
+    for (const w of dirs.warnings) this.post(groupId, `⚠ ${w}`);
     if (this.store.storedState(groupId) === 'done') this.store.setStoredState(groupId, 'idle');
 
     // The group was deleted while this turn was being set up.
-    if (this.closing.has(memberId)) { this.workspaces.release(memberId); return; }
+    if (this.closing.has(memberId)) { prepared.release(); return; }
     const lastId = history[history.length - 1]!.id;
     const turnStart = Date.now();
     const abort = new AbortController();
@@ -854,28 +838,21 @@ export class AgentRunner {
       owner: isOwner ? this.ownerActions(groupId, me, workspace) : undefined,
       // Feishu: lark-cli run here, as the user (see lark.ts), after the usual command approval.
       lark: {
-        cwd: dirs.cwds[0] ?? process.cwd(),
+        cwd: dirs.cwd,
         signal: abort.signal,
-        approve: req => this.permit(groupId, memberId, workspace, dirs, { ...req, signal: abort.signal }),
+        approve: req => prepared.approve({ ...req, signal: abort.signal }),
       },
     });
-    // ACP agents reach the group tools over MCP at a per-turn URL.
-    const toolsReg = kind === 'acp' ? this.mcp?.register(ownTools) : undefined;
+    const skillRoot = dirs.skillRoot;
     const textFailures: string[] = [];
 
     try {
-      const editsAllowed = dirs.editsAllowed && this.store.permission(groupId) !== 'readonly';
-      const events = adapter.run({
-        runtime,
+      const events = prepared.run({
         model: agent.model ?? '',
         effort: agent.effort ?? '',
-        cwds: dirs.cwds,
-        editsAllowed,
-        writableDirs: editsAllowed ? [...dirs.trees.map(t => t.path), ...dirs.owned] : [],
-        fullAccess: editsAllowed && this.store.permission(groupId) === 'bypass',
         prompt: renderPrompt({
           me, groupName: group.name, members, ownerId: group.ownerId, creators: this.store.creatorMembers(groupId),
-          dirLines: dirs.lines, conflicts: dirs.conflicts, usesWorktrees: dirs.trees.length > 0, permission: this.store.permission(groupId),
+          dirLines: dirs.lines, conflicts: dirs.conflicts, usesWorktrees: dirs.usesWorktrees, permission: this.store.permission(groupId),
           tasks: group.tasks, history, fresh,
           updatedInstructions: def?.instructionsChanged && !fresh ? def.snapshot.instructions : undefined,
           skillList: skills.length && !skillRoot ? skills : undefined,
@@ -890,15 +867,17 @@ export class AgentRunner {
           lark: !larkCli() ? undefined : kind !== 'codex' || codexRev(4) ? 'tool' : 'restart',
         }),
         systemAppend: systemAppend(agent.name, def?.snapshot, kind),
-        skillRoot,
         resumeId: agent.sessionId,
         signal: abort.signal,
         // The runtime stops a turn past this, and Claude Code tells the model how much is left.
-        // Infinity: neither the turn nor the group has a limit.
-        budgetUsd: Math.min(group.turnBudgetUsd > 0 ? group.turnBudgetUsd : Infinity, group.budgetUsd > 0 ? group.budgetUsd - group.spentUsd : Infinity),
+        // Infinity: neither the turn, the group, nor the AI's owner set a limit.
+        // An instance of a personal AI also respects the cap its owner gave it.
+        budgetUsd: Math.min(
+          group.turnBudgetUsd > 0 ? group.turnBudgetUsd : Infinity,
+          group.budgetUsd > 0 ? group.budgetUsd - group.spentUsd : Infinity,
+          me.myAgentId ? (this.store.myAgentOf(me.myAgentId)?.groupBudgetUsd || 0) || Infinity : Infinity,
+        ),
         tools: ownTools,
-        toolsUrl: toolsReg?.url,
-        approve: req => this.permit(groupId, memberId, workspace, dirs, req),
       });
       for await (const ev of events) {
         run.lastEventAt = Date.now();
@@ -978,18 +957,17 @@ export class AgentRunner {
       }
       // Commit and merge the turn's work while the member still counts as busy,
       // so whoever is woken next starts from the merged code.
-      if (msg.status === 'done' && !run.stoppedBy && dirs.trees.length) {
+      if (msg.status === 'done' && !run.stoppedBy && prepared.hasTrees()) {
         const touched = this.store.listTasks(groupId)
           .filter(t => t.assigneeId === memberId && (t.updatedAt >= turnStart || t.status === 'doing'))
           .map(t => `#${t.id} ${t.title}`);
-        outcomes = await this.workspaces.finish(group, me, dirs, msg.body, touched);
+        outcomes = await prepared.finish(msg.body, touched);
       }
     } catch (err) {
       msg.status = 'error';
       msg.meta = { ...msg.meta, error: String((err as Error)?.message ?? err).slice(0, 500) };
     } finally {
       clearInterval(timer);
-      toolsReg?.release();
       for (const t of tools) if (t.status === 'running') t.status = 'error';
       if (run.stoppedBy) {
         msg.status = 'error';
@@ -1011,7 +989,7 @@ export class AgentRunner {
         this.store.addUnlistedSpend(groupId, msg.meta.costUsd ?? 0);
         this.store.deleteMessage(msg.id);
         this.hub.messageDeleted(groupId, msg.id);
-        this.workspaces.release(memberId);
+        prepared.release();
         this.running.delete(memberId);
         this.store.setAgentState(memberId, 'idle');
         this.hub.groupChanged(groupId);
@@ -1020,8 +998,8 @@ export class AgentRunner {
       }
       if (msg.status === 'done' && !msg.body.trim()) msg.body = '（没有文字回复）';
       const saved = this.store.finishMessage(msg);
-      if (saved.status !== 'done') await this.workspaces.afterFailure(group, me, dirs).catch(() => {});
-      this.workspaces.release(memberId);
+      if (saved.status !== 'done') await prepared.afterFailure().catch(() => {});
+      prepared.release();
       this.running.delete(memberId);
       this.store.setAgentState(memberId, 'idle');
       this.store.setLastSeen(memberId, saved.id);
@@ -1046,11 +1024,15 @@ export class AgentRunner {
     let routed = true;
     for (const o of outcomes) {
       const repo = repoName(o.tree.repo);
+      // A collaboration group collects its work on its own branch; the main
+      // checkout is not touched. A solo group merges into the main checkout.
+      const into = o.tree.target.kind === 'branch' ? `${repo} 的本群分支 ${o.tree.target.branch}` : repo;
+      const base = o.tree.target.kind === 'branch' ? `分支 ${o.tree.target.branch} 的最新改动` : '主目录的最新改动';
       if (o.kind === 'merged') {
         const files = o.files.slice(0, 6).join('、') + (o.files.length > 6 ? ` 等 ${o.files.length} 个文件` : '');
         // The text is what AIs and notifications read; meta.merge lets people open the diff.
         const merge = { repo: o.tree.repo, base: o.base, tip: o.sha, memberId, files: o.stats };
-        const n = this.store.systemNotice(gid, `🔀 已把 ${name} 的改动合并到 ${repo}：${files}（${o.sha.slice(0, 7)}）`, [], { merge });
+        const n = this.store.systemNotice(gid, `🔀 已把 ${name} 的改动合并到 ${into}：${files}（${o.sha.slice(0, 7)}）`, [], { merge });
         this.hub.groupChanged(gid, [n]);
         this.conflictTries.delete(memberId);
       } else if (o.kind === 'nothing') {
@@ -1064,7 +1046,7 @@ export class AgentRunner {
         if (n <= 2) {
           // The agent that wrote the change resolves it, in its own worktree.
           this.post(gid, o.kind === 'conflict'
-            ? `⚠ ${name} 的改动和 ${repo} 主目录的最新改动冲突：${files}。冲突留在 ${name} 的工作副本里，已请 ${name} 解决，解决后自动合并`
+            ? `⚠ ${name} 的改动和 ${repo} ${base}冲突：${files}。冲突留在 ${name} 的工作副本里，已请 ${name} 解决，解决后自动合并`
             : `⚠ ${name} 的工作副本里还有没解决的冲突：${files}。请 ${name} 继续解决`);
           if (this.countRound(gid)) this.wake(memberId);
         } else if (owner && owner.id !== memberId) {
@@ -1074,7 +1056,7 @@ export class AgentRunner {
           this.tellCreators(gid, `⚠ ${name} 多次没能解决 ${repo} 的合并冲突（${files}），需要你处理。`);
         }
       } else if (o.kind === 'blocked') {
-        this.tellCreators(gid, `⚠ 无法把 ${name} 的改动合并到 ${o.tree.repo}：${o.reason}。改动保留在分支 ${o.tree.branch}。处理好主目录后，让 ${name} 再完成一轮即可自动重试合并。`);
+        this.tellCreators(gid, `⚠ 无法把 ${name} 的改动合并到 ${into}：${o.reason}。改动保留在分支 ${o.tree.branch}。处理好之后，让 ${name} 再完成一轮即可自动重试合并。`);
       }
     }
     return routed;
@@ -1112,7 +1094,7 @@ export class AgentRunner {
   }
 
   private askApproval(groupId: string, memberId: string, req: ApprovalRequest, detail: string, reason: string,
-    kind: Approval['kind'], rule: string | null, auditId: number): Promise<{ allow: boolean; message?: string }> {
+    kind: Approval['kind'], rule: string | null, auditId: number): Promise<PermitResult> {
     const run = this.running.get(memberId);
     const card = this.store.createApproval(groupId, { memberId, replyId: run?.messageId, tool: req.tool, detail, reason, kind, rule });
     const id = card.meta.approval!.id;

@@ -65,7 +65,7 @@ function MessageView({ m, g, mine, cont }: { m: Message; g: Group; mine: boolean
     );
   }
   const sender: Member = g.members.find(x => x.id === m.senderId)
-    ?? { id: '', name: '已退出成员', kind: 'human', effort: null, userId: null, model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '' };
+    ?? { id: '', name: '已退出成员', kind: 'human', effort: null, userId: null, myAgentId: null, model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '' };
   const isAgent = sender.kind === 'agent';
   const isOwnerMsg = !!sender.id && sender.id === g.ownerId;
   const streaming = m.status === 'streaming';

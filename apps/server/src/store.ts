@@ -4,8 +4,8 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import type {
-  AppNotification, Approval, AuditDecision, AuditEntry, Decision, Group, GroupState, Member, Message, MessageMeta, NotificationKind,
-  PendingQuestion, PermissionTier, Question, Task, Workspace, WorkspaceDir, WorktreeInfo,
+  AppNotification, Approval, AuditDecision, AuditEntry, Decision, Group, GroupState, Member, MemberDirPlan, Message, MessageMeta,
+  MyAgent, NotificationKind, PendingQuestion, PermissionTier, Question, Task, Workspace, WorkspaceDir, WorktreeInfo,
 } from '@agentchat/shared';
 import { AUTO_AVATARS, mentionsAll, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 
@@ -27,7 +27,7 @@ const toMessage = (r: Row): Message => ({
   createdAt: Number(r.created_at),
 });
 
-const MEMBER_COLS = 'id, kind, user_id, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, avatar';
+const MEMBER_COLS = 'id, kind, user_id, my_agent_id, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, avatar';
 
 // Approval requests are stored as messages but are not part of the chat: the
 // message list, unread counts and what AI members read leave them out.
@@ -45,6 +45,7 @@ export interface DefSnapshot {
   skills: string[];
   model: string;       // catalog id
   effort: string;
+  userId?: string;     // scope 'personal': whose role it is, so later turns read the same file
 }
 
 const snapshotOf = (r: Row): DefSnapshot | null => {
@@ -58,6 +59,7 @@ const toMember = (r: Row): Member => {
     id: String(r.id),
     kind: r.kind as Member['kind'],
     userId: (r.user_id as string | null) ?? null,
+    myAgentId: (r.my_agent_id as string | null) ?? null,
     name: String(r.name),
     model: (r.model as string | null) ?? null,
     runtime: (r.runtime as Member['runtime']) ?? null,
@@ -84,6 +86,13 @@ export interface AgentRow extends Member {
   toolsRev: number;        // group tools revision its session started with (see TOOLS_REV)
 }
 
+const myAgentFromRow = (r: Row): MyAgent => ({
+  id: String(r.id), userId: String(r.user_id), name: String(r.name), defId: String(r.def_id),
+  dirs: JSON.parse(String(r.dirs ?? '[]')) as MyAgent['dirs'],
+  ceiling: (r.ceiling as PermissionTier) ?? 'default', shareDiff: Number(r.share_diff) === 1,
+  groupBudgetUsd: Number(r.group_budget_usd), avatar: String(r.avatar ?? ''), createdAt: Number(r.created_at),
+});
+
 const toNotification = (r: Row): AppNotification => ({
   id: Number(r.id), groupId: String(r.group_id), messageId: Number(r.message_id), kind: r.kind as NotificationKind,
   title: String(r.title), body: String(r.body), read: Number(r.read) === 1, createdAt: Number(r.created_at),
@@ -91,6 +100,7 @@ const toNotification = (r: Row): AppNotification => ({
 
 const toWorktree = (r: Row): WorktreeInfo => ({
   memberId: String(r.member_id), repo: String(r.repo), path: String(r.path), branch: String(r.branch),
+  mergeTarget: String(r.merge_target ?? 'main'),
   state: r.state as WorktreeInfo['state'], note: String(r.note),
   lastMergeSha: (r.last_merge_sha as string | null) ?? null, lastMergeAt: r.last_merge_at == null ? null : Number(r.last_merge_at),
   lastMergeFiles: Number(r.last_merge_files),
@@ -103,6 +113,16 @@ export function checkDir(raw: string): WorkspaceDir {
   const abs = resolve(p);
   if (!existsSync(abs) || !statSync(abs).isDirectory()) throw new HttpError(400, `目录不存在：${abs}`);
   return { path: abs, isGitRepo: existsSync(join(abs, '.git')) };
+}
+
+// What store.addAgents takes: a bare model, a definition file, or an instance
+// of a personal AI (which brings its own folder plan).
+export interface AgentPick {
+  model: AgentModel;
+  effort?: string;
+  def?: { id: string; snapshot: DefSnapshot };
+  myAgentId?: string;
+  dirs?: MemberDirPlan[];
 }
 
 export class Store {
@@ -180,6 +200,95 @@ export class Store {
     return this.getWorkspace(id);
   }
 
+  // ---- my AI (M12b): a person's own AI, with that person's folders ----
+  listMyAgents(userId: string): MyAgent[] {
+    return (this.db.prepare('SELECT * FROM my_agents WHERE user_id = ? ORDER BY created_at').all(userId) as Row[]).map(myAgentFromRow);
+  }
+
+  getMyAgent(userId: string, id: string): MyAgent {
+    const r = this.db.prepare('SELECT * FROM my_agents WHERE id = ? AND user_id = ?').get(id, userId) as Row | undefined;
+    if (!r) throw new HttpError(404, '没有这个 AI');
+    return myAgentFromRow(r);
+  }
+
+  // By id only, for a member's instance (its owner is not the caller).
+  myAgentOf(id: string): MyAgent | null {
+    const r = this.db.prepare('SELECT * FROM my_agents WHERE id = ?').get(id) as Row | undefined;
+    return r ? myAgentFromRow(r) : null;
+  }
+
+  saveMyAgent(userId: string, input: { id?: string; name: string; defId: string; dirs: string[]; ceiling: PermissionTier; shareDiff: boolean; groupBudgetUsd: number; avatar?: string }): MyAgent {
+    const dirs = input.dirs.map(checkDir);
+    if (!dirs.length) throw new HttpError(400, '至少绑定一个目录');
+    if (new Set(dirs.map(d => d.path.toLowerCase())).size !== dirs.length) throw new HttpError(400, '目录重复');
+    const clash = (this.db.prepare('SELECT id FROM my_agents WHERE user_id = ? AND name = ?').get(userId, input.name) as Row | undefined)?.id;
+    if (clash && clash !== input.id) throw new HttpError(409, `已经有一个叫 ${input.name} 的 AI`);
+    const id = input.id ?? randomUUID();
+    const avatar = input.avatar ?? '';
+    if (input.id) {
+      this.getMyAgent(userId, input.id);
+      this.db.prepare('UPDATE my_agents SET name = ?, def_id = ?, dirs = ?, ceiling = ?, share_diff = ?, group_budget_usd = ?, avatar = ? WHERE id = ?')
+        .run(input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, id);
+    } else {
+      this.db.prepare('INSERT INTO my_agents (id, user_id, name, def_id, dirs, ceiling, share_diff, group_budget_usd, avatar, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, userId, input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, Date.now());
+    }
+    return this.getMyAgent(userId, id);
+  }
+
+  // The AI is removed from a person's library; its instances in groups stay
+  // (they keep the last definition they read and their folder plans).
+  deleteMyAgent(userId: string, id: string): void {
+    this.getMyAgent(userId, id);
+    this.db.prepare('DELETE FROM my_agents WHERE id = ?').run(id);
+  }
+
+  // Groups whose agent member is an instance of this personal AI.
+  instancesOf(agentId: string): { groupId: string; memberId: string; name: string }[] {
+    return (this.db.prepare(
+      `SELECT m.group_id AS groupId, m.id AS memberId, g.name AS name FROM members m JOIN groups g ON g.id = m.group_id
+       WHERE m.my_agent_id = ? ORDER BY m.rowid`,
+    ).all(agentId) as Row[]).map(r => ({ groupId: String(r.groupId), memberId: String(r.memberId), name: String(r.name) }));
+  }
+
+  // ---- an instance's folders and how its work is merged ----
+  memberDirs(memberId: string): MemberDirPlan[] {
+    return (this.db.prepare('SELECT * FROM member_dirs WHERE member_id = ? ORDER BY position').all(memberId) as Row[]).map(r => ({
+      path: String(r.path), isGitRepo: Number(r.is_git_repo) === 1, mode: r.mode as MemberDirPlan['mode'],
+      base: String(r.base ?? ''), branch: String(r.branch ?? ''),
+    }));
+  }
+
+  saveMemberDirs(groupId: string, memberId: string, dirs: MemberDirPlan[]): void {
+    tx(this.db, () => this.writeMemberDirs(groupId, memberId, dirs));
+  }
+
+  // No transaction of its own: addAgents already runs inside one.
+  private writeMemberDirs(groupId: string, memberId: string, dirs: MemberDirPlan[]): void {
+    this.db.prepare('DELETE FROM member_dirs WHERE member_id = ?').run(memberId);
+    const ins = this.db.prepare('INSERT INTO member_dirs (member_id, group_id, position, path, is_git_repo, mode, base, branch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    dirs.forEach((d, i) => ins.run(memberId, groupId, i, d.path, d.isGitRepo ? 1 : 0, d.mode, d.base, d.branch));
+  }
+
+  // Which other group already writes this folder by following the main checkout.
+  // One folder, one group: the second group has to use its own branch instead.
+  // Every non-git folder is in this category (it has no branches to use).
+  followHolder(path: string, exceptGroupId: string): { groupId: string; groupName: string } | null {
+    const rows = this.db.prepare('SELECT group_id, path, is_git_repo, mode FROM member_dirs').all() as Row[];
+    const key = process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+    for (const r of rows) {
+      if (String(r.group_id) === exceptGroupId) continue;
+      const p = String(r.path);
+      const k = process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p);
+      if (k !== key) continue;
+      if (Number(r.is_git_repo) === 0 || r.mode === 'follow') {
+        const g = this.db.prepare('SELECT name FROM groups WHERE id = ?').get(String(r.group_id)) as Row | undefined;
+        return { groupId: String(r.group_id), groupName: g ? String(g.name) : String(r.group_id) };
+      }
+    }
+    return null;
+  }
+
   // ---- groups ----
   members(groupId: string): Member[] {
     return (this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? ORDER BY rowid`).all(groupId) as Row[])
@@ -200,7 +309,7 @@ export class Store {
 
   // Unread count is relative to the viewing user.
   getGroup(id: string, viewerId: string): Group {
-    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
+    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
     if (!r) throw new HttpError(404, '群聊不存在');
     const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
     const me = this.db.prepare('SELECT id, last_read_id FROM members WHERE group_id = ? AND user_id = ?').get(id, viewerId) as Row | undefined;
@@ -210,7 +319,9 @@ export class Store {
       : 0;
     const members = this.members(id);
     return {
-      id: String(r.id), workspaceId: String(r.workspace_id), name: String(r.name), goal: String(r.goal ?? ''), decisions: this.decisions(id),
+      id: String(r.id), workspaceId: r.workspace_id == null ? null : String(r.workspace_id),
+      mode: (r.mode as Group['mode']) ?? 'solo', featureBranch: String(r.feature_branch ?? ''),
+      name: String(r.name), goal: String(r.goal ?? ''), decisions: this.decisions(id),
       state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
       ownerId: (r.owner_member_id as string | null) ?? null,
       members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id),
@@ -294,11 +405,46 @@ export class Store {
     return id ? this.getMember(groupId, String(id)) : null;
   }
 
-  setOwner(groupId: string, memberId: string, actor: Member): Message {
+  // byUserId: the person answerable for the owner (its approvals go to them).
+  setOwner(groupId: string, memberId: string, actor: Member, byUserId: string | null = actor.userId ?? null): Message {
     const m = this.getMember(groupId, memberId);
     if (m.kind !== 'agent') throw new HttpError(400, '群主必须是 AI 成员');
-    this.db.prepare('UPDATE groups SET owner_member_id = ? WHERE id = ?').run(memberId, groupId);
+    this.db.prepare('UPDATE groups SET owner_member_id = ?, owner_by = ? WHERE id = ?').run(memberId, byUserId, groupId);
     return this.systemMessage(groupId, actor, `${actor.name} 将 ${m.name} 设为群主`);
+  }
+
+  // The group goes on without an owner; the member stays.
+  clearOwner(groupId: string, actor: Member): Message {
+    const owner = this.owner(groupId);
+    if (!owner) throw new HttpError(400, '这个群没有群主');
+    this.db.prepare('UPDATE groups SET owner_member_id = NULL, owner_by = NULL WHERE id = ?').run(groupId);
+    return this.systemMessage(groupId, actor, `${actor.name} 取消了 ${owner.name} 的群主身份。现在只有被 @ 的 AI 会回复`);
+  }
+
+  getGroupMode(groupId: string): Group['mode'] {
+    const r = this.db.prepare('SELECT mode FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    return (r?.mode as Group['mode']) ?? 'solo';
+  }
+
+  // Who brought the owner in (null: set before this was recorded, or by the creator).
+  ownerBy(groupId: string): string | null {
+    const r = this.db.prepare('SELECT owner_by FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    return (r?.owner_by as string | null) ?? null;
+  }
+
+  // The people who decide an AI member's approvals: whoever it belongs to
+  // (a personal AI's owner; for the group owner, whoever brought it in),
+  // otherwise the app's creators. Only people in the group count.
+  approversFor(groupId: string, memberId: string): string[] {
+    const inGroup = (uid: string) => !!this.memberForUser(groupId, uid);
+    const agent = this.getAgent(memberId);
+    const mine = agent.myAgentId ? this.myAgentOf(agent.myAgentId)?.userId : undefined;
+    const by = this.owner(groupId)?.id === memberId ? this.ownerBy(groupId) : null;
+    const person = [mine, by].find((u): u is string => !!u && inGroup(u));
+    if (person) return [person];
+    return (this.db.prepare(
+      `SELECT u.id FROM members m JOIN users u ON u.id = m.user_id WHERE m.group_id = ? AND u.role = 'owner'`,
+    ).all(groupId) as Row[]).map(r => String(r.id));
   }
 
   // What a member is responsible for here; shown in every roster. No notice: the member list shows it.
@@ -477,18 +623,19 @@ export class Store {
     const cur = this.getWorktree(w.memberId, w.repo);
     const v = {
       state: w.state ?? cur?.state ?? 'clean', note: w.note ?? cur?.note ?? '',
+      mergeTarget: w.mergeTarget ?? cur?.mergeTarget ?? 'main',
       conflictFiles: w.conflictFiles ?? cur?.conflictFiles ?? [],
       lastMergeSha: w.lastMergeSha !== undefined ? w.lastMergeSha : cur?.lastMergeSha ?? null,
       lastMergeAt: w.lastMergeAt !== undefined ? w.lastMergeAt : cur?.lastMergeAt ?? null,
       lastMergeFiles: w.lastMergeFiles ?? cur?.lastMergeFiles ?? 0,
     };
     this.db.prepare(
-      `INSERT INTO worktrees (member_id, group_id, repo, path, branch, state, note, conflict_files, last_merge_sha, last_merge_at, last_merge_files)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (member_id, repo) DO UPDATE SET path = excluded.path, branch = excluded.branch, state = excluded.state,
-         note = excluded.note, conflict_files = excluded.conflict_files, last_merge_sha = excluded.last_merge_sha,
+      `INSERT INTO worktrees (member_id, group_id, repo, path, branch, merge_target, state, note, conflict_files, last_merge_sha, last_merge_at, last_merge_files)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (member_id, repo) DO UPDATE SET path = excluded.path, branch = excluded.branch, merge_target = excluded.merge_target,
+         state = excluded.state, note = excluded.note, conflict_files = excluded.conflict_files, last_merge_sha = excluded.last_merge_sha,
          last_merge_at = excluded.last_merge_at, last_merge_files = excluded.last_merge_files`,
-    ).run(w.memberId, w.groupId, w.repo, w.path, w.branch, v.state, v.note, JSON.stringify(v.conflictFiles),
+    ).run(w.memberId, w.groupId, w.repo, w.path, w.branch, v.mergeTarget, v.state, v.note, JSON.stringify(v.conflictFiles),
       v.lastMergeSha, v.lastMergeAt, v.lastMergeFiles);
   }
 
@@ -536,15 +683,25 @@ export class Store {
     return ids.map(r => this.getGroup(String(r.id), viewerId));
   }
 
-  createGroup(workspaceId: string, name: string, creator: { id: string; name: string }, permission: PermissionTier = 'default'): string {
-    this.getWorkspace(workspaceId);
+  // solo groups work in a workspace; collab groups have none and name the
+  // branch their AIs' work collects on.
+  createGroup(input: { workspaceId: string | null; name: string; permission?: PermissionTier; featureBranch?: string },
+    creator: { id: string; name: string }): string {
+    const mode: Group['mode'] = input.workspaceId ? 'solo' : 'collab';
+    if (input.workspaceId) this.getWorkspace(input.workspaceId);
     const id = randomUUID();
     tx(this.db, () => {
-      this.db.prepare('INSERT INTO groups (id, workspace_id, name, permission, created_at) VALUES (?, ?, ?, ?, ?)').run(id, workspaceId, name, permission, Date.now());
+      this.db.prepare('INSERT INTO groups (id, workspace_id, name, permission, mode, feature_branch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(id, input.workspaceId, input.name, input.permission ?? 'default', mode, input.featureBranch?.trim() ?? '', Date.now());
       const m = this.insertHuman(id, creator);
       this.systemMessage(id, m, `${creator.name} 创建了群聊`);
     });
     return id;
+  }
+
+  setFeatureBranch(groupId: string, branch: string, actor: Member): Message {
+    this.db.prepare('UPDATE groups SET feature_branch = ? WHERE id = ?').run(branch.trim(), groupId);
+    return this.systemMessage(groupId, actor, branch.trim() ? `${actor.name} 把本群的功能分支设为 ${branch.trim()}` : `${actor.name} 清空了本群的功能分支名`);
   }
 
   renameGroup(id: string, name: string, actor: Member): Message {
@@ -582,7 +739,9 @@ export class Store {
   // A pick is a bare model (member named after it) or a definition file
   // (member named as the file says).
   // quiet: the caller posts its own notice (the owner pulling someone in).
-  addAgents(groupId: string, picks: { model: AgentModel; effort?: string; def?: { id: string; snapshot: DefSnapshot } }[], actor: Member, quiet = false): Message[] {
+  // A pick may also be an instance of a personal AI: it keeps the agent it
+  // came from and the folder plan fixed at that moment.
+  addAgents(groupId: string, picks: AgentPick[], actor: Member, quiet = false): Message[] {
     const existing = new Set(this.members(groupId).map(m => m.name));
     return tx(this.db, () => picks.filter(p => !existing.has(p.def?.snapshot.name ?? p.model.id)).map(p => {
       const model = p.model;
@@ -591,9 +750,11 @@ export class Store {
       if (model.efforts.length && !model.efforts.includes(effort)) throw new HttpError(400, `${model.id} 不支持 effort ${effort}`);
       // A face of its own unless its definition names one; read inside the loop so several new members differ.
       const avatar = p.def?.snapshot.avatar ? '' : this.pickAvatar(groupId, name, new Set(this.members(groupId).map(m => m.avatar).filter(Boolean)));
-      this.db.prepare('INSERT INTO members (id, group_id, kind, name, model, runtime, effort, def_id, def_snapshot, effort_set, avatar) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(randomUUID(), groupId, 'agent', name, model.model, model.runtime, effort, p.def?.id ?? null,
-          p.def ? JSON.stringify(p.def.snapshot) : null, p.def && p.effort ? 1 : 0, avatar);
+      const id = randomUUID();
+      this.db.prepare('INSERT INTO members (id, group_id, kind, name, model, runtime, effort, def_id, def_snapshot, effort_set, avatar, my_agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, groupId, 'agent', name, model.model, model.runtime, effort, p.def?.id ?? null,
+          p.def ? JSON.stringify(p.def.snapshot) : null, p.def && p.effort ? 1 : 0, avatar, p.myAgentId ?? null);
+      if (p.dirs?.length) this.writeMemberDirs(groupId, id, p.dirs);
       const how = p.def ? `（${model.id}${effort ? ' · ' + effort : ''}）` : '';
       return quiet ? [] : [this.systemMessage(groupId, actor, `${actor.name} 邀请 ${name}${how} 加入了群聊`)];
     }).flat().concat(this.ensureOwner(groupId, actor)));
@@ -605,9 +766,11 @@ export class Store {
       .run(JSON.stringify(snapshot), model.model, model.runtime, effort, memberId);
   }
 
-  // A group with agents always has an owner: the first agent, unless chosen.
+  // A single-person group with agents always has an owner: the first agent,
+  // unless chosen. A collaboration group may have none: then only the AIs
+  // people @ answer.
   private ensureOwner(groupId: string, actor: Member): Message[] {
-    if (this.owner(groupId)) return [];
+    if (this.owner(groupId) || this.getGroupMode(groupId) === 'collab') return [];
     const first = this.members(groupId).find(m => m.kind === 'agent');
     if (!first) return [];
     this.db.prepare('UPDATE groups SET owner_member_id = ? WHERE id = ?').run(first.id, groupId);
@@ -744,9 +907,8 @@ export class Store {
   // The approval card @-mentions the app owner so they get notified.
   createApproval(groupId: string, a: Omit<Approval, 'id' | 'state'>): Message {
     const agent = this.getMember(groupId, a.memberId);
-    const owners = (this.db.prepare(
-      `SELECT m.id FROM members m JOIN users u ON u.id = m.user_id WHERE m.group_id = ? AND u.role = 'owner'`,
-    ).all(groupId) as Row[]).map(r => String(r.id));
+    const approvers = new Set(this.approversFor(groupId, a.memberId));
+    const owners = this.members(groupId).filter(m => m.kind === 'human' && m.userId && approvers.has(m.userId)).map(m => m.id);
     const approval: Approval = { ...a, id: randomUUID(), state: 'pending' };
     const r = this.db.prepare(
       `INSERT INTO messages (group_id, sender_id, kind, body, mentions, status, meta, created_at)

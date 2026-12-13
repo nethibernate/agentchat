@@ -150,6 +150,25 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
   const [saving, setSaving] = useState<Member | null>(null);
   const online = new Set(users.filter(u => u.online).map(u => u.id));
   const humans = g.members.filter(m => m.kind === 'human').length;
+  // Collaboration groups: at most one owner, optional. Anyone may set one while
+  // there is none; the person who set it, or a creator, may take it away.
+  const collab = g.mode === 'collab';
+  const owner = g.members.find(m => m.id === g.ownerId);
+  const ownerSetter = g.ownerBy ? users.find(u => u.id === g.ownerBy)?.name ?? '一位成员' : '创建者';
+  const canClear = isOwner || g.ownerBy === me.id;
+  const ownerApi = (method: 'POST' | 'DELETE', body?: object) =>
+    api<{ group: Group }>(method, `/api/groups/${g.id}/owner`, body)
+      .then(r => actions.onEvent({ type: 'group.upserted', group: r.group }))
+      .catch(e => alert((e as Error).message));
+  const collabOwnerAct = (m: Member) => {
+    if (m.id === g.ownerId) {
+      return canClear ? <button className="m-act" onClick={() => confirm(`取消 ${m.name} 的群主？之后只有被 @ 的 AI 会回复。`) && ownerApi('DELETE')}>撤销群主</button> : null;
+    }
+    // Someone else's AI becomes owner only with its owner's say (the server checks too).
+    const theirs = !!m.agentOwnerId && m.agentOwnerId !== me.id;
+    const why = owner ? `已经有群主 ${owner.name}，先撤销再设置` : theirs ? `${m.name} 属于别人，只有它的主人能把它设为群主` : '';
+    return <button className="m-act" disabled={!!why} title={why || `让 ${m.name} 统筹本群`} onClick={() => ownerApi('POST', { memberId: m.id })}>设为群主</button>;
+  };
   return (
     <>
       <ul className="members">
@@ -188,17 +207,24 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
               </div>
               {m.state === 'busy'
                 ? <button className="m-act stop" onClick={() => stopAgent(g.id, m.id)}>停止</button>
+                : collab ? m.kind === 'agent' && collabOwnerAct(m)
                 : isOwner && m.kind === 'agent' && m.id !== g.ownerId && <button className="m-act" onClick={() => setOwner(g.id, m.id)}>设为群主</button>}
             </li>
           );
         })}
       </ul>
-      <p className="note">
+      {collab ? (
+        <p className="note">
+          {owner ? `群主 ${owner.name} 由 ${ownerSetter} 设置。没有 @ 任何人的消息交给群主统筹。`
+            : '这个群没有群主：只有被 @ 的 AI 会回复。任何成员都可以把群里一个 AI 设为群主（一个群最多一个）。'}
+          每个人的 AI 只改它主人电脑上的目录，执行命令、联网等操作由它的主人批准。
+        </p>
+      ) : <p className="note">
         {humans >= 2
           ? g.listen ? '没有 @ 任何人的消息，群主旁听，需要时才参与。' : '旁听已关：人类之间没有 @ 的消息不叫群主。'
           : '没有 @ 任何人的消息交给群主统筹。'}
         每个 AI 在自己的 git 工作副本里改代码，每轮结束自动合并回主目录；执行命令、联网等操作会先请创建者批准。
-      </p>
+      </p>}
       {saving && <SaveMemberModal g={g} m={saving} onClose={() => setSaving(null)} />}
     </>
   );

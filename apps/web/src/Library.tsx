@@ -14,8 +14,10 @@ type Where = { scope: DefScope; workspaceId?: string; dir?: string | null };
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 const locLabel = (l: DefLocation) => (l.scope === 'project' ? `项目 · ${baseName(l.dir ?? '')}` : SCOPE_LABEL[l.scope]);
 // workspaceId goes along even for global files: the server answers with this workspace's library.
-const whereOf = (l: DefLocation, workspaceId: string): Where => ({ scope: l.scope, workspaceId, ...(l.scope === 'project' ? { dir: l.dir } : {}) });
-const whereOfDef = (d: AgentDefInfo, workspaceId: string): Where => ({ scope: d.scope, workspaceId, ...(d.scope === 'project' ? { dir: d.dir } : {}) });
+const whereOf = (l: DefLocation, workspaceId?: string): Where => ({ scope: l.scope, workspaceId, ...(l.scope === 'project' ? { dir: l.dir } : {}) });
+const whereOfDef = (d: AgentDefInfo, workspaceId?: string): Where => ({ scope: d.scope, workspaceId, ...(d.scope === 'project' ? { dir: d.dir } : {}) });
+// Without a workspace (a member, or the collaboration space) the server answers with personal, global and built-in roles.
+const wsq = (workspaceId?: string) => (workspaceId ? `workspaceId=${encodeURIComponent(workspaceId)}` : "");
 const qs = (w: Where & { id?: string }) => new URLSearchParams(Object.entries(w).filter(([, v]) => v != null) as [string, string][]).toString();
 
 const TEMPLATES: { key: string; id: string; fields: AgentDefFields; instructions: string }[] = [
@@ -54,12 +56,12 @@ export async function toBase64(f: File): Promise<string> {
 
 type EditTarget = { where: Where; id: string; isNew: boolean; fields?: AgentDefFields; instructions?: string };
 
-export function LibraryModal({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
+export function LibraryModal({ workspaceId, onClose }: { workspaceId?: string; onClose: () => void }) {
   const [lib, setLib] = useState<DefLibrary | null>(null);
   const [edit, setEdit] = useState<EditTarget | null>(null);
   const [panel, setPanel] = useState<null | 'new' | 'import' | 'claude'>(null);
   const [error, setError] = useState('');
-  const load = async () => setLib(await api<DefLibrary>('GET', `/api/defs?workspaceId=${workspaceId}`));
+  const load = async () => setLib(await api<DefLibrary>('GET', `/api/defs?${wsq(workspaceId)}`));
   useEffect(() => { void load(); void actions.loadCatalog(); }, [workspaceId]);
   const act = async (fn: () => Promise<void>) => { setError(''); try { await fn(); } catch (e) { setError((e as Error).message); } };
 
@@ -100,7 +102,7 @@ export function LibraryModal({ workspaceId, onClose }: { workspaceId: string; on
           <option value="">{loc ? '复制到…' : '复制到…（再修改）'}</option>
           {lib!.locations.map((l, i) => (l.path === loc?.path ? null : <option key={l.path} value={i}>{locLabel(l)}</option>))}
         </select>
-        <a className="btn ghost sm" href={`/api/defs/export?workspaceId=${workspaceId}&scope=${d.scope}&ids=${encodeURIComponent(d.id)}`} download>导出</a>
+        <a className="btn ghost sm" href={`/api/defs/export?${wsq(workspaceId)}&scope=${d.scope}&ids=${encodeURIComponent(d.id)}`} download>导出</a>
         {loc && <button className="btn ghost sm danger" onClick={() => remove(d)}>删除</button>}
       </div>
     </div>
@@ -111,7 +113,7 @@ export function LibraryModal({ workspaceId, onClose }: { workspaceId: string; on
         <button className="btn primary sm" onClick={() => setPanel(panel === 'new' ? null : 'new')}>＋ 新建</button>
         <button className="btn ghost sm" onClick={() => setPanel(panel === 'import' ? null : 'import')}>导入</button>
         <button className="btn ghost sm" onClick={() => setPanel(panel === 'claude' ? null : 'claude')}>从 Claude Code 导入</button>
-        <a className="btn ghost sm" href={`/api/defs/export?workspaceId=${workspaceId}`} download>导出全部</a>
+        <a className="btn ghost sm" href={`/api/defs/export?${wsq(workspaceId)}`} download>导出全部</a>
       </div>
       {panel === 'new' && lib && <NewPanel lib={lib} workspaceId={workspaceId} onPick={t => { setPanel(null); setEdit(t); }} />}
       {panel === 'import' && lib && <ImportPanel lib={lib} workspaceId={workspaceId} onDone={l => { setLib(l); setPanel(null); }} />}
@@ -157,7 +159,7 @@ function LocationSelect({ lib, value, onChange }: { lib: DefLibrary; value: numb
   );
 }
 
-function NewPanel({ lib, workspaceId, onPick }: { lib: DefLibrary; workspaceId: string; onPick: (t: EditTarget) => void }) {
+function NewPanel({ lib, workspaceId, onPick }: { lib: DefLibrary; workspaceId?: string; onPick: (t: EditTarget) => void }) {
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
   const where = whereOf(lib.locations[loc]!, workspaceId);
   const blank: AgentDefFields = { name: '', description: '', models: ['claude-sonnet-5.5'], effort: '', skills: [], access: 'write', avatar: '' };
@@ -172,7 +174,7 @@ function NewPanel({ lib, workspaceId, onPick }: { lib: DefLibrary; workspaceId: 
   );
 }
 
-function ImportPanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceId: string; onDone: (l: DefLibrary) => void }) {
+function ImportPanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceId?: string; onDone: (l: DefLibrary) => void }) {
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
   const [files, setFiles] = useState<{ name: string; data: string }[]>([]);
   const [paste, setPaste] = useState('');
@@ -205,11 +207,11 @@ function ImportPanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceI
   );
 }
 
-function ClaudePanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceId: string; onDone: (l: DefLibrary) => void }) {
+function ClaudePanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceId?: string; onDone: (l: DefLibrary) => void }) {
   const [list, setList] = useState<{ source: string; id: string; content: string; notes: string[]; def: AgentDefInfo }[] | null>(null);
   const [sel, setSel] = useState<string[]>([]);
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
-  useEffect(() => { api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?workspaceId=${workspaceId}`).then(r => setList(r.candidates)).catch(() => setList([])); }, []);
+  useEffect(() => { api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?${wsq(workspaceId)}`).then(r => setList(r.candidates)).catch(() => setList([])); }, []);
   const go = useSubmit(async () => {
     const files = (list ?? []).filter(c => sel.includes(c.source)).map(c => ({ name: `${c.id}.md`, data: btoa(unescape(encodeURIComponent(c.content))) }));
     onDone((await api<{ library: DefLibrary }>('POST', '/api/defs/import', { to: whereOf(lib.locations[loc]!, workspaceId), files })).library);
@@ -235,7 +237,7 @@ function ClaudePanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceI
 }
 
 function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
-  workspaceId: string; lib: DefLibrary | null; target: EditTarget; onClose: () => void; onSaved: (l: DefLibrary) => void;
+  workspaceId?: string; lib: DefLibrary | null; target: EditTarget; onClose: () => void; onSaved: (l: DefLibrary) => void;
 }) {
   const catalog = useStore(s => s.catalog);
   const existing = lib?.agents.find(a => a.id === target.id && a.scope === target.where.scope && (a.scope !== 'project' || a.dir === target.where.dir));
@@ -251,7 +253,7 @@ function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
   const fallback = f.models[1] ?? '';
   // Skills may have been added on disk since the library was opened.
   const [fresh, setFresh] = useState<DefLibrary | null>(lib);
-  useEffect(() => { api<DefLibrary>('GET', `/api/defs?workspaceId=${workspaceId}`).then(setFresh).catch(() => {}); }, []);
+  useEffect(() => { api<DefLibrary>('GET', `/api/defs?${wsq(workspaceId)}`).then(setFresh).catch(() => {}); }, []);
   const skillNames = useMemo(() => [...new Set((fresh?.skills ?? []).filter(s => !s.shadowedBy && !s.problems.length).map(s => s.name))], [fresh]);
 
   const save = useSubmit(async () => {

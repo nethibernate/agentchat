@@ -217,7 +217,9 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
       </div>
       <div className="crew">
         {agents.map(m => <CrewCard key={m.id} g={g} m={m} messages={messages} asks={asksHere} />)}
-        {!agents.length && <div className="crew-card empty">群里还没有 AI。{isOwner && <button className="link-btn" onClick={() => actions.openModal('members')}>添加成员</button>}</div>}
+        {!agents.length && <div className="crew-card empty">群里还没有 AI。{g.mode === 'collab'
+          ? <button className="link-btn" onClick={() => actions.openModal('my-agents')}>拉我的 AI 进来</button>
+          : isOwner && <button className="link-btn" onClick={() => actions.openModal('members')}>添加成员</button>}</div>}
         <div className="crew-card humans">
           {humans.map(h => {
             const u = users.find(x => x.id === h.userId);

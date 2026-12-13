@@ -7,7 +7,7 @@ import { Avatar, time, when } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { Modal } from './Modals.tsx';
 
-// What waits on a person: approvals (only the creator decides) and questions
+// What waits on a person: approvals (the AI's owner decides, else the creator) and questions
 // AIs asked. Kept out of the chat. The theme picks where it shows: a deck above
 // the composer, a bottom panel, on the asking AI's card in the crew bar, a tab
 // in the side panel, and/or a "待处理" view across all groups. The buttons,
@@ -44,8 +44,13 @@ function bypassGroup(g: Group) {
 // One approval: who asks, what, why, and the buttons. `compact` for the crew card.
 export function ApprovalCard({ a, g, compact, editing, onDone }: { a: Approval; g: Group; compact?: boolean; editing?: boolean; onDone?: () => void }) {
   const me = useStore(s => s.me)!;
-  const canApprove = me.role === 'owner';
   const agent = g.members.find(x => x.id === a.memberId);
+  // The server names who may decide: the AI's owner, else the app's creators.
+  const canApprove = a.approvers ? a.approvers.includes(me.id) : me.role === 'owner';
+  const users = useStore(s => s.users);
+  const waitText = a.approvers?.length
+    ? `等待 ${a.approvers.map(id => users.find(u => u.id === id)?.name ?? '它的主人').join('、')} 批准`
+    : '等待创建者批准';
   const member = a.kind === 'member';
   const [busy, setBusy] = useState(false);
   const [edit, setEdit] = useState<MemberSpec | null>(editing && a.spec ? { ...a.spec } : null);
@@ -91,7 +96,7 @@ export function ApprovalCard({ a, g, compact, editing, onDone }: { a: Approval; 
           <button className="btn danger" disabled={busy} title="拒绝" onClick={() => run(false)}>{compact ? <Icon name="x" label="拒绝" /> : '拒绝'}</button>
           {!compact && a.kind === 'outside' && g.permission !== 'bypass' && <button className="link-btn" disabled={busy} title={PERMISSION_TIERS.bypass.desc} onClick={() => bypassGroup(g)}>以后都不问：本群改为「全部放行」</button>}
         </div>
-      ) : <div className="ap-wait">等待创建者批准</div>}
+      ) : <div className="ap-wait">{waitText}</div>}
     </div>
   );
 }

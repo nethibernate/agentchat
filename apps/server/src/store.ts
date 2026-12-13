@@ -291,8 +291,11 @@ export class Store {
 
   // ---- groups ----
   members(groupId: string): Member[] {
+    const owners = new Map((this.db.prepare(
+      'SELECT a.id, a.user_id FROM my_agents a JOIN members m ON m.my_agent_id = a.id WHERE m.group_id = ?').all(groupId) as Row[])
+      .map(r => [String(r.id), String(r.user_id)]));
     return (this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? ORDER BY rowid`).all(groupId) as Row[])
-      .map(toMember);
+      .map(toMember).map(m => (m.myAgentId ? { ...m, agentOwnerId: owners.get(m.myAgentId) ?? null } : m));
   }
 
   memberForUser(groupId: string, userId: string): Member | null {
@@ -309,7 +312,7 @@ export class Store {
 
   // Unread count is relative to the viewing user.
   getGroup(id: string, viewerId: string): Group {
-    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
+    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, owner_by, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
     if (!r) throw new HttpError(404, '群聊不存在');
     const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
     const me = this.db.prepare('SELECT id, last_read_id FROM members WHERE group_id = ? AND user_id = ?').get(id, viewerId) as Row | undefined;
@@ -323,12 +326,12 @@ export class Store {
       mode: (r.mode as Group['mode']) ?? 'solo', featureBranch: String(r.feature_branch ?? ''),
       name: String(r.name), goal: String(r.goal ?? ''), decisions: this.decisions(id),
       state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
-      ownerId: (r.owner_member_id as string | null) ?? null,
+      ownerId: (r.owner_member_id as string | null) ?? null, ownerBy: (r.owner_by as string | null) ?? null,
       members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id),
       permission: (r.permission as PermissionTier) ?? 'default', rules: this.listRules(id),
       budgetUsd: Number(r.budget_usd), spentUsd: this.groupSpent(id), turnBudgetUsd: Number(r.turn_budget_usd), rounds: Number(r.agent_rounds),
       ownerInvite: r.owner_invite as OwnerPolicy, ownerCreate: r.owner_create as OwnerPolicy, listen: Number(r.listen) === 1,
-      approvals: this.pendingApprovalsIn(id).map(m => ({ ...m.meta.approval!, createdAt: m.createdAt })),
+      approvals: this.pendingApprovalsIn(id).map(m => ({ ...m.meta.approval!, createdAt: m.createdAt, approvers: this.approversFor(id, m.meta.approval!.memberId) })),
       questions: this.pendingQuestionsIn(id), queued: this.queuedIn(id),
       lastMessage: last ? toMessage(last) : null, unread,
     };

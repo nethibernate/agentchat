@@ -239,8 +239,12 @@ export function Composer({ group }: { group: Group }) {
   };
   const agents = group.members.filter(m => m.kind === 'agent');
   const owner = group.members.find(m => m.id === group.ownerId);
-  const hint = !agents.length ? '群里还没有 AI，点「添加成员」拉 AI 进来'
-    : !owner ? '@ 一位 AI 让它处理'
+  // A collaboration group may have no owner: then a message nobody is @-ed in
+  // reaches no AI, so say so loudly once the user has typed one.
+  const noOneHears = !owner && agents.length > 0 && text.trim() !== '' && !/@\S/.test(text);
+  const hint = !agents.length ? (group.mode === 'collab' ? '群里还没有 AI，打开「我的 AI」把你的 AI 拉进来' : '群里还没有 AI，点「添加成员」拉 AI 进来')
+    : noOneHears ? <span className="warn">这条消息没有 @ 任何 AI，本群没有群主，发出后不会有 AI 回复</span>
+    : !owner ? (group.mode === 'collab' ? '本群没有群主：只有被 @ 的 AI 会回复。可在成员列表里设一个群主' : '@ 一位 AI 让它处理')
     : group.members.filter(m => m.kind === 'human').length < 2 ? <>没有 @ 任何人时，消息交给群主 <b>@{owner.name}</b> 统筹分派</>
     : group.listen ? <>没有 @ 的消息由群主 <b>@{owner.name}</b> 旁听，需要时才参与</>
     : <>旁听已关：要群主处理请 @{owner.name}</>;

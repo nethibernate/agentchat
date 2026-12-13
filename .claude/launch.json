@@ -14,6 +14,18 @@
       "port": 8798
     },
     {
+      "name": "agentchat-collab",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "start"
+      ],
+      "env": {
+        "AGENTCHAT_DB": "data/collab-preview.db",
+        "PORT": "8799"
+      },
+      "port": 8799
+    },
+    {
       "name": "agentchat-server",
       "runtimeExecutable": "npm",
       "runtimeArgs": [

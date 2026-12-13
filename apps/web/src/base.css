@@ -658,6 +658,7 @@ kbd { font-family: var(--ac-font-mono); font-size: 10.5px; padding: 0 4px; borde
 .composer-foot .icon-btn { width: 28px; height: 28px; }
 .composer-hint { font-size: 12px; color: var(--ac-ink-3); margin-left: 4px; min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-hint b { color: var(--ac-ink-2); font-weight: 500; }
+.composer-hint .warn { color: var(--ac-attn); font-weight: 500; }
 .composer-keys { display: none; font-size: 11px; color: var(--ac-ink-3); white-space: nowrap; }
 .composer-keys kbd { margin: 0 2px; }
 .composer .send { height: 30px; padding: 0 12px; margin-left: auto; }
@@ -1206,3 +1207,9 @@ kbd { font-family: var(--ac-font-mono); font-size: 10.5px; padding: 0 4px; borde
 .dir-row .btn { width: 32px; padding: 0; }
 .link-btn.inline { margin-left: 0; font-size: 11px; }
 
+
+/* My AI: the per-folder choices when bringing one into a collaboration group */
+.join-pop { display: flex; flex-direction: column; gap: 6px; min-width: 260px; padding: 8px; border: 1px solid var(--ac-line); border-radius: var(--ac-radius); background: var(--ac-surface); }
+.join-pop .dir-row { align-items: center; gap: 8px; }
+.join-pop .row { display: flex; gap: 6px; justify-content: flex-end; }
+.field label.check { display: flex; align-items: center; gap: 6px; font-weight: normal; cursor: pointer; }

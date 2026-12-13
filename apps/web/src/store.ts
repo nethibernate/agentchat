@@ -6,7 +6,7 @@ import type { DiffView } from './Diff.tsx';
 
 export type { UserInfo } from '@agentchat/shared';
 
-export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget';
+export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents';
 // The side panel next to the chat: a turn's steps, a member's turns, or a merge's changes.
 export type SideView = ProcessView | DiffView;
 
@@ -45,6 +45,10 @@ interface State {
   tabs: string[];                         // groups open as tabs (the tab-strip header)
   inspectorOpen: boolean;                 // narrow screens: the side panel shown over the chat
 }
+
+// The left rail's entry for collaboration groups, which belong to no workspace.
+export const COLLAB = 'collab';
+export const spaceOf = (g: Group) => g.workspaceId ?? COLLAB;
 
 let state: State = {
   me: null, workspaces: [], groups: [], users: [], messages: {},
@@ -170,7 +174,9 @@ export const actions = {
       api<{ users: UserInfo[] }>('GET', '/api/users'),
       api<{ notifications: AppNotification[]; unread: number }>('GET', '/api/notifications'),
     ]);
-    const activeWs = w.workspaces.some(x => x.id === state.activeWs) ? state.activeWs : w.workspaces[0]?.id ?? null;
+    const hasCollab = g.groups.some(x => x.mode === 'collab');
+    const activeWs = w.workspaces.some(x => x.id === state.activeWs) || (state.activeWs === COLLAB && hasCollab) ? state.activeWs
+      : w.workspaces[0]?.id ?? (hasCollab ? COLLAB : null);
     set({ workspaces: w.workspaces, groups: g.groups, users: u.users, activeWs, messages: {}, notifications: n.notifications, unreadNotes: n.unread });
     if (state.activeGroup) await actions.openGroup(state.activeGroup);
     if (!state.catalog.loaded) void actions.loadCatalog();
@@ -210,7 +216,7 @@ export const actions = {
     const g = state.groups.find(x => x.id === id);
     if (!g) return set({ activeGroup: null });
     const tabs = state.tabs.includes(id) ? state.tabs : [...state.tabs, id].slice(-8);
-    set({ activeGroup: id, activeWs: g.workspaceId, inbox: false, tabs, inspectorOpen: false, side: state.activeGroup === id ? state.side : null, toasts: state.toasts.filter(t => t.groupId !== id) });
+    set({ activeGroup: id, activeWs: spaceOf(g), inbox: false, tabs, inspectorOpen: false, side: state.activeGroup === id ? state.side : null, toasts: state.toasts.filter(t => t.groupId !== id) });
     if (!state.messages[id]) {
       const { messages } = await api<{ messages: Message[] }>('GET', `/api/groups/${id}/messages?limit=100`);
       set({ messages: { ...state.messages, [id]: messages } });
@@ -242,7 +248,7 @@ export const actions = {
     if (e.type === 'workspace.upserted') {
       set({ workspaces: upsert(state.workspaces, e.workspace), activeWs: state.activeWs ?? e.workspace.id });
     } else if (e.type === 'group.upserted') {
-      set({ groups: upsert(state.groups, e.group) });
+      set({ groups: upsert(state.groups, e.group), activeWs: state.activeWs ?? spaceOf(e.group) });
       // The server sends the new message first and the updated unread count
       // second, so the open group gets marked read here.
       if (state.activeGroup === e.group.id && e.group.unread > 0) actions.markRead(e.group.id);

@@ -180,6 +180,7 @@ export interface Member {
   kind: 'human' | 'agent';
   userId: string | null;
   myAgentId: string | null; // agents in a collaboration group: the personal AI (my_agents) it is an instance of
+  agentOwnerId?: string | null; // that personal AI's owner (a user id); they approve its requests
   name: string;
   model: string | null;   // agents only: the model id passed to the runtime
   runtime: Runtime | null; // agents only: which program runs it
@@ -338,6 +339,7 @@ export interface Group {
   decisions: Decision[];  // the most recent ones, oldest first
   state: GroupState;
   ownerId: string | null; // the agent member acting as group owner
+  ownerBy: string | null; // collab groups: the user who set the owner (they may remove it; its approvals go to them)
   members: Member[];
   tasks: Task[];
   worktrees: WorktreeInfo[];
@@ -402,6 +404,7 @@ export interface Approval {
   state: ApprovalState;
   always?: boolean;   // allowed for the whole group from now on
   decidedBy?: string; // user name
+  approvers?: string[]; // pending ones: the user ids who may decide it (the AI's owner, else the app's creators)
   createdAt?: number;
 }
 

@@ -70,6 +70,8 @@ test('any member can bring in the one owner; a second is refused until the first
   const r = await bob.req('POST', `/api/groups/${gid}/owner`, { def: 'captain' });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal((await h.group(gid)).ownerId, r.data.memberId);
+  // The group says who set it, so the members list can name them.
+  assert.equal(r.data.group.ownerBy, bobId);
   assert.equal((await h.owner.req('POST', `/api/groups/${gid}/owner`, { def: 'captain' })).status, 409);
 
   // bob brought it in, so bob (or the creator) may take it away; it stays as an ordinary member.

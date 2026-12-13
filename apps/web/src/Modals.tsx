@@ -83,25 +83,37 @@ export function WorkspaceModal({ workspace, onClose }: { workspace?: Workspace; 
 // A definition that can join a group right now.
 const usableDef = (d: AgentDefInfo) => !d.problems.length && !!d.model;
 
-export function GroupModal({ workspaceId, onClose }: { workspaceId: string; onClose: () => void }) {
+// workspaceId null: a collaboration group. It has no workspace, may name the
+// branch its AIs' work collects on, and starts without an owner unless one is picked.
+export function GroupModal({ workspaceId, onClose }: { workspaceId: string | null; onClose: () => void }) {
+  const collab = !workspaceId;
   const [name, setName] = useState('');
+  const [branch, setBranch] = useState('');
   const [permission, setPermission] = useState<PermissionTier>('default');
   // The owner from the start: a definition id, or null for none (the first AI added later becomes owner).
   const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
   const [owner, setOwner] = useState<string | null>(null);
   useEffect(() => {
-    api<DefLibrary>('GET', `/api/defs?workspaceId=${workspaceId}`).then(l => {
-      const live = l.agents.filter(a => !a.shadowedBy);
+    api<DefLibrary>('GET', workspaceId ? `/api/defs?workspaceId=${workspaceId}` : '/api/defs').then(l => {
+      // A collaboration group's roles: built-in, global, and my own.
+      const live = l.agents.filter(a => !a.shadowedBy && (!collab || ['builtin', 'global', 'personal'].includes(a.scope)));
       // The captain first (built-in, or a copy someone edited), then other built-ins, then the rest.
       const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
       live.sort((a, b) => rank(a) - rank(b));
       setDefs(live);
       const captain = live.find(a => a.id === CAPTAIN_DEF);
-      setOwner(captain && usableDef(captain) ? captain.id : null);
+      // A collaboration group has no owner unless someone wants one.
+      setOwner(!collab && captain && usableDef(captain) ? captain.id : null);
     }).catch(() => setDefs([]));
   }, [workspaceId]);
   const { busy, error, run } = useSubmit(async () => {
-    const { group } = await api<{ group: Group }>('POST', '/api/groups', { workspaceId, name, permission, ...(owner ? { owner: { def: owner } } : {}) });
+    let { group } = await api<{ group: Group }>('POST', '/api/groups', collab
+      ? { name, permission, ...(branch.trim() ? { featureBranch: branch.trim() } : {}) }
+      : { workspaceId, name, permission, ...(owner ? { owner: { def: owner } } : {}) });
+    if (collab && owner) {
+      try { group = (await api<{ group: Group }>('POST', `/api/groups/${group.id}/owner`, { def: owner })).group; }
+      catch (e) { alert(`群已建好，但群主没设上：${(e as Error).message}`); }
+    }
     actions.onEvent({ type: 'group.upserted', group });
     await actions.openGroup(group.id);
     onClose();
@@ -124,17 +136,22 @@ export function GroupModal({ workspaceId, onClose }: { workspaceId: string; onCl
     );
   };
   return (
-    <Modal title="新建群聊" sub="群名可以随时修改，也可以重名。群主负责统筹：弄清目标、组队分工、跟进进度。创建后点群顶部的「添加成员」拉更多 AI 和同事进群。" onClose={onClose}>
+    <Modal title={collab ? '新建协作群' : '新建群聊'} onClose={onClose} sub={collab
+      ? '协作群不属于任何工作区。拉同事进群后，每人把「我的 AI」拉进来，各自改自己目录里的代码。没有群主时，只有被 @ 的 AI 会回复。'
+      : '群名可以随时修改，也可以重名。群主负责统筹：弄清目标、组队分工、跟进进度。创建后点群顶部的「添加成员」拉更多 AI 和同事进群。'}>
       <div className="field"><label>群名称</label>
         <input value={name} autoFocus placeholder="例如：订单导出功能" maxLength={60}
           onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && name.trim() && defs && run()} /></div>
-      <div className="field"><label>群主（可以不选；之后可在成员列表里更换）</label>
+      {collab && <div className="field"><label>功能分支（可不填）</label>
+        <input value={branch} placeholder="例如 feature/login-v2；不填用 agentchat/群号/group" maxLength={200} onChange={e => setBranch(e.target.value)} />
+        <small className="muted">每个 AI 默认把改动合并到自己仓库里的这个分支，不动主目录当前的分支。</small></div>}
+      <div className="field"><label>{collab ? '群主（可以不设；之后任何成员都能设一个，一个群最多一个）' : '群主（可以不选；之后可在成员列表里更换）'}</label>
         {defs === null ? <div className="muted small">读取中…</div> : (
           <div className="agent-grid owner-pick">
             {captain && card(captain, true)}
             {others.map(d => card(d))}
             <div className={`agent-card ${owner === null ? 'on' : ''}`} onClick={() => setOwner(null)}>
-              <div><b>暂不设置</b><small>之后拉进群的第一个 AI 成为群主</small></div>
+              <div><b>{collab ? '不设群主' : '暂不设置'}</b><small>{collab ? '只有被 @ 的 AI 才回复' : '之后拉进群的第一个 AI 成为群主'}</small></div>
             </div>
           </div>
         )}</div>

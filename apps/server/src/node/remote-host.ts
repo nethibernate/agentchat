@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { BranchOp, BranchOpResult, GroupBranch, Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
 import { runtimeKind } from '../agents/catalog.ts';
-import type { AgentHost, CompactSpec, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, TurnDirInfo } from '../agents/host.ts';
+import type { AgentHost, BranchQuery, CompactSpec, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, TurnDirInfo } from '../agents/host.ts';
 import type { TreeOutcome, WorktreeSave } from '../agents/workspace.ts';
 import type { Store } from '../store.ts';
 import { Peer } from './peer.ts';
@@ -245,8 +245,8 @@ export class RemoteHost implements AgentHost {
     return kept;
   }
 
-  private byNode(trees: WorktreeInfo[]): Map<string, WorktreeInfo[]> {
-    const m = new Map<string, WorktreeInfo[]>();
+  private byNode<T extends { memberId: string }>(trees: T[]): Map<string, T[]> {
+    const m = new Map<string, T[]>();
     for (const t of trees) {
       const id = this.store.nodeOfMember(t.memberId);
       if (id) m.set(id, [...(m.get(id) ?? []), t]);
@@ -276,6 +276,23 @@ export class RemoteHost implements AgentHost {
     }
     return out;
   }
+
+  async branches(list: BranchQuery[]): Promise<GroupBranch[]> {
+    const out: GroupBranch[] = [];
+    for (const [id, qs] of this.byNode(list)) {
+      const c = this.nodes.get(id);
+      const away = qs.map(q => ({ memberId: q.memberId, repo: q.repo, branch: q.branch, online: false, exists: true, current: null, dirty: 0, into: q.base, branches: [], ahead: 0, behind: 0 }));
+      out.push(...(c ? await c.peer.request<GroupBranch[]>('branches.state', { list: qs }).catch(() => away) : away));
+    }
+    return out;
+  }
+
+  async branchOp(q: BranchQuery, op: BranchOp, by: string, message: string): Promise<BranchOpResult> {
+    const id = this.store.nodeOfMember(q.memberId);
+    const c = id ? this.nodes.get(id) : undefined;
+    if (!c) return { ok: false, note: `${(id && this.store.nodeById(id)?.name) || '那台电脑'}不在线` };
+    return c.peer.request<BranchOpResult>('branches.op', { q, op, by, message }).catch(e => ({ ok: false, note: String((e as Error).message) }));
+  }
 }
 
 // Each member to where it runs: this computer, or its owner's.
@@ -297,7 +314,7 @@ export class RoutingHost implements AgentHost {
     return [...await this.local.removeGroup(groupId, local), ...(remote.length ? await this.remote.removeGroup(groupId, remote) : [])];
   }
 
-  private split(trees: WorktreeInfo[]) {
+  private split<T extends { memberId: string }>(trees: T[]) {
     const remote = trees.filter(t => this.store.nodeOfMember(t.memberId));
     return { remote, local: trees.filter(t => !remote.includes(t)) };
   }
@@ -311,6 +328,13 @@ export class RoutingHost implements AgentHost {
     const { local, remote } = this.split(trees);
     return [...(local.length ? await this.local.measure(local) : []), ...(remote.length ? await this.remote.measure(remote) : [])];
   }
+
+  async branches(list: BranchQuery[]): Promise<GroupBranch[]> {
+    const { local, remote } = this.split(list);
+    return [...(local.length ? await this.local.branches(local) : []), ...(remote.length ? await this.remote.branches(remote) : [])];
+  }
+
+  branchOp(q: BranchQuery, op: BranchOp, by: string, message: string) { return (this.store.nodeOfMember(q.memberId) ? this.remote : this.local).branchOp(q, op, by, message); }
 }
 
 // An async queue: push from callbacks, read with for await.

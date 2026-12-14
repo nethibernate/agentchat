@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { DefLibrary, Group, Member, Message, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { BranchOpResult, DefLibrary, Group, GroupBranch, Member, Message, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import { DEF_SCOPE_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
@@ -37,7 +37,7 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
   const body = (t: Tab) => t === 'todo' ? <DrawerList g={g} />
     : t === 'tasks' ? <Plan g={g} />
     : t === 'docs' ? <DocsPane g={g} />
-    : <><Members g={g} messages={messages} />{g.worktrees.length > 0 && <section className="plan-copies"><h4 className="plan-h">工作副本 <small>每轮结束自动合并</small></h4><Worktrees g={g} /></section>}</>;
+    : <><Members g={g} messages={messages} />{g.mode === 'collab' && <GroupBranches g={g} />}{g.worktrees.length > 0 && <section className="plan-copies"><h4 className="plan-h">工作副本 <small>每轮结束自动合并</small></h4><Worktrees g={g} /></section>}</>;
 
   if (inspector === 'sections') {
     const parts: { id: string; label: string; aux?: string; node: React.ReactNode }[] = [
@@ -45,6 +45,7 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
       { id: 'tasks', label: '任务与目标', aux: g.tasks.length ? `${done}/${g.tasks.length}` : undefined, node: <Plan g={g} /> },
       { id: 'docs', label: '资料', aux: docs.length ? String(docs.length) : undefined, node: <DocsPane g={g} /> },
       { id: 'members', label: '成员', aux: String(g.members.length), node: <Members g={g} messages={messages} /> },
+      ...(g.mode === 'collab' && g.worktrees.length ? [{ id: 'branches', label: '本群分支', node: <GroupBranches g={g} /> }] : []),
       ...(g.worktrees.length ? [{ id: 'copies', label: '工作副本', aux: '自动合并', node: <Worktrees g={g} /> }] : []),
     ];
     return (
@@ -280,6 +281,72 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
       <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
         <button className="btn primary" disabled={busy || !lib?.locations.length || !FILE_ID.test(fileId.trim())} onClick={run}>保存</button></div>
     </Modal>
+  );
+}
+
+// ---- the group's own branch, in each person's main checkout ----
+
+// Shown in collaboration groups whose AIs work on a group branch. Only the
+// person whose AI it is may switch their main checkout or merge there.
+function GroupBranches({ g }: { g: Group }) {
+  const me = useStore(s => s.me)!;
+  const [list, setList] = useState<GroupBranch[] | null>(null);
+  const [into, setInto] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState('');
+  const key = g.worktrees.map(w => `${w.memberId}${w.lastMergeSha ?? ''}`).join('|');
+  const load = () => api<{ branches: GroupBranch[] }>('GET', `/api/groups/${g.id}/branches`).then(r => setList(r.branches)).catch(() => setList([]));
+  useEffect(() => { load(); }, [g.id, key]);
+  if (!list?.length) return null;
+  const allDone = g.tasks.length > 0 && g.tasks.every(t => t.status === 'done');
+  const act = async (b: GroupBranch, op: 'checkout' | 'merge') => {
+    const target = into[b.memberId + b.repo] ?? b.into;
+    const ask = op === 'checkout'
+      ? `把 ${repoName(b.repo)} 的主目录从 ${b.current ?? '当前位置'} 切到 ${b.branch}？\n之后每轮合并会直接更新你主目录里的文件。`
+      : `把本群分支 ${b.branch} 合并到 ${repoName(b.repo)} 的 ${target}？\n有冲突就不合并，什么都不改。`;
+    if (!confirm(ask)) return;
+    setBusy(b.memberId + b.repo);
+    try {
+      const r = await api<{ result: BranchOpResult; branches: GroupBranch[] }>('POST', `/api/groups/${g.id}/branches/${op}`,
+        { memberId: b.memberId, repo: b.repo, ...(op === 'merge' ? { into: target } : {}) });
+      setList(r.branches);
+      if (!r.result.ok) alert(r.result.note + (r.result.conflictFiles?.length ? `\n${r.result.conflictFiles.join('\n')}` : ''));
+    } catch (e) { alert((e as Error).message); } finally { setBusy(''); }
+  };
+  return (
+    <section className="plan-copies group-branches">
+      <h4 className="plan-h">本群分支 <small>{allDone ? '任务都完成了，可以合并回主线' : '在各自电脑的主目录里'}</small></h4>
+      <ul className="worktrees">
+        {list.map(b => {
+          const m = g.members.find(x => x.id === b.memberId);
+          const mine = m?.agentOwnerId === me.id;
+          const k = b.memberId + b.repo;
+          const target = into[k] ?? b.into;
+          const on = b.current === b.branch;
+          const why = !b.online ? '那台电脑不在线' : !b.exists ? '还没有改动' : '';
+          return (
+            <li key={k} className="wt gb" title={b.repo}>
+              <div className="wt-top">{m && <Avatar m={m} size="sm" />}<b>{repoName(b.repo)}</b>
+                <span className="wt-st">{!b.online ? '不在线' : on ? '主目录在这个分支' : b.current ? `主目录在 ${b.current}` : ''}</span></div>
+              <div className="wt-br"><Icon name="branch" />{b.branch}
+                {b.exists && target && <small>{b.ahead ? ` · 比 ${target} 多 ${b.ahead} 个提交` : ` · 已全部在 ${target} 里`}{b.behind ? `，落后 ${b.behind} 个` : ''}</small>}</div>
+              {b.dirty > 0 && <div className="wt-note pending">主目录有 {b.dirty} 个文件改了还没提交，先提交或收起才能切换</div>}
+              {mine ? (
+                <div className="gb-acts">
+                  {!on && <button className="btn sm" disabled={!!why || !!busy || b.dirty > 0} title={why || `在主目录 git checkout ${b.branch}`} onClick={() => act(b, 'checkout')}>在主目录切到这个分支</button>}
+                  <span className="gb-merge">
+                    <button className="btn sm" disabled={!!why || !!busy || !target || !b.ahead} title={why || (!b.ahead ? '没有要合并的' : '')} onClick={() => act(b, 'merge')}>{busy === k ? '合并中…' : '合并到'}</button>
+                    <select aria-label="合并到哪个分支" value={target} disabled={!b.online} onChange={e => setInto({ ...into, [k]: e.target.value })}>
+                      {!target && <option value="">选择分支</option>}
+                      {[...new Set([b.into, ...b.branches].filter(x => x && x !== b.branch))].map(x => <option key={x}>{x}</option>)}
+                    </select>
+                  </span>
+                </div>
+              ) : <div className="wt-br muted">{m?.name} 的主人可以合并</div>}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 

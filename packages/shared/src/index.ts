@@ -440,6 +440,27 @@ export interface WorktreeRemoval {
   removed: boolean; branchKept: boolean; saved: boolean; note?: string;
 }
 
+// A collaboration group's own branch in one repository, as seen from the main
+// checkout on the computer that has it. `into`: where「合并到」merges it by
+// default (the folder's starting branch, else what the main checkout is on,
+// else develop / main / master). `ahead` / `behind`: commits the group branch
+// has that `into` lacks, and the other way round. `online: false`: that
+// computer is away and only the names are known.
+export interface GroupBranch {
+  memberId: string; repo: string; branch: string;
+  online: boolean;
+  exists: boolean;
+  current: string | null;        // the main checkout's branch (null: detached or unknown)
+  dirty: number;                 // files the main checkout has changed but not committed
+  into: string;
+  branches: string[];            // local branches, for choosing another target
+  ahead: number; behind: number;
+}
+
+// The main checkout switched to a branch, or a group branch merged into another.
+export type BranchOp = { op: 'checkout'; to: string } | { op: 'merge'; into: string };
+export interface BranchOpResult { ok: boolean; note: string; conflictFiles?: string[]; sha?: string }
+
 export interface ToolCall {
   id: string;
   name: string;

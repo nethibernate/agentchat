@@ -6,8 +6,9 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type Member, type MemberDirPlan, type Message, type MyAgentDir, type User, type Workspace } from '@agentchat/shared';
-import { fileDiff, samePath } from './git/worktree.ts';
+import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type BranchOp, type FileDiff, type Group, type Member, type MemberDirPlan, type Message, type MyAgentDir, type User, type Workspace } from '@agentchat/shared';
+import { fileDiff, safeBranch, samePath } from './git/worktree.ts';
+import { repoName } from './agents/workspace.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
 import { checkDir, HttpError, Store } from './store.ts';
@@ -1002,6 +1003,40 @@ export async function buildApp(opts: AppOptions) {
     const results = await runner.cleanTrees(id, allowed, user.name);
     hub.groupChanged(id);
     return { results };
+  });
+
+  // ---- the group's own branch, in each person's main checkout ----
+  app.get('/api/groups/:id/branches', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    requireMember(id, user);
+    return { branches: await runner.groupBranches(id) };
+  });
+
+  // The main checkout is its owner's: only the person whose AI it is may switch
+  // it or merge the group branch there.
+  const branchName = z.string().trim().min(1).max(200).refine(safeBranch, '分支名不对');
+  app.post('/api/groups/:id/branches/:op', async req => {
+    const user = requireUser(req);
+    const { id, op } = z.object({ id: z.string(), op: z.enum(['checkout', 'merge']) }).parse(req.params);
+    const body = z.object({ memberId: z.string(), repo: z.string().min(1), to: branchName.optional(), into: branchName.optional() }).parse(req.body);
+    const actor = requireMember(id, user);
+    const m = store.members(id).find(x => x.id === body.memberId);
+    if (!m) throw new HttpError(404, '没有这个成员');
+    if (m.agentOwnerId !== user.id) throw new HttpError(403, `只有 ${m.name} 的主人能操作那台电脑上的主目录`);
+    const info = (await runner.groupBranches(id)).find(b => b.memberId === m.id && samePath(b.repo, body.repo));
+    if (!info) throw new HttpError(404, '这个目录不在本群分支上');
+    const branchOp: BranchOp = op === 'checkout' ? { op, to: body.to ?? info.branch } : { op, into: body.into ?? info.into };
+    if (branchOp.op === 'merge' && !branchOp.into) throw new HttpError(400, '没找到要合并到的分支，请选一个');
+    const r = await runner.branchOp(id, m.id, info.repo, branchOp, user.name);
+    if (r.ok && !/已经/.test(r.note)) {
+      const where = `${repoName(info.repo)}`;
+      const text = branchOp.op === 'checkout'
+        ? `${actor.name} 把 ${where} 的主目录切到了 ${branchOp.to}`
+        : `🔀 ${actor.name} 把本群分支 ${info.branch} 合并到了 ${where} 的 ${branchOp.into}${r.sha ? `（${r.sha.slice(0, 7)}）` : ''}`;
+      hub.groupChanged(id, [store.systemNotice(id, text, [])]);
+    }
+    return { result: r, branches: await runner.groupBranches(id) };
   });
 
   // ---- messages ----

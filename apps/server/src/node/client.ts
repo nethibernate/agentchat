@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
-import type { Group, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
+import type { BranchOp, Group, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter.ts';
-import type { PermitHooks, PreparedTurn, RunSpec, TurnDirSpec } from '../agents/host.ts';
+import type { BranchQuery, PermitHooks, PreparedTurn, RunSpec, TurnDirSpec } from '../agents/host.ts';
+import { safeBranch } from '../git/worktree.ts';
 import { LocalHost } from '../agents/local-host.ts';
 import type { GroupToolServer } from '../agents/mcp-http.ts';
 import type { SavedWorktree, WorktreeRecords, WorktreeSave } from '../agents/workspace.ts';
@@ -57,6 +58,13 @@ class NodeRecords implements WorktreeRecords {
 }
 
 interface Live { turn: PreparedTurn; abort: AbortController; memberId: string }
+
+const branchName = z.string().max(200).refine(safeBranch, '分支名不对');
+const branchQueries = z.array(z.object({ memberId: z.string(), repo: z.string().min(1), branch: branchName, base: z.string().max(200) })).max(100);
+const branchOpSchema = z.union([
+  z.object({ op: z.literal('checkout'), to: branchName }),
+  z.object({ op: z.literal('merge'), into: branchName }),
+]);
 
 export class NodeAgent {
   private host: LocalHost;
@@ -182,6 +190,18 @@ export class NodeAgent {
       .handle('compact.abort', (p: { memberId: string }) => { this.compacts.get(p.memberId)?.abort(); })
       .handle('group.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => this.host.removeGroup(p.groupId, p.trees ?? []))
       .handle('trees.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => this.host.removeTrees(p.groupId, p.trees ?? []))
-      .handle('trees.measure', (p: { trees: WorktreeInfo[] }) => this.host.measure(p.trees ?? []));
+      .handle('trees.measure', (p: { trees: WorktreeInfo[] }) => this.host.measure(p.trees ?? []))
+      // The person's main checkout: only folders this computer allowed, and only real branch names.
+      .handle('branches.state', (p: { list: BranchQuery[] }) => {
+        const list = branchQueries.parse(p.list ?? []);
+        for (const q of list) this.allowed(q.repo);
+        return this.host.branches(list);
+      })
+      .handle('branches.op', (p: { q: BranchQuery; op: BranchOp; by: string; message: string }) => {
+        const q = branchQueries.element.parse(p.q);
+        this.allowed(q.repo);
+        const op = branchOpSchema.parse(p.op);
+        return this.host.branchOp(q, op, String(p.by ?? '').slice(0, 64), String(p.message ?? '').slice(0, 2000));
+      });
   }
 }

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import type { User } from '@agentchat/shared';
 import { api } from './api.ts';
+import { desktop } from './desktop.ts';
 
 type Mode =
   | { kind: 'setup' }
@@ -55,6 +56,8 @@ export function AuthScreen({ mode, onDone }: { mode: Mode; onDone: (u: User) => 
         {newPassword && <label>确认密码<input type="password" value={confirm} onChange={e => setConfirm(e.target.value)} /></label>}
         {error && <div className="error">{error}</div>}
         <button className="btn primary block" disabled={busy || !name || !password || (newPassword && !confirm)}>{busy ? '请稍候…' : title}</button>
+        {desktop?.openConnect && <button type="button" className="link-btn auth-switch" onClick={() => desktop!.openConnect!()}>
+          不是这个服务器？连接其他服务器（现在是 {location.host}）</button>}
       </form>
     </div>
   );

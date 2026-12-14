@@ -158,6 +158,35 @@ test('worktrees on my computer: measured and cleaned there; offline, they stay',
   assert.equal((await h.group(g.id)).worktrees.length, 1, 'its record stays');
 });
 
+test('the group branch on my computer: read and merged into develop there, only in folders it allowed', async () => {
+  const node = await connectNode();
+  const dir = folder();
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(dir, 'README.md'), '# c\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'init'); git('branch', 'develop');
+  allowed = [dir];
+  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '远程合并', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote-br' + n })).data.group;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'branch', base: 'develop', branch: 'feature/r' }] })).status, 200);
+  nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'r.txt'), 'remote'); return reply('ok'); };
+  await h.say(g.id, '@远程合并 写');
+  await h.idle(g.id);
+
+  const b = (await h.owner.req('GET', `/api/groups/${g.id}/branches`)).data.branches[0];
+  assert.deepEqual([b.online, b.into, b.ahead], [true, 'develop', 1]);
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/branches/merge`, { memberId: b.memberId, repo: dir });
+  assert.equal(r.data.result.ok, true, r.data.result.note);
+  assert.equal(git('show', 'develop:r.txt'), 'remote');
+
+  // Taken back on that computer: refused there.
+  allowed = [];
+  const no = await h.owner.req('POST', `/api/groups/${g.id}/branches/checkout`, { memberId: b.memberId, repo: dir });
+  assert.equal(no.data.result.ok, false);
+  assert.equal(git('rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+  node.ws.close();
+});
+
 test('a turn pointed at a folder the computer did not allow is refused there', async () => {
   const node = await connectNode();
   const dir = folder();

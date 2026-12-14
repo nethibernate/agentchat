@@ -204,6 +204,68 @@ test('a folder set to check out only some paths gets a sparse worktree; the main
   assert.equal(git(repoDir, 'status', '--porcelain'), '');
 });
 
+test('the group branch: its owner switches the main checkout to it, and merges it into develop', async () => {
+  const repoDir = repo();
+  git(repoDir, 'branch', 'develop');
+  const g = await collabGroup();
+  const agent = await myAgent('合并AI', [repoDir]);
+  assert.equal((await bringIn(g.id, agent.id, [{ path: repoDir, mode: 'branch', base: 'develop', branch: 'feature/m' } as any])).status, 200);
+  script = req => { write(req, 'm.txt', 'from the group\n'); return reply('写好了'); };
+  await h.say(g.id, '@合并AI 写');
+  await h.idle(g.id);
+
+  const list = (await h.owner.req('GET', `/api/groups/${g.id}/branches`)).data.branches;
+  assert.equal(list.length, 1);
+  assert.deepEqual([list[0].branch, list[0].current, list[0].into, list[0].ahead, list[0].behind], ['feature/m', 'main', 'develop', 1, 0]);
+  const memberId = list[0].memberId;
+
+  // Merge while develop is not checked out: the main checkout stays on main, untouched.
+  const merged = await h.owner.req('POST', `/api/groups/${g.id}/branches/merge`, { memberId, repo: repoDir });
+  assert.equal(merged.status, 200, JSON.stringify(merged.data));
+  assert.equal(merged.data.result.ok, true, merged.data.result.note);
+  assert.equal(git(repoDir, 'show', 'develop:m.txt'), 'from the group');
+  assert.equal(git(repoDir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+  assert.equal(git(repoDir, 'status', '--porcelain'), '');
+  assert.equal(merged.data.branches[0].ahead, 0);
+  assert.ok((await sys(g.id)).some(b => /合并到了 .* 的 develop/.test(b)));
+
+  // A main checkout with uncommitted changes is not switched.
+  writeFileSync(join(repoDir, 'README.md'), '# changed\n');
+  const refused = await h.owner.req('POST', `/api/groups/${g.id}/branches/checkout`, { memberId, repo: repoDir });
+  assert.equal(refused.data.result.ok, false);
+  assert.match(refused.data.result.note, /还没提交/);
+  git(repoDir, 'checkout', '--', 'README.md');
+
+  const sw = await h.owner.req('POST', `/api/groups/${g.id}/branches/checkout`, { memberId, repo: repoDir });
+  assert.equal(sw.data.result.ok, true, sw.data.result.note);
+  assert.equal(git(repoDir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feature/m');
+  assert.equal(readFileSync(join(repoDir, 'm.txt'), 'utf8'), 'from the group\n');
+
+  // The next turn moves the checked-out group branch along with its files.
+  script = req => { write(req, 'n.txt', 'next\n'); return reply('又写了'); };
+  await h.say(g.id, '@合并AI 再写');
+  await h.idle(g.id);
+  assert.equal(readFileSync(join(repoDir, 'n.txt'), 'utf8'), 'next\n');
+
+  // Merging into the checked-out branch works through the checkout; a conflict is backed out.
+  git(repoDir, 'checkout', '-q', 'develop');
+  writeFileSync(join(repoDir, 'n.txt'), 'develop says otherwise\n');
+  git(repoDir, 'add', '-A'); git(repoDir, 'commit', '-q', '-m', 'clash');
+  const clash = await h.owner.req('POST', `/api/groups/${g.id}/branches/merge`, { memberId, repo: repoDir });
+  assert.equal(clash.data.result.ok, false);
+  assert.deepEqual(clash.data.result.conflictFiles, ['n.txt']);
+  assert.equal(git(repoDir, 'status', '--porcelain'), '', 'nothing left half merged');
+
+  // Someone else's AI: another person in the group may look, not touch.
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const bobId = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob' + n, password: 'password123' })).data.user.id;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
+  assert.equal((await bob.req('GET', `/api/groups/${g.id}/branches`)).status, 200);
+  const other = await bob.req('POST', `/api/groups/${g.id}/branches/checkout`, { memberId, repo: repoDir });
+  assert.equal(other.status, 403);
+});
+
 test('the cap its owner set counts everything the AI spent in the group, not just one turn', async () => {
   const repoDir = repo();
   const g = await collabGroup();

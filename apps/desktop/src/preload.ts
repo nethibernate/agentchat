@@ -18,6 +18,13 @@ contextBridge.exposeInMainWorld('agentchat', {
     unpair: () => ipcRenderer.invoke('node', { op: 'unpair' }),
     disallow: (dir: string) => ipcRenderer.invoke('node', { op: 'disallow', dir }),
   },
-  // Only the app's own join page may use this.
+  // The connect window: type a server address or pick one used before.
+  openConnect: () => ipcRenderer.send('open-connect'),
+  // Only the app's own connect page may use these.
   join: (url: string) => ipcRenderer.invoke('join', url),
+  servers: {
+    list: () => ipcRenderer.invoke('servers', { op: 'list' }),
+    open: (origin: string | null) => ipcRenderer.invoke('servers', { op: 'open', origin }),
+    leave: (origin: string) => ipcRenderer.invoke('servers', { op: 'leave', origin }),
+  },
 });

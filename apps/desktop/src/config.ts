@@ -41,10 +41,18 @@ export const settings = {
   },
 };
 
+// What the person typed, as a URL: "192.168.1.20:8787" and "chat.example.com"
+// mean http(s) on that host. null for anything that is not http(s).
+export function hubUrl(raw: string): URL | null {
+  const s = raw.trim();
+  if (!s) return null;
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname ? u : null;
+  } catch { return null; }
+}
+
 // Only http(s) Hubs; the origin is all that is kept.
 export function hubOrigin(raw: string): string | null {
-  try {
-    const u = new URL(raw.trim());
-    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
-  } catch { return null; }
+  return hubUrl(raw)?.origin ?? null;
 }

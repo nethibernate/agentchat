@@ -313,6 +313,106 @@ export function commitAndMerge(t: Tree, author: { name: string; email: string },
   });
 }
 
+// ---- the person's main checkout and a group's branch ----
+
+// A branch name we pass to git: a real local branch, never an option.
+export const safeBranch = (b: string) => !!b && !b.startsWith('-') && !/[\s~^:?*[\\]|\.\.|@\{/.test(b) && b.length <= 200;
+
+export async function localBranches(repo: string): Promise<string[]> {
+  return lines((await git(repo, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', '--count=60', 'refs/heads/'])).stdout);
+}
+
+// Files changed in the main checkout and not committed (untracked ones do not count).
+const trackedChanges = async (repo: string) => lines((await git(repo, ['status', '--porcelain', '--untracked-files=no'])).stdout).length;
+
+// Where each branch is checked out: the main checkout or another worktree.
+async function checkedOutAt(repo: string, branch: string): Promise<string | null> {
+  const out = (await git(repo, ['worktree', 'list', '--porcelain'])).stdout.split(/\r?\n/);
+  let path = '';
+  for (const l of out) {
+    if (l.startsWith('worktree ')) path = l.slice(9);
+    else if (l === `branch refs/heads/${branch}`) return path;
+  }
+  return null;
+}
+
+export interface BranchState {
+  exists: boolean; current: string | null; dirty: number; into: string; branches: string[]; ahead: number; behind: number;
+}
+
+// What the main checkout and the group branch look like. `base`: the starting
+// branch the folder plan names ('' = none given).
+export async function branchState(repo: string, branch: string, base: string): Promise<BranchState> {
+  const [tip, current, dirty, branches] = await Promise.all([branchTip(repo, branch), mainBranch(repo), trackedChanges(repo), localBranches(repo)]);
+  const has = (b: string) => branches.includes(b);
+  const into = [base, current && current !== branch ? current : '', 'develop', 'main', 'master'].find(b => b && b !== branch && has(b)) ?? '';
+  let ahead = 0, behind = 0;
+  if (tip && into) {
+    const r = await git(repo, ['rev-list', '--left-right', '--count', `refs/heads/${into}...refs/heads/${branch}`]);
+    [behind, ahead] = r.stdout.trim().split(/\s+/).map(Number) as [number, number];
+  }
+  return { exists: !!tip, current, dirty, into, branches, ahead: ahead || 0, behind: behind || 0 };
+}
+
+// Switch the main checkout to a branch. Refused while it has uncommitted
+// changes: switching would carry them over or fail halfway.
+export function checkoutBranch(repo: string, to: string): Promise<{ ok: boolean; note: string }> {
+  return serial(repo, async () => {
+    if (!safeBranch(to) || !(await branchTip(repo, to))) return { ok: false, note: `没有分支 ${to}` };
+    if ((await mainBranch(repo)) === to) return { ok: true, note: `主目录已经在 ${to} 上` };
+    const n = await trackedChanges(repo);
+    if (n) return { ok: false, note: `主目录有 ${n} 个文件改了还没提交，先提交或暂存（git stash）再切换` };
+    const elsewhere = await checkedOutAt(repo, to);
+    if (elsewhere) return { ok: false, note: `${to} 已经在 ${elsewhere} 检出，一个分支只能在一处检出` };
+    const r = await git(repo, ['checkout', '-q', to, '--']);
+    return r.code === 0 ? { ok: true, note: `主目录已切到 ${to}` } : { ok: false, note: (r.stderr || r.stdout).trim().split('\n').slice(0, 3).join(' ').slice(0, 300) };
+  });
+}
+
+// The person's own git identity when the repository has one, else ours.
+async function identityFor(repo: string, by: string) {
+  const has = (await git(repo, ['config', '--get', 'user.email'])).code === 0;
+  return has ? undefined : { name: by || 'AgentChat', email: 'agentchat@agentchat.local' };
+}
+
+// Merge a group branch into another branch (develop, say), with a merge commit.
+//  - `into` checked out in the main checkout: a normal merge there, only when
+//    it has no uncommitted changes; a conflict is backed out, nothing is left half done.
+//  - not checked out: the merge is computed without any checkout
+//    (merge-tree), then the branch is moved, so the main checkout is untouched.
+export function mergeBranch(repo: string, from: string, into: string, message: string, by: string): Promise<{ ok: boolean; note: string; conflictFiles?: string[]; sha?: string }> {
+  return serial(repo, async () => {
+    if (!safeBranch(from) || !safeBranch(into) || from === into) return { ok: false, note: '分支不对' };
+    const [fromTip, intoTip] = [await branchTip(repo, from), await branchTip(repo, into)];
+    if (!fromTip) return { ok: false, note: `没有分支 ${from}` };
+    if (!intoTip) return { ok: false, note: `没有分支 ${into}` };
+    if (await isAncestor(repo, fromTip, intoTip)) return { ok: true, note: `${from} 的改动已经都在 ${into} 里了`, sha: intoTip };
+    const id = await identityFor(repo, by);
+    const at = await checkedOutAt(repo, into);
+    if (at && !samePath(at, repo)) return { ok: false, note: `${into} 在 ${at} 检出着，请在那里合并` };
+    if (at) {
+      const n = await trackedChanges(repo);
+      if (n) return { ok: false, note: `主目录在 ${into} 上，有 ${n} 个文件改了还没提交，先提交或暂存再合并` };
+      const m = await git(repo, ['merge', '--no-ff', '--no-edit', '-q', '-m', message, `refs/heads/${from}`], id);
+      if (m.code === 0) return { ok: true, note: `已把 ${from} 合并到 ${into}`, sha: (await head(repo))! };
+      const files = await conflictedFiles(repo);
+      await git(repo, ['merge', '--abort']);
+      return files.length
+        ? { ok: false, note: `合并有冲突，已撤销，主目录保持原样`, conflictFiles: files }
+        : { ok: false, note: (m.stderr || m.stdout).trim().split('\n').slice(0, 3).join(' ').slice(0, 300) };
+    }
+    const mt = await git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', intoTip, fromTip]);
+    const out = lines(mt.stdout);
+    if (mt.code === 1) return { ok: false, note: '合并有冲突，什么都没改', conflictFiles: out.slice(1) };
+    if (mt.code !== 0 || !out[0]) return { ok: false, note: `这台电脑的 git 不支持不检出就合并（需要 2.38 以上），请先把主目录切到 ${into} 再合并` };
+    const c = await git(repo, ['commit-tree', out[0], '-p', intoTip, '-p', fromTip, '-m', message], id);
+    if (c.code !== 0) return { ok: false, note: c.stderr.trim().slice(0, 300) };
+    const sha = c.stdout.trim();
+    const u = await git(repo, ['update-ref', `refs/heads/${into}`, sha, intoTip]);
+    return u.code === 0 ? { ok: true, note: `已把 ${from} 合并到 ${into}`, sha } : { ok: false, note: `${into} 刚刚变了，请再试一次` };
+  });
+}
+
 // root: outside any project folder (default ~/.agentchat/wt), so Claude Code
 // and Codex, which look for CLAUDE.md / AGENTS.md in every parent folder, only
 // find the repository's own.

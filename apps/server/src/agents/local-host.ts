@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import type { GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { BranchOp, BranchOpResult, GroupBranch, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import { branchState, checkoutBranch, mergeBranch } from '../git/worktree.ts';
 import type { AgentAdapter, ApprovalRequest, CompactResult } from './adapter.ts';
 import { summarizeTool } from './adapter.ts';
 import { runtimeKind } from './catalog.ts';
 import { insideAny } from './commands.ts';
-import type { AgentHost, CompactSpec, PermitResult, PrepareRequest, PreparedTurn, RunSpec } from './host.ts';
+import type { AgentHost, BranchQuery, CompactSpec, PermitResult, PrepareRequest, PreparedTurn, RunSpec } from './host.ts';
 import type { GroupToolServer } from './mcp-http.ts';
 import { decide } from './permissions.ts';
 import { AgentWorkspaces, type TurnDirs, type WorktreeRecords } from './workspace.ts';
@@ -155,6 +156,20 @@ export class LocalHost implements AgentHost {
 
   measure(trees: WorktreeInfo[]): Promise<WorktreeUsage[]> {
     return this.workspaces.measure(trees);
+  }
+
+  async branches(list: BranchQuery[]): Promise<GroupBranch[]> {
+    const out: GroupBranch[] = [];
+    for (const q of list) {
+      const s = await branchState(q.repo, q.branch, q.base).catch(() => null);
+      out.push(s ? { memberId: q.memberId, repo: q.repo, branch: q.branch, online: true, ...s }
+        : { memberId: q.memberId, repo: q.repo, branch: q.branch, online: true, exists: false, current: null, dirty: 0, into: '', branches: [], ahead: 0, behind: 0 });
+    }
+    return out;
+  }
+
+  branchOp(q: BranchQuery, op: BranchOp, by: string, message: string): Promise<BranchOpResult> {
+    return op.op === 'checkout' ? checkoutBranch(q.repo, op.to) : mergeBranch(q.repo, q.branch, op.into, message, by);
   }
 
   // The group's documents as files under the data folder: written when their

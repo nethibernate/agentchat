@@ -15,6 +15,7 @@ import { GroupList } from './GroupList.tsx';
 import { Inbox, useAllItems } from './Attention.tsx';
 import { Avatar, useOutside } from './parts.tsx';
 import { Icon } from './Icon.tsx';
+import { desktop } from './desktop.ts';
 import { useLayout, useTheme } from './theme/ThemeProvider.tsx';
 
 // The frame: a nav rail (workspaces, the AI member library, models, team,
@@ -197,6 +198,7 @@ function MeButton() {
           </div>
           <button onClick={() => { setOpen(false); actions.openModal('settings'); }}><Icon name="palette" />外观与主题</button>
           <button onClick={() => { setOpen(false); actions.openModal('account'); }}><Icon name="key" />账号与密码</button>
+          {desktop?.openConnect && <button title={`现在连着 ${location.host}`} onClick={() => { setOpen(false); desktop!.openConnect!(); }}><Icon name="monitor" />连接服务器…</button>}
           <button onClick={async () => { await api('POST', '/api/logout'); location.reload(); }}><Icon name="logout" />退出登录</button>
         </div>
       )}

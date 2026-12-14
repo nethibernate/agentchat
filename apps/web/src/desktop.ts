@@ -21,6 +21,9 @@ export interface DesktopBridge {
   // The dot on the taskbar: things waiting for me.
   setBadge(count: number): void;
   onOpen(cb: (groupId: string) => void): void;
+  // The window for connecting to another server (by address or invite link).
+  // Missing in desktop builds older than this page.
+  openConnect?(): void;
   // Start with Windows (in the tray).
   getAutoStart(): Promise<boolean>;
   setAutoStart(on: boolean): Promise<boolean>;

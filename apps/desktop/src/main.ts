@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
-import { hubOrigin, settings } from './config.ts';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, shell, Tray, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { hubUrl, settings } from './config.ts';
 import { nodes, onNodesChanged } from './nodes.ts';
 import { paths } from './paths.ts';
 import { startServer, type LocalServer } from './server.ts';
@@ -84,12 +84,13 @@ function createWindow(url = (current() ?? local!.origin) + '/') {
 
 const titleFor = (origin: string | null) => (origin ? `AgentChat — ${new URL(origin).host}` : 'AgentChat — 本机');
 
-// The small window for joining a colleague's group (also where errors land).
+// The small window for connecting to a server: type an address or paste an
+// invite link, or pick one connected to before (also where load errors land).
 function openJoin(q: { error?: string; hub?: string } = {}) {
   if (joinWin) { joinWin.loadFile(paths.joinPage, { query: q }); joinWin.focus(); return; }
   joinWin = new BrowserWindow({
-    width: 520, height: 460, resizable: false, minimizable: false, maximizable: false,
-    title: '加入协作', icon: paths.icon, autoHideMenuBar: true, parent: win?.isVisible() ? win : undefined, backgroundColor: '#1e1f22',
+    width: 540, height: 600, resizable: false, minimizable: false, maximizable: false,
+    title: '连接服务器', icon: paths.icon, autoHideMenuBar: true, parent: win?.isVisible() ? win : undefined, backgroundColor: '#1e1f22',
     webPreferences: { preload: paths.preload, sandbox: true, contextIsolation: true },
   });
   joinWin.setMenuBarVisibility(false);
@@ -97,18 +98,43 @@ function openJoin(q: { error?: string; hub?: string } = {}) {
   joinWin.on('closed', () => { joinWin = null; });
 }
 
-// An invite link (http://hub/join/CODE) or just a Hub address.
-function join(raw: string): string | null {
-  const origin = hubOrigin(raw);
-  if (!origin) return '这不是一个 http(s) 链接';
-  if (origin === local?.origin) { open(null); return null; }
-  const path = (() => { const p = new URL(raw.trim()).pathname; return /^\/join\/[\w-]+$/.test(p) ? p : '/'; })();
-  settings.add(origin);
-  nodes.startAll([origin]);
+// Is there an AgentChat server at that address? Asked before it is saved, so a
+// typo says so here instead of leaving a dead entry in the list.
+async function probe(origin: string): Promise<string | null> {
+  try {
+    const r = await net.fetch(`${origin}/api/setup`, { signal: AbortSignal.timeout(6000), cache: 'no-store' });
+    const body = r.ok ? await r.json().catch(() => null) as { needsSetup?: unknown } | null : null;
+    return typeof body?.needsSetup === 'boolean' ? null : `${origin} 不是 AgentChat 服务器（HTTP ${r.status}）`;
+  } catch (e) {
+    const why = (e as Error).name === 'TimeoutError' ? '6 秒内没有回应' : (e as Error).message;
+    return `连不上 ${origin}：${why}\n检查地址和端口，以及对方是否开着 AgentChat、打开了「局域网共享」。`;
+  }
+}
+
+// An invite link (http://hub/join/CODE) or just a server address.
+async function join(raw: string): Promise<string | null> {
+  const u = hubUrl(raw);
+  if (!u) return '这不是一个 http(s) 地址';
+  if (u.origin === local?.origin) { joinWin?.close(); open(null); return null; }
+  const err = await probe(u.origin);
+  if (err) return err;
+  const path = /^\/join\/[\w-]+$/.test(u.pathname) ? u.pathname : '/';
+  settings.add(u.origin);
+  nodes.startAll([u.origin]);
   joinWin?.close();
-  open(origin, path);
+  open(u.origin, path);
   return null;
 }
+
+// What the connect window lists: this computer, then every server connected to before.
+const serverList = () => {
+  const s = settings.get();
+  return {
+    current: s.last,
+    local: local?.origin ?? null,
+    spaces: s.spaces.map(x => ({ ...x, paired: nodes.status(x.origin).paired, online: nodes.online(x.origin) })),
+  };
+};
 
 function deepLink(argv: string[]) {
   const link = argv.find(a => a.startsWith(`${PROTOCOL}://`));
@@ -116,7 +142,7 @@ function deepLink(argv: string[]) {
   try {
     const u = new URL(link);
     const target = u.searchParams.get('url');
-    if (target) { const err = join(target); if (err) openJoin({ error: err }); return true; }
+    if (target) { join(target).then(err => { if (err) openJoin({ error: err, hub: target }); }); return true; }
   } catch { /* fall through */ }
   openJoin({ error: `看不懂这个链接：${link.slice(0, 200)}` });
   return true;
@@ -136,7 +162,7 @@ function refreshTray() {
     { type: 'separator' },
     space(null, '本机'),
     ...s.spaces.map(x => space(x.origin, `${x.name}${nodes.status(x.origin).paired ? (nodes.online(x.origin) ? '  · 这台电脑已连上' : '  · 这台电脑未连上') : ''}`)),
-    { label: '加入协作…', click: () => openJoin() },
+    { label: '连接服务器…', click: () => openJoin() },
     ...(s.spaces.length ? [{ label: '离开协作空间', submenu: s.spaces.map(x => ({ label: x.name, click: () => leave(x.origin) })) }] : []),
     { type: 'separator' },
     { label: '开机时启动（只在托盘）', type: 'checkbox', checked: auto, click: () => setAutoStart(!auto) },
@@ -216,10 +242,28 @@ ipcMain.handle('node', async (e, a: { op: string; code?: string; dir?: string })
   throw new Error(`unknown op ${a.op}`);
 });
 
-ipcMain.handle('join', (e, url: string) => {
-  if (e.sender !== joinWin?.webContents) return '只有「加入协作」窗口能用';
-  return join(String(url));
+// The connect window only: it may switch servers and drop one from the list.
+const fromJoin = (e: IpcMainInvokeEvent) => e.sender === joinWin?.webContents;
+
+ipcMain.handle('join', (e, url: string) => (fromJoin(e) ? join(String(url)) : '只有「连接服务器」窗口能用'));
+
+ipcMain.handle('servers', (e, a: { op: 'list' | 'open' | 'leave'; origin?: string | null }) => {
+  if (!fromJoin(e)) return null;
+  if (a.op === 'open') {
+    const o = a.origin ?? null;
+    if (o !== null && !knownHub(o)) return serverList();
+    joinWin?.close();
+    open(o);
+    return null;
+  }
+  if (a.op === 'leave' && a.origin && knownHub(a.origin)) {
+    return leave(a.origin).then(serverList);
+  }
+  return serverList();
 });
+
+// Any of our pages may bring up the connect window (the menu item in the app).
+ipcMain.on('open-connect', e => { if (ours(senderOrigin(e))) openJoin(); });
 
 // ---- start ----
 

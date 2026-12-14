@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace, type WorktreeRemoval, type WorktreeUsage } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -10,7 +10,8 @@ import { renderPrompt, systemAppend } from './prompt.ts';
 import { repoName, type TreeOutcome } from './workspace.ts';
 import { runtimeKind } from './catalog.ts';
 import type { GroupToolServer } from './mcp-http.ts';
-import type { AgentHost, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
+import type { AgentHost, BranchQuery, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
+import { samePath } from '../git/worktree.ts';
 import { LocalHost } from './local-host.ts';
 import { ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
 import { describeModel } from './model-meta.ts';
@@ -496,6 +497,26 @@ export class AgentRunner {
   // Disk each worktree of the group takes (null: its computer is offline).
   treeUsage(groupId: string): Promise<WorktreeUsage[]> {
     return this.host.measure(this.store.listWorktrees(groupId));
+  }
+
+  // The group's own branch in each git folder its members merge into it.
+  private branchQueries(groupId: string): BranchQuery[] {
+    return this.store.members(groupId).filter(m => m.kind === 'agent').flatMap(m =>
+      this.store.memberDirs(m.id).filter(d => d.isGitRepo && d.mode === 'branch' && d.branch)
+        .map(d => ({ memberId: m.id, repo: d.path, branch: d.branch, base: d.base })));
+  }
+
+  groupBranches(groupId: string): Promise<GroupBranch[]> {
+    return this.host.branches(this.branchQueries(groupId));
+  }
+
+  // `repo`: one of that member's folders that merges into the group branch.
+  async branchOp(groupId: string, memberId: string, repo: string, op: BranchOp, by: string): Promise<BranchOpResult> {
+    const q = this.branchQueries(groupId).find(x => x.memberId === memberId && samePath(x.repo, repo));
+    if (!q) return { ok: false, note: '这个目录不在本群分支上' };
+    const group = this.store.getGroup(groupId, '');
+    const message = op.op === 'merge' ? `合并 ${q.branch} 到 ${op.into}\n\nAgentChat · 群聊「${group.name}」· ${by}` : '';
+    return this.host.branchOp(q, op, by, message);
   }
 
   // Free the disk a group's worktrees take; the group stays. Only members not

@@ -1,4 +1,4 @@
-import type { Approval, AuditEntry, DirMode, Group, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { Approval, AuditEntry, BranchOp, BranchOpResult, DirMode, Group, GroupBranch, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from './adapter.ts';
 import type { TreeOutcome } from './workspace.ts';
 
@@ -111,4 +111,11 @@ export interface AgentHost {
   removeTrees(groupId: string, trees: WorktreeInfo[]): Promise<WorktreeRemoval[]>;
   // How much disk each of these worktrees takes.
   measure(trees: WorktreeInfo[]): Promise<WorktreeUsage[]>;
+  // A collaboration group's branches, seen from the main checkouts that have them.
+  branches(list: BranchQuery[]): Promise<GroupBranch[]>;
+  // Switch a main checkout to a branch, or merge the group branch into another.
+  branchOp(q: BranchQuery, op: BranchOp, by: string, message: string): Promise<BranchOpResult>;
 }
+
+// One folder of a member that merges into the group's own branch.
+export interface BranchQuery { memberId: string; repo: string; branch: string; base: string }

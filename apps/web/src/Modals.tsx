@@ -6,6 +6,7 @@ import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Avatar } from './parts.tsx';
 import { Icon } from './Icon.tsx';
+import { desktop } from './desktop.ts';
 import { TagChips } from './Models.tsx';
 
 // The add-member picker groups models by the program that runs them, in the
@@ -71,6 +72,7 @@ export function WorkspaceModal({ workspace, onClose }: { workspace?: Workspace; 
         {dirs.map((d, i) => (
           <div className="dir-row" key={i}>
             <input value={d} placeholder="D:\code\project" onChange={e => setDirs(dirs.map((x, j) => (j === i ? e.target.value : x)))} />
+            {desktop && <button className="btn ghost" title="选择文件夹" onClick={async () => { const p = await desktop!.pickFolder(d || undefined); if (p) setDirs(dirs.map((x, j) => (j === i ? p : x))); }}>浏览…</button>}
             {dirs.length > 1 && <button className="btn ghost" aria-label="移除" onClick={() => setDirs(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>}
           </div>
         ))}

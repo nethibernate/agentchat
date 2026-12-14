@@ -1,0 +1,44 @@
+{
+  "name": "@agentchat/desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AgentChat desktop app: the local server, tray, notifications and folder picker",
+  "author": "AgentChat",
+  "main": "build/main.cjs",
+  "scripts": {
+    "bundle": "node scripts/bundle.mjs",
+    "start": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron .",
+    "dev": "node scripts/bundle.mjs && electron .",
+    "dist": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --win --x64",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "build": {
+    "appId": "dev.agentchat.desktop",
+    "electronVersion": "45.7.0",
+    "productName": "AgentChat",
+    "directories": { "output": "dist", "buildResources": "build" },
+    "files": ["build/**/*", "!build/**/*.map", "package.json"],
+    "extraResources": [
+      { "from": "../web/dist", "to": "web" },
+      { "from": "../web/themes", "to": "themes" },
+      { "from": "../server/builtin", "to": "builtin" },
+      { "from": "../../node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe", "to": "bin/claude.exe" }
+    ],
+    "protocols": [{ "name": "AgentChat", "schemes": ["agentchat"] }],
+    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "build/icon.ico" },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "AgentChat"
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.7.3"
+  }
+}

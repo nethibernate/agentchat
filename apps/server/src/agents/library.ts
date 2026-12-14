@@ -26,7 +26,8 @@ export interface ModelLookup {
 
 export const ID_RULE = /^[\p{L}\p{N}_.-]{1,64}$/u;
 const SCOPE_ORDER: DefScope[] = ['project', 'personal', 'workspace', 'global', 'builtin'];
-export const BUILTIN_DIR = fileURLToPath(new URL('../../builtin', import.meta.url));
+// AGENTCHAT_BUILTIN_DIR: the desktop app's bundled server keeps these elsewhere.
+export const BUILTIN_DIR = process.env.AGENTCHAT_BUILTIN_DIR ?? fileURLToPath(new URL('../../builtin', import.meta.url));
 
 // userId: whose personal roles (scope 'personal').
 export interface Where { scope: DefScope; workspaceId?: string; dir?: string | null; userId?: string }

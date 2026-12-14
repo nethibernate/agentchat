@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<title>加入协作</title>
+<style>
+  :root { color-scheme: dark; font: 14px/1.6 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; }
+  body { margin: 0; padding: 28px 32px; background: #1e1f22; color: #e3e5e8; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p { margin: 0 0 16px; color: #a5a9b0; }
+  .err { background: #3a2426; color: #f4b2ae; border-radius: 6px; padding: 10px 12px; margin-bottom: 16px; white-space: pre-wrap; word-break: break-all; }
+  label { display: block; margin-bottom: 6px; }
+  input { width: 100%; box-sizing: border-box; padding: 9px 11px; border-radius: 6px; border: 1px solid #3f4248; background: #2b2d31; color: inherit; font: inherit; }
+  input:focus { outline: 2px solid #5b7cfa; border-color: transparent; }
+  .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+  button { padding: 8px 16px; border-radius: 6px; border: 1px solid #3f4248; background: #2b2d31; color: inherit; font: inherit; cursor: pointer; }
+  button.primary { background: #5b7cfa; border-color: #5b7cfa; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  ol { margin: 18px 0 0; padding-left: 20px; color: #a5a9b0; }
+</style>
+</head>
+<body>
+  <h1>加入同事的协作</h1>
+  <p>把同事发给你的邀请链接贴在这里。已经有账号的，填对方 AgentChat 的地址就行。</p>
+  <div id="err" class="err" hidden></div>
+  <form id="f">
+    <label for="url">邀请链接或地址</label>
+    <input id="url" placeholder="http://192.168.1.20:8787/join/xxxx" autofocus>
+    <div class="row">
+      <button type="button" id="retry" hidden>重试</button>
+      <button type="submit" class="primary" id="go" disabled>加入</button>
+    </div>
+  </form>
+  <ol>
+    <li>注册或登录同事那边的账号</li>
+    <li>在「我的 AI」→「我的电脑」里点「连上这台电脑」</li>
+    <li>新建你的 AI，选这台电脑和你的代码目录，再拉进群</li>
+  </ol>
+<script src="join.js"></script>
+</body>
+</html>

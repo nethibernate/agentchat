@@ -3,6 +3,7 @@ import { AGENT_MODELS, DEFAULT_THEME, type AgentModel, type AppNotification, typ
 import { api } from './api.ts';
 import type { ProcessView } from './Process.tsx';
 import type { DiffView } from './Diff.tsx';
+import { desktop } from './desktop.ts';
 
 export type { UserInfo } from '@agentchat/shared';
 
@@ -292,9 +293,19 @@ export const actions = {
   },
 };
 
+// The desktop app: the taskbar dot counts unread notifications (they are the
+// ones meant for me), and a clicked system notification opens its group.
+if (desktop) {
+  let shown = -1;
+  listeners.add(() => { if (state.unreadNotes !== shown) desktop!.setBadge(shown = state.unreadNotes); });
+  desktop.onOpen(id => void actions.openGroup(id));
+}
+
 const watching = (groupId: string) => state.activeGroup === groupId && document.visibilityState === 'visible';
 
 function systemNotify(title: string, body: string, groupId: string) {
+  // In the desktop app: a Windows notification; clicking it opens the group.
+  if (desktop) return desktop.notify({ title, body: body.slice(0, 300), groupId });
   if (document.visibilityState === 'visible' || !('Notification' in window) || Notification.permission !== 'granted') return;
   const n = new Notification(title, { body: body.slice(0, 140), tag: groupId });
   n.onclick = () => { window.focus(); actions.openGroup(groupId); n.close(); };

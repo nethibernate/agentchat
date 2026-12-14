@@ -49,6 +49,10 @@ export function providerSetup(runtime: string, model: string): { env: Record<str
   };
 }
 
+// The desktop app's bundled server cannot find the SDK's own claude.exe next
+// to the SDK, so it says where it put it.
+const claudeExe = process.env.AGENTCHAT_CLAUDE_EXE ? { pathToClaudeCodeExecutable: process.env.AGENTCHAT_CLAUDE_EXE } : {};
+
 export class ClaudeCodeAdapter implements AgentAdapter {
   async *run(req: TurnRequest): AsyncIterable<AgentEvent> {
     const abort = new AbortController();
@@ -61,6 +65,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const q = query({
       prompt: req.prompt,
       options: {
+        ...claudeExe,
         cwd,
         additionalDirectories: extra,
         model: req.model,
@@ -146,6 +151,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const q = query({
       prompt: '/compact',
       options: {
+        ...claudeExe,
         cwd: req.cwd, model: req.model, resume: req.sessionId, env: setup.env, permissionMode: 'default', abortController: abort,
         ...(setup.settingSources ? { settingSources: setup.settingSources } : {}),
         canUseTool: async () => ({ behavior: 'deny', message: '压缩时不运行工具' }),

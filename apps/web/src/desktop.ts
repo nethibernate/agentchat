@@ -1,0 +1,37 @@
+// What the desktop app (apps/desktop) adds to the page through its preload
+// script. In a plain browser `desktop` is undefined and the page works as before.
+
+export interface DesktopNodeStatus {
+  paired: boolean;
+  suggestedName: string;          // "<user> 的 <computer>", for a new pairing
+  nodeId?: string; name?: string;
+  allowedDirs?: string[];
+  state?: 'connecting' | 'online' | 'offline' | 'refused';
+  error?: string;
+}
+
+export interface DesktopBridge {
+  version: string;
+  // The system folder picker; null when cancelled. With `allowFor` (this
+  // computer's node id on this Hub) the picked folder is also let in for the
+  // AIs this computer runs for it.
+  pickFolder(start?: string, allowFor?: string): Promise<string | null>;
+  // A Windows notification; clicking it brings the window up and opens the group.
+  notify(n: { title: string; body: string; groupId?: string }): void;
+  // The dot on the taskbar: things waiting for me.
+  setBadge(count: number): void;
+  onOpen(cb: (groupId: string) => void): void;
+  // Start with Windows (in the tray).
+  getAutoStart(): Promise<boolean>;
+  setAutoStart(on: boolean): Promise<boolean>;
+  // This computer as a node of the Hub this page came from. status() is null
+  // when the page is this computer's own AgentChat: its AIs run here anyway.
+  node: {
+    status(): Promise<DesktopNodeStatus | null>;
+    pair(code: string): Promise<DesktopNodeStatus>;
+    unpair(): Promise<DesktopNodeStatus>;
+    disallow(dir: string): Promise<DesktopNodeStatus>;
+  };
+}
+
+export const desktop: DesktopBridge | undefined = (window as unknown as { agentchat?: DesktopBridge }).agentchat;

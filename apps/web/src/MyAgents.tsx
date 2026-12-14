@@ -5,6 +5,7 @@ import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Avatar, ago, repoName } from './parts.tsx';
 import { Icon } from './Icon.tsx';
+import { desktop, type DesktopNodeStatus } from './desktop.ts';
 import { Modal, useSubmit } from './Modals.tsx';
 
 // "My AI": a role from my library plus my own folders. Each person keeps
@@ -124,8 +125,12 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
   const [shareDiff, setShareDiff] = useState(agent?.shareDiff ?? false);
   const [budget, setBudget] = useState(String(agent?.groupBudgetUsd ?? 5));
   const nodes = useStore(s => s.nodes);
+  const here = useThisComputer();
   const [nodeId, setNodeId] = useState<string | null>(agent?.nodeId ?? null);
   const node = nodes.find(n => n.id === nodeId);
+  // New AI in the desktop app, on a colleague's Hub: run it on this computer.
+  useEffect(() => { if (!agent && here?.nodeId) setNodeId(id => id ?? here.nodeId!); }, [agent, here?.nodeId]);
+  const onHere = !!nodeId && nodeId === here?.nodeId;
   const { busy, error, run } = useSubmit(async () => {
     const body = { name, defId, dirs: dirs.map(d => d.trim()).filter(Boolean), ceiling, shareDiff, groupBudgetUsd: Number(budget) || 0, nodeId };
     await api(agent ? 'PUT' : 'POST', agent ? `/api/my-agents/${agent.id}` : '/api/my-agents', body);
@@ -151,13 +156,16 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
           {nodes.map(n => <option key={n.id} value={n.id}>{n.name}{n.online ? '' : '（离线）'}</option>)}
           {nodeId && !node && <option value={nodeId}>已移除的电脑</option>}
         </select>
-        <small className="muted">{nodeId
+        <small className="muted">{onHere
+          ? '就是你现在用的这台电脑。用「浏览…」选的目录会自动放行给它。'
+          : nodeId
           ? `目录在 ${node?.name ?? '那台电脑'} 上检查，必须是它用 allow 放行过的目录；保存时那台电脑要在线。`
           : '在下面「我的电脑」里连上自己的电脑后，AI 就能改你本机的代码、用你本机登录的 Claude/Codex。'}</small></div>
       <div className="field"><label>工作目录（{nodeId ? '那台电脑' : '这台电脑'}上的绝对路径，至少一个）</label>
         {dirs.map((d, i) => (
           <div className="dir-row" key={i}>
             <input value={d} placeholder="D:\game\client" onChange={e => setDirs(dirs.map((x, j) => (j === i ? e.target.value : x)))} />
+            {desktop && <button className="btn ghost" title="选择文件夹" onClick={async () => { const p = await desktop!.pickFolder(d || undefined, onHere ? nodeId! : undefined); if (p) setDirs(dirs.map((x, j) => (j === i ? p : x))); }}>浏览…</button>}
             {dirs.length > 1 && <button className="btn ghost" aria-label="移除" onClick={() => setDirs(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>}
           </div>
         ))}
@@ -182,6 +190,7 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
 // are online, remove one (its token stops working at once).
 function Computers() {
   const nodes = useStore(s => s.nodes);
+  const here = useThisComputer();
   const [name, setName] = useState('');
   const [code, setCode] = useState<{ code: string; expiresAt: number } | null>(null);
   const [error, setError] = useState('');
@@ -196,7 +205,8 @@ function Computers() {
   return (
     <section className="computers">
       <h4 className="plan-h">我的电脑 <small>AI 在你自己的电脑上运行，改那里的代码</small></h4>
-      {nodes.map(n => (
+      {here && <ThisComputer here={here} />}
+      {nodes.filter(n => n.id !== here?.nodeId).map(n => (
         <div key={n.id} className="def-card">
           <span className={`node-dot ${n.online ? 'on' : ''}`} />
           <div className="def-info"><b>{n.name}<small>{n.online ? '在线' : n.lastSeenAt ? `离线 · ${ago(n.lastSeenAt)}在线过` : '还没连上过'}</small></b></div>
@@ -220,5 +230,69 @@ function Computers() {
       )}
       {pair.error && <div className="error">{pair.error}</div>}
     </section>
+  );
+}
+
+// ---- the desktop app, on a colleague's Hub ----
+
+// This computer's node for the Hub this page came from; null in a plain
+// browser and on this computer's own AgentChat (its AIs run here anyway).
+function useThisComputer(): DesktopNodeStatus | null {
+  const nodes = useStore(s => s.nodes);
+  const [st, setSt] = useState<DesktopNodeStatus | null>(null);
+  useEffect(() => {
+    if (!desktop) return;
+    let live = true;
+    desktop.node.status().then(s => { if (live) setSt(s); }).catch(() => {});
+    return () => { live = false; };
+  }, [nodes]);   // nodes.changed arrives when this computer connects or drops
+  return st;
+}
+
+// One click: make a pairing code here and hand it to the app, which keeps
+// the token and runs the node. No command line.
+function ThisComputer({ here }: { here: DesktopNodeStatus }) {
+  const nodes = useStore(s => s.nodes);
+  const [name, setName] = useState(here.suggestedName);
+  const [st, setSt] = useState(here);
+  useEffect(() => setSt(here), [here]);
+  const connect = useSubmit(async () => {
+    const { code } = await api<{ code: string }>('POST', '/api/nodes/pairing', { name: name.trim() });
+    setSt(await desktop!.node.pair(code));
+    await actions.loadNodes();
+  });
+  const disconnect = async () => {
+    if (!confirm('断开这台电脑？跑在它上面的 AI 会停用，直到你再连上。')) return;
+    const n = st.nodeId;
+    setSt(await desktop!.node.unpair());
+    if (n) await api('DELETE', `/api/nodes/${n}`).catch(() => {});
+    await actions.loadNodes();
+  };
+  const online = !!nodes.find(n => n.id === st.nodeId)?.online;
+  if (!st.paired) {
+    return (
+      <div className="pair-box">
+        <div><b>这台电脑</b>：连上之后，你的 AI 在这台电脑上运行，改你这里的代码，用你这里登录的 Claude / Codex。</div>
+        <div className="dir-row">
+          <input value={name} maxLength={60} onChange={e => setName(e.target.value)} aria-label="电脑名字" />
+          <button className="btn primary sm" disabled={connect.busy || !name.trim()} onClick={connect.run}>连上这台电脑</button>
+        </div>
+        {connect.error && <div className="error">{connect.error}</div>}
+      </div>
+    );
+  }
+  const text = online ? '在线' : st.state === 'refused' ? `连不上：${st.error ?? ''}` : st.state === 'connecting' ? '连接中…' : '离线';
+  return (
+    <div className="def-card this-computer">
+      <span className={`node-dot ${online ? 'on' : ''}`} />
+      <div className="def-info">
+        <b>{st.name}<small>这台电脑 · {text}</small></b>
+        <div className="def-sub">{st.allowedDirs?.length
+          ? <>放行的目录：{st.allowedDirs.map(d => (
+              <span key={d} className="allowed-dir">{d}<button className="link-btn" title="不再放行" onClick={async () => setSt(await desktop!.node.disallow(d))}>×</button></span>))}</>
+          : '还没放行目录。新建 AI 时用「浏览…」选目录，会自动放行。'}</div>
+      </div>
+      <div className="def-act"><button className="btn ghost sm danger" onClick={disconnect}>断开</button></div>
+    </div>
   );
 }

@@ -15,7 +15,7 @@ import { THEME_LAYOUT_VALUES, type ThemeChoice, type ThemeInfo, type ThemeManife
 // served: it may not load anything from elsewhere (no @import, no url() that
 // leaves the theme folder), so a theme cannot report what is on screen.
 
-export const BUILTIN_THEMES_DIR = fileURLToPath(new URL('../../web/themes', import.meta.url));
+export const BUILTIN_THEMES_DIR = process.env.AGENTCHAT_THEMES_DIR ?? fileURLToPath(new URL('../../web/themes', import.meta.url));
 
 export const THEME_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MAX_ZIP = 4 * 1024 * 1024;

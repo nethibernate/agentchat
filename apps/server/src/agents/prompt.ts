@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { PERMISSION_TIERS, type Decision, type Member, type Message, type OwnerPolicy, type PermissionTier, type Task } from '@agentchat/shared';
+import { COLLAB_PHASES, PERMISSION_TIERS, phaseName, type Decision, type GroupDocInfo, type Member, type Message, type OwnerPolicy, type PermissionTier, type Task } from '@agentchat/shared';
 
 const PERMISSION_LINE: Record<PermissionTier, string> = {
   readonly: '只能读文件和运行只读命令，不能修改文件。',
@@ -7,7 +7,7 @@ const PERMISSION_LINE: Record<PermissionTier, string> = {
   full: '命令直接放行；访问工作区以外的文件仍需批准。',
   bypass: '所有操作直接放行，包括工作区以外的文件；仍然只在你的工作副本里改代码。',
 };
-import { tag } from './group-tools.ts';
+import { confirmText, tag } from './group-tools.ts';
 
 // Stable instructions. Claude Code records the system prompt once per session,
 // so anything that can change (role, owner, dirs, task board) goes into each
@@ -98,7 +98,24 @@ export interface PromptContext {
   decisions?: Decision[];            // things decided (shown on a fresh start: older ones may be out of the history)
   canAsk?: boolean;                  // the member has ask_human this turn
   lark?: 'tool' | 'restart';         // lark_cli: the member has it / its Codex thread predates it
+  collab?: {                         // collaboration groups only
+    phase: number;
+    docs: GroupDocInfo[];
+    // memberId → whose AI it is, which computer, which folders and branches (said to the owner)
+    where: Map<string, string>;
+  };
 }
+
+// The collaboration flow (docs/collaboration.md §8.2), for the owner of a collaboration group.
+const collabOwnerDuties = (phase: number) => [
+  '这是协作群：成员是不同人的 AI，各自只改它主人电脑上的目录。按下面四个阶段推进，阶段由你用 ' + tag('set_goal') + ' 的 phase 切换：',
+  ...COLLAB_PHASES.map((p, i) => `${i + 1}. ${p.name}${i + 1 === phase ? '（当前）' : ''}——完成条件：${p.exit}`),
+  `- 需求澄清：把策划的需求整理进资料「需求.md」，有疑问用 ${tag('ask_human')} 问策划，请策划确认（资料面板里点「确认」）。`,
+  `- 方案对齐：让双方的 AI 把协议写进 protocol/、配置表结构写进 config/、方案写进「方案.md」（${tag('write_doc')}）；双方的人都确认后，用 ${tag('confirm_doc')} 记下，再进入实现。`,
+  '- 各自实现：按资料给每一方建任务（create_tasks 的 phase 写 3），files 写各自目录里的路径；实现中发现协议要改，先改资料、请人重新确认，再继续。',
+  '- 联调：把双方的联调结果和问题记在「联调.md」，请策划验收后 mark_done。',
+  '没确认的资料不算定稿：不要在资料确认前让成员按它实现。一个阶段没到完成条件就不要进入下一个阶段。',
+].join('\n');
 
 // How much chat history one turn carries. Messages that @ this member and
 // people's messages come in full (up to `full`); the rest are cut to `short`;
@@ -186,11 +203,19 @@ export function renderPrompt(c: PromptContext): string {
   // The duty the owner wrote for this group follows the definition's specialty.
   const roster = c.members.map(m => {
     const tags = [m.kind === 'agent' ? 'AI' : '人类', ...(m.id === c.ownerId ? ['群主'] : []), ...(m.def?.access === 'read' ? ['只读'] : [])];
-    return `- ${m.name}（${tags.join('，')}）${m.def?.description ? '：' + m.def.description : ''}${m.duty ? `【本群职责：${m.duty}】` : ''}${m.id === c.me.id ? ' ← 你' : ''}`;
+    const where = isOwner ? c.collab?.where.get(m.id) : undefined;
+    return `- ${m.name}（${tags.join('，')}）${m.def?.description ? '：' + m.def.description : ''}${m.duty ? `【本群职责：${m.duty}】` : ''}${where ? `【${where}】` : ''}${m.id === c.me.id ? ' ← 你' : ''}`;
   });
-  const board = c.tasks.length
-    ? c.tasks.map(t => `#${t.id} [${STATUS[t.status]}] ${t.title} → ${name(t.assigneeId)}（${t.mode === 'write' ? '写' : '只读'}）${t.files.length ? ' · 负责 ' + t.files.join('、') : ''}${t.note ? ' · ' + t.note : ''}`).join('\n')
-    : '暂无任务';
+  const taskLine = (t: Task) => `#${t.id} [${STATUS[t.status]}] ${t.title} → ${name(t.assigneeId)}（${t.mode === 'write' ? '写' : '只读'}）${t.files.length ? ' · 负责 ' + t.files.join('、') : ''}${t.note ? ' · ' + t.note : ''}`;
+  // A collaboration group's board, by phase (tasks without one first).
+  const phases = c.collab ? [0, ...COLLAB_PHASES.map((_, i) => i + 1)] : [];
+  const board = !c.tasks.length ? '暂无任务'
+    : !c.collab ? c.tasks.map(taskLine).join('\n')
+    : phases.flatMap(p => {
+      const list = c.tasks.filter(t => (t.phase ?? 0) === p);
+      return list.length ? [`〔${p ? '阶段 ' + phaseName(p) : '未分阶段'}〕`, ...list.map(taskLine)] : [];
+    }).join('\n');
+  const docLines = (c.collab?.docs ?? []).map(d => `- ${d.path}（v${d.rev}${confirmText(d)}）`);
   // The member's own open tasks, with what the owner wrote about them.
   const mine = c.tasks.filter(t => t.assigneeId === c.me.id && t.status !== 'done' && t.detail);
   const lines = historyLines(c, name, id => byId.get(id ?? '')?.kind === 'human');
@@ -198,6 +223,7 @@ export function renderPrompt(c: PromptContext): string {
     '【群信息】',
     `群名：${c.groupName}`,
     ...(c.goal ? [`群目标：${c.goal}`] : []),
+    ...(c.collab ? [`当前阶段：${c.collab.phase ? `${phaseName(c.collab.phase)}（完成条件：${COLLAB_PHASES[c.collab.phase - 1]!.exit}）` : '还没开始（群主用 set_goal 的 phase 进入阶段 1 需求澄清）'}`] : []),
     `你的角色：${isOwner ? '群主' : '成员'}`,
     `创建者：${c.creators.map(m => m.name).join('、') || '无'}`,
     `权限：${PERMISSION_TIERS[c.permission].label}——${PERMISSION_LINE[c.permission]}`,
@@ -206,6 +232,11 @@ export function renderPrompt(c: PromptContext): string {
     '任务看板：',
     board,
     '',
+    ...(c.collab ? [
+      `【共享资料】群里各方按同一份资料做。读用 ${tag('read_doc')}，改用 ${tag('write_doc')}（你的目录里有一份只读副本，不要在副本里改）。已确认的资料要改，先用 ${tag('ask_human')} 问过人。`,
+      ...(docLines.length ? docLines : ['（还没有资料）']),
+      '',
+    ] : []),
     ...(mine.length ? ['【你的任务】', ...mine.map(t => `#${t.id} ${t.title}：${t.detail}`), ''] : []),
     ...(c.fresh && c.decisions?.length ? ['【已定的事】（按时间先后）', ...c.decisions.map(d => `- ${d.text}（${d.by}）`), ''] : []),
     ...(c.updatedInstructions !== undefined ? [
@@ -244,6 +275,7 @@ export function renderPrompt(c: PromptContext): string {
     ] : []),
     '【你的职责】',
     isOwner ? ownerDuties(c.me.def?.access === 'read') : memberDuties(owner),
+    ...(isOwner && c.collab ? [collabOwnerDuties(c.collab.phase)] : []),
     ...(c.canAsk ? [ASK_LINE] : []),
     // Every turn: sessions keep the system prompt they started with (REPLY_FORMAT).
     '回复格式：结论先行，短段落或列表，一般不超过 15 行；表格每格一句话以内；不要输出 :codex-file-citation{…} 之类的标记。',

@@ -7,7 +7,7 @@ import { desktop } from './desktop.ts';
 
 export type { UserInfo } from '@agentchat/shared';
 
-export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents';
+export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents' | 'collab';
 // The side panel next to the chat: a turn's steps, a member's turns, or a merge's changes.
 export type SideView = ProcessView | DiffView;
 

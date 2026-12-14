@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Group, Member, Question } from '@agentchat/shared';
+import { COLLAB_PHASES, phaseName } from '@agentchat/shared';
 import { api } from './api.ts';
 import { getState } from './store.ts';
 import { Icon } from './Icon.tsx';
@@ -104,6 +105,46 @@ export function GoalSection({ g, part = 'both' }: { g: Group; part?: 'goal' | 'd
       </>}
     </div>
   );
+}
+
+// ---- the phases a collaboration group goes through ----
+
+// The four phases as steps; anyone in the group may move it on or back (the
+// owner AI usually does, with set_goal).
+export function PhaseSection({ g }: { g: Group }) {
+  const [busy, setBusy] = useState(false);
+  const go = async (phase: number) => {
+    setBusy(true);
+    try { await api('PATCH', `/api/groups/${g.id}`, { phase }); } catch (e) { alert((e as Error).message); } finally { setBusy(false); }
+  };
+  const cur = g.phase ?? 0;
+  const now = cur ? COLLAB_PHASES[cur - 1]! : null;
+  return (
+    <div className="phase-sec">
+      <ol className="phases">
+        {COLLAB_PHASES.map((p, i) => {
+          const n = i + 1;
+          return (
+            <li key={p.name} className={n < cur ? 'past' : n === cur ? 'on' : ''}>
+              <button disabled={busy || n === cur} title={`${n === cur ? '当前阶段' : `进入阶段 ${n}`}——完成条件：${p.exit}`}
+                onClick={() => confirm(`把本群${n < cur ? '退回' : '推进'}到阶段 ${phaseName(n)}？群里会有一条通知。`) && go(n)}>
+                <i>{n < cur ? <Icon name="check" /> : n}</i><span>{p.name}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="phase-exit">
+        {now ? <>完成条件：{now.exit}{cur < COLLAB_PHASES.length && <button className="link-btn" disabled={busy} onClick={() => go(cur + 1)}>进入下一阶段</button>}</>
+          : <>还没开始。群主会在弄清需求时进入阶段 1；也可以<button className="link-btn" disabled={busy} onClick={() => go(1)}>现在开始</button></>}
+      </div>
+    </div>
+  );
+}
+
+export function PhaseChip({ g }: { g: Group }) {
+  if (g.mode !== 'collab' || !g.phase) return null;
+  return <span className="phase-chip" title={`完成条件：${COLLAB_PHASES[g.phase - 1]!.exit}`}>阶段 {phaseName(g.phase)}</span>;
 }
 
 // ---- what an AI member is up to ----

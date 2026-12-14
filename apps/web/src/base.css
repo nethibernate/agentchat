@@ -1250,3 +1250,21 @@ textarea.doc-edit { width: 100%; font-family: var(--ac-mono, ui-monospace, monos
 .this-computer .def-sub { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 .allowed-dir { display: inline-flex; align-items: center; gap: 2px; padding: 0 6px; border-radius: 4px; background: var(--ac-bg-2, rgba(127,127,127,.12)); font-family: var(--ac-mono, monospace); font-size: 11.5px; word-break: break-all; }
 .allowed-dir .link-btn { padding: 0 2px; }
+
+/* ---- collaboration phases (M12e) ---- */
+.phase-sec { display: flex; flex-direction: column; gap: 8px; }
+.phases { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; counter-reset: none; }
+.phases li { position: relative; }
+.phases button { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px; border: 0; background: none; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; border-radius: 6px; }
+.phases button:hover:not(:disabled) { background: var(--hover, rgba(127,127,127,.08)); color: var(--text); }
+.phases button:disabled { cursor: default; }
+.phases i { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 50%; border: 1.5px solid var(--line, #ccc); font-style: normal; font-size: 11px; font-weight: 600; background: var(--bg); }
+.phases i svg { width: 12px; height: 12px; }
+.phases li:not(:last-child)::after { content: ''; position: absolute; top: 17px; left: calc(50% + 14px); right: calc(-50% + 14px); height: 1.5px; background: var(--line, #ccc); }
+.phases li.past i { border-color: var(--accent); color: var(--accent); }
+.phases li.past:not(:last-child)::after { background: var(--accent); }
+.phases li.on i { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); }
+.phases li.on span { color: var(--text); font-weight: 600; }
+.phase-exit { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.phase-exit .link-btn { margin-left: 6px; }
+.phase-chip { font-size: 11px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--accent); color: var(--accent); white-space: nowrap; margin-left: 6px; }

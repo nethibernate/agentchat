@@ -18,12 +18,15 @@ const cleanPath = (p: string) => p.trim().replace(/\\/g, '/').replace(/\/+/g, '/
 
 export function DocsPane({ g }: { g: Group }) {
   const [open, setOpen] = useState<string | 'new' | null>(null);
+  const [importing, setImporting] = useState(false);
+  const lark = useLark();
   const docs = g.docs ?? [];
   // Folders first by name, so protocol/* sits together.
   return (
     <div className="docs-pane">
       <div className="docs-bar">
         <button className="btn sm" onClick={() => setOpen('new')}><Icon name="plus" />新建资料</button>
+        {lark && <button className="btn sm ghost" title="用这台电脑上的 lark-cli 读一份飞书文档，存成资料" onClick={() => setImporting(true)}><Icon name="upload" />从飞书导入</button>}
         <small className="muted">AI 用 read_doc / write_doc 读写；每次修改留一个版本</small>
       </div>
       {!docs.length ? <div className="empty-note">还没有资料。把需求、协议、配置表结构写在这里，各方的 AI 都按同一份来做。</div> : (
@@ -43,7 +46,47 @@ export function DocsPane({ g }: { g: Group }) {
         </ul>
       )}
       {open && <DocModal g={g} path={open === 'new' ? null : open} onClose={() => setOpen(null)} onPath={setOpen} />}
+      {importing && <ImportModal g={g} onClose={() => setImporting(false)} onDone={p => { setImporting(false); setOpen(p); }} />}
     </div>
+  );
+}
+
+// Whether lark-cli is on the server's computer; asked once per page load.
+let larkCache: Promise<boolean> | null = null;
+function useLark() {
+  const [ok, setOk] = useState(false);
+  useEffect(() => {
+    larkCache ??= api<{ available: boolean }>('GET', '/api/lark').then(r => r.available).catch(() => false);
+    let live = true;
+    larkCache.then(v => live && setOk(v));
+    return () => { live = false; };
+  }, []);
+  return ok;
+}
+
+function ImportModal({ g, onClose, onDone }: { g: Group; onClose: () => void; onDone: (path: string) => void }) {
+  const [url, setUrl] = useState('');
+  const [path, setPath] = useState('');
+  const p = cleanPath(path);
+  const pathOk = !p || (DOC_PATH.test(p) && p.length <= DOC_LIMITS.path);
+  const urlOk = /^https:\/\/\S+$/i.test(url.trim());
+  const { busy, error, run } = useSubmit(async () => {
+    const r = await api<{ doc: GroupDoc; group: Group }>('POST', `/api/groups/${g.id}/doc/import`, { url: url.trim(), ...(p ? { path: p } : {}) });
+    upsert(r.group);
+    onDone(r.doc.path);
+  });
+  return (
+    <Modal title="从飞书导入" onClose={onClose}
+      sub="用这台电脑上登录过的 lark-cli 读取文档，存成一份资料（Markdown）。同一路径已有资料时，存成它的新版本。">
+      <div className="field"><label>飞书文档链接</label>
+        <input value={url} autoFocus placeholder="https://xxx.feishu.cn/docx/…" maxLength={2000} onChange={e => setUrl(e.target.value)} /></div>
+      <div className="field"><label>存成（可不填，用文档标题）</label>
+        <input value={path} placeholder="例如 需求.md" maxLength={DOC_LIMITS.path} onChange={e => setPath(e.target.value)} />
+        {!pathOk && <small className="error">用字母、数字、中文、空格、- _ . 和 /，不能有 ..</small>}</div>
+      {error && <div className="error">{error}</div>}
+      <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
+        <button className="btn primary" disabled={busy || !urlOk || !pathOk} onClick={run}>{busy ? '读取中…' : '导入'}</button></div>
+    </Modal>
   );
 }
 

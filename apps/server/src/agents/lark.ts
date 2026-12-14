@@ -79,19 +79,42 @@ export function larkTool(ctx: LarkContext, tag: (n: string) => string): GroupToo
       const command = larkCommandLine(args);
       const ok = await ctx.approve({ tool: process.platform === 'win32' ? 'PowerShell' : 'Bash', input: { command } });
       if (!ok.allow) throw new Error(ok.message || '这次 lark-cli 调用没有被批准。');
-      return new Promise<string>((resolve, reject) => {
-        execFile(cli.file, [...cli.prefix, ...args], {
-          cwd: ctx.cwd, env: agentEnv('command'), timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
-          windowsHide: true, encoding: 'utf8', signal: ctx.signal,
-        }, (err, stdout, stderr) => {
-          const out = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n');
-          const text = out.length > MAX_OUT ? out.slice(0, MAX_OUT) + `\n…（输出过长，已截断，共 ${out.length} 字）` : out;
-          if (!err) return resolve(text || '（没有输出）');
-          const code = (err as { code?: unknown }).code;
-          const why = (err as { killed?: boolean }).killed ? `超过 ${TIMEOUT_MS / 60_000} 分钟未结束，已停止` : `退出码 ${typeof code === 'number' ? code : String(code ?? '?')}`;
-          reject(new Error(`${why}\n${text}`.trim()));
-        });
-      });
+      const r = await runLark(cli, args, ctx.cwd, ctx.signal);
+      const text = [r.stdout, r.stderr].filter(Boolean).join('\n');
+      return (text.length > MAX_OUT ? text.slice(0, MAX_OUT) + `\n…（输出过长，已截断，共 ${text.length} 字）` : text) || '（没有输出）';
     },
   };
+}
+
+function runLark(cli: { file: string; prefix: string[] }, args: string[], cwd: string, signal?: AbortSignal, timeout = TIMEOUT_MS): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(cli.file, [...cli.prefix, ...args], {
+      cwd, env: agentEnv('command'), timeout, maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true, encoding: 'utf8', signal,
+    }, (err, stdout, stderr) => {
+      if (!err) return resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+      const out = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n').slice(0, MAX_OUT);
+      const code = (err as { code?: unknown }).code;
+      const why = (err as { killed?: boolean }).killed ? `超过 ${Math.round(timeout / 1000)} 秒未结束，已停止` : `退出码 ${typeof code === 'number' ? code : String(code ?? '?')}`;
+      reject(new Error(`${why}\n${out}`.trim()));
+    });
+  });
+}
+
+// A Feishu document as Markdown, read with the Hub user's Feishu login (a
+// person asked for it in the documents pane, so there is no approval step).
+export async function larkFetchDoc(url: string, cwd: string): Promise<{ title: string; body: string }> {
+  const cli = larkCli();
+  if (!cli) throw new Error('这台电脑上没有 lark-cli，读不了飞书文档。可以把内容复制过来，或者上传导出的文件');
+  const { stdout: out } = await runLark(cli, ['docs', '+fetch', '--as', 'user', '--doc', url, '--doc-format', 'markdown'], cwd, undefined, 2 * 60_000)
+    .catch((e: Error) => {
+      throw new Error(/token_missing|auth|授权|login/i.test(e.message)
+        ? `运行 AgentChat 的电脑还没有登录飞书（lark-cli auth login），或者没有这份文档的权限。\n${e.message}`
+        : `读取飞书文档失败：${e.message}`);
+    });
+  let data: { data?: { document?: { title?: unknown; content?: unknown } } };
+  try { data = JSON.parse(out); } catch { throw new Error(`lark-cli 返回的不是 JSON：${out.slice(0, 300)}`); }
+  const doc = data.data?.document;
+  if (typeof doc?.content !== 'string') throw new Error(`lark-cli 没有返回文档内容：${out.slice(0, 300)}`);
+  return { title: typeof doc.title === 'string' ? doc.title : '', body: doc.content };
 }

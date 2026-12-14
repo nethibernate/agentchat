@@ -396,6 +396,20 @@ export class AgentRunner {
   // A shared document got a new revision. A notice goes in the chat. When people
   // had confirmed an earlier revision, the AIs that read an older one are @-ed
   // and woken, so nobody keeps building on the old protocol.
+  // For a collaboration group's owner: whose AI each member is, the computer it
+  // runs on, and the folders (and branches) it works in.
+  private whereMembers(members: Member[]): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const m of members) {
+      if (m.kind !== 'agent' || !m.myAgentId) continue;
+      const owner = members.find(x => x.kind === 'human' && x.userId === m.agentOwnerId)?.name ?? '不在群里的人';
+      const computer = m.node ? `${m.node.name}${m.node.online ? '' : '，离线'}` : '服务器这台电脑';
+      const dirs = this.store.memberDirs(m.id).map(d => `${d.path}${d.mode === 'branch' && d.branch ? `（分支 ${d.branch}）` : ''}`);
+      out.set(m.id, `${owner} 的 AI · 在 ${computer} · ${dirs.length ? '目录 ' + dirs.join('、') : '没有指定目录'}`);
+    }
+    return out;
+  }
+
   docChanged(groupId: string, doc: GroupDoc, by: { name: string; memberId?: string; agent: boolean }, created: boolean): void {
     const stale = doc.confirmedRev ? this.store.staleReaders(groupId, doc.path).filter(id => id !== by.memberId) : [];
     const members = this.store.members(groupId);
@@ -904,6 +918,7 @@ export class AgentRunner {
           listening: isOwner ? listening : undefined,
           omitted,
           canReadFull, canAsk, goal: group.goal, decisions: group.decisions,
+          collab: group.mode === 'collab' ? { phase: group.phase, docs: group.docs, where: this.whereMembers(members) } : undefined,
           lark: !larkCli() ? undefined : kind !== 'codex' || codexRev(4) ? 'tool' : 'restart',
         }),
         systemAppend: systemAppend(agent.name, def?.snapshot, kind),

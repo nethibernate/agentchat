@@ -7,7 +7,7 @@ import type {
   AppNotification, Approval, AuditDecision, AuditEntry, Decision, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupState, Member, MemberDirPlan, Message, MessageMeta,
   MyAgent, MyAgentDir, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, Task, Workspace, WorkspaceDir, WorktreeInfo,
 } from '@agentchat/shared';
-import { AUTO_AVATARS, DOC_LIMITS, DOC_PATH, mentionsAll, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+import { AUTO_AVATARS, COLLAB_PHASES, DOC_LIMITS, DOC_PATH, mentionsAll, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 import type { WorktreeSave } from './agents/workspace.ts';
 
 export class HttpError extends Error {
@@ -415,7 +415,7 @@ export class Store {
 
   // Unread count is relative to the viewing user.
   getGroup(id: string, viewerId: string): Group {
-    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, owner_by, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
+    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, owner_by, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, phase, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
     if (!r) throw new HttpError(404, '群聊不存在');
     const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
     const me = this.db.prepare('SELECT id, last_read_id FROM members WHERE group_id = ? AND user_id = ?').get(id, viewerId) as Row | undefined;
@@ -427,7 +427,7 @@ export class Store {
     return {
       id: String(r.id), workspaceId: r.workspace_id == null ? null : String(r.workspace_id),
       mode: (r.mode as Group['mode']) ?? 'solo', featureBranch: String(r.feature_branch ?? ''),
-      name: String(r.name), goal: String(r.goal ?? ''), decisions: this.decisions(id),
+      name: String(r.name), goal: String(r.goal ?? ''), phase: Number(r.phase ?? 0), decisions: this.decisions(id),
       state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
       ownerId: (r.owner_member_id as string | null) ?? null, ownerBy: (r.owner_by as string | null) ?? null,
       members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id), docs: this.listDocs(id),
@@ -752,7 +752,7 @@ export class Store {
     return (this.db.prepare('SELECT * FROM tasks WHERE group_id = ? ORDER BY seq').all(groupId) as Row[]).map(r => ({
       id: Number(r.seq), title: String(r.title), assigneeId: (r.assignee_id as string | null) ?? null,
       mode: r.mode as Task['mode'], status: r.status as Task['status'], note: String(r.note),
-      detail: String(r.detail ?? ''), files: JSON.parse(String(r.files ?? '[]')) as string[], updatedAt: Number(r.updated_at),
+      detail: String(r.detail ?? ''), files: JSON.parse(String(r.files ?? '[]')) as string[], phase: Number(r.phase ?? 0), updatedAt: Number(r.updated_at),
     }));
   }
 
@@ -762,14 +762,16 @@ export class Store {
     return t;
   }
 
-  createTasks(groupId: string, tasks: { title: string; assigneeId: string | null; mode: Task['mode']; detail?: string; files?: string[] }[]): Task[] {
+  // A task without a phase of its own belongs to the phase the group is in.
+  createTasks(groupId: string, tasks: { title: string; assigneeId: string | null; mode: Task['mode']; detail?: string; files?: string[]; phase?: number }[]): Task[] {
     return tx(this.db, () => {
       let seq = Number((this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM tasks WHERE group_id = ?').get(groupId) as Row).n);
       const now = Date.now();
+      const current = this.getPhase(groupId);
       const ins = this.db.prepare(
-        'INSERT INTO tasks (group_id, seq, title, assignee_id, mode, detail, files, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO tasks (group_id, seq, title, assignee_id, mode, detail, files, phase, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       );
-      const created = tasks.map(t => { seq++; ins.run(groupId, seq, t.title, t.assigneeId, t.mode, t.detail ?? '', JSON.stringify(t.files ?? []), now, now); return seq; });
+      const created = tasks.map(t => { seq++; ins.run(groupId, seq, t.title, t.assigneeId, t.mode, t.detail ?? '', JSON.stringify(t.files ?? []), t.phase ?? current, now, now); return seq; });
       return this.listTasks(groupId).filter(t => created.includes(t.id));
     });
   }
@@ -805,6 +807,26 @@ export class Store {
       this.systemMessage(id, m, `${creator.name} 创建了群聊`);
     });
     return id;
+  }
+
+  // A solo group becomes a collaboration group: it leaves its workspace, and
+  // the AIs already in it keep working in the workspace's folders, merging
+  // into the main checkout as before ("follow"). New AIs come from people's
+  // own "My AI" lists. Returns the notice; the caller checks folder locks.
+  convertToCollab(groupId: string, featureBranch: string, actor: Member): Message {
+    const r = this.db.prepare('SELECT workspace_id, mode FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    if (!r) throw new HttpError(404, '群聊不存在');
+    if (r.mode === 'collab' || !r.workspace_id) throw new HttpError(400, '这个群已经是协作群');
+    const ws = this.getWorkspace(String(r.workspace_id));
+    return tx(this.db, () => {
+      for (const m of this.members(groupId)) {
+        if (m.kind !== 'agent' || this.memberDirs(m.id).length) continue;
+        this.writeMemberDirs(groupId, m.id, ws.dirs.map(d => ({ path: d.path, isGitRepo: d.isGitRepo, mode: 'follow', base: '', branch: '' })));
+      }
+      this.db.prepare("UPDATE groups SET mode = 'collab', workspace_id = NULL, feature_branch = ? WHERE id = ?").run(featureBranch.trim(), groupId);
+      return this.systemMessage(groupId, actor,
+        `${actor.name} 把本群转成了协作群：不再属于工作区「${ws.name}」。群里原有的 AI 继续改 ${ws.dirs.map(d => d.path).join('、') || '原来的目录'}，每轮结束合并回主目录；其他人可以把自己的 AI 拉进来`);
+    });
   }
 
   setFeatureBranch(groupId: string, branch: string, actor: Member): Message {
@@ -1069,6 +1091,19 @@ export class Store {
     if (prev === goal) return null;
     this.db.prepare('UPDATE groups SET goal = ? WHERE id = ?').run(goal, groupId);
     return this.systemNotice(groupId, goal ? `🎯 ${by} 把群目标改为：${goal}` : `🎯 ${by} 清空了群目标`);
+  }
+
+  getPhase(groupId: string): number {
+    return Number((this.db.prepare('SELECT phase FROM groups WHERE id = ?').get(groupId) as Row | undefined)?.phase ?? 0);
+  }
+
+  // Collaboration groups: the owner (or a person) moves the group to a phase.
+  setPhase(groupId: string, phase: number, by: string): Message | null {
+    if (!Number.isInteger(phase) || phase < 0 || phase > COLLAB_PHASES.length) throw new HttpError(400, `阶段是 1 到 ${COLLAB_PHASES.length}`);
+    if (this.getGroupMode(groupId) !== 'collab') throw new HttpError(400, '只有协作群分阶段');
+    if (this.getPhase(groupId) === phase) return null;
+    this.db.prepare('UPDATE groups SET phase = ? WHERE id = ?').run(phase, groupId);
+    return this.systemNotice(groupId, phase ? `🚩 ${by} 把本群推进到阶段 ${phaseName(phase)}` : `🚩 ${by} 清除了本群的阶段`);
   }
 
   recordDecision(groupId: string, text: string, by: string): Message {

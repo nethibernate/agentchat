@@ -341,6 +341,11 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (doc_id, member_id)
   );
   `,
+  // v22 → v23 (M12e): the phase a collaboration group is in, and each task's phase.
+  `
+  ALTER TABLE groups ADD COLUMN phase INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tasks ADD COLUMN phase INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export function openDb(file: string): DB {

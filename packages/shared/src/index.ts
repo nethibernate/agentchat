@@ -328,8 +328,19 @@ export interface Task {
   note: string;
   detail: string;         // what exactly to do (the owner writes it when splitting the work)
   files: string[];        // files or folders this task's assignee is responsible for
+  phase: number;          // collaboration groups: the phase it belongs to (1-4, see COLLAB_PHASES); 0 = none
   updatedAt: number;
 }
+
+// The phases a collaboration group goes through (docs/collaboration.md §8.2).
+// The owner moves the group on; each phase ends when people confirm its documents.
+export const COLLAB_PHASES = [
+  { name: '需求澄清', exit: '策划确认「需求.md」' },
+  { name: '方案对齐', exit: '协议、配置表结构被双方的人确认（protocol/、config/ 下的资料）' },
+  { name: '各自实现', exit: '双方的任务完成、本地测试通过' },
+  { name: '联调', exit: '策划验收，群主 mark_done' },
+] as const;
+export const phaseName = (n: number) => (n >= 1 && n <= COLLAB_PHASES.length ? `${n} ${COLLAB_PHASES[n - 1]!.name}` : '');
 
 export type OwnerPolicy = 'allow' | 'approve' | 'deny';
 
@@ -369,6 +380,7 @@ export interface Group {
   featureBranch: string;  // collab groups: the branch every AI's work collects on ('' = agentchat/<group>)
   name: string;
   goal: string;           // what the group is working towards ('' = not set)
+  phase: number;          // collaboration groups: the current phase (1-4); 0 = not started
   decisions: Decision[];  // the most recent ones, oldest first
   state: GroupState;
   ownerId: string | null; // the agent member acting as group owner

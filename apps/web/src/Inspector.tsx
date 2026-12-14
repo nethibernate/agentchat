@@ -3,7 +3,7 @@ import type { DefLibrary, Group, Member, Message, Task, WorktreeInfo } from '@ag
 import { DEF_SCOPE_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
-import { GoalSection, memberStatus } from './Collab.tsx';
+import { GoalSection, PhaseSection, memberStatus } from './Collab.tsx';
 import { DocsPane } from './Docs.tsx';
 import { liveStep } from './Process.tsx';
 import { DrawerList, itemsOf } from './Attention.tsx';
@@ -81,6 +81,7 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
 function Plan({ g }: { g: Group }) {
   return (
     <div className="plan-pane">
+      {g.mode === 'collab' && <section className="plan-phase"><h4 className="plan-h">阶段 <small>每个阶段在人确认资料后结束</small></h4><PhaseSection g={g} /></section>}
       <section className="plan-goal"><GoalSection g={g} part="goal" /></section>
       <section className="plan-tasks"><h4 className="plan-h">任务</h4><TaskBoard g={g} /></section>
       <section className="plan-decisions"><h4 className="plan-h">已定的事 <small>新加入或重新开始的 AI 会看到</small></h4><GoalSection g={g} part="decisions" /></section>
@@ -137,7 +138,7 @@ function TaskCard({ t, g }: { t: Task; g: Group }) {
         </button>
         <div className="t-who">
           {t.status === 'blocked' && waiting ? `等你批准 ${waiting.detail.split('\n')[0]!.slice(0, 40)}` : <>{TASK_TEXT[t.status]} · {who?.name ?? '未指定'}</>}
-          {t.mode === 'read' && ' · 只读'}{t.note && <> · {t.note}</>}
+          {t.mode === 'read' && ' · 只读'}{g.mode === 'collab' && t.phase > 0 && ` · 阶段 ${t.phase}`}{t.note && <> · {t.note}</>}
         </div>
         {(t.files ?? []).length > 0 && <div className="t-files" title="这个任务负责的文件或目录">{t.files.join('、')}</div>}
         {open && t.detail && <div className="t-detail">{t.detail}</div>}

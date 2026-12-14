@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, Group, Runtime, Workspace } from '@agentchat/shared';
-import { CAPTAIN_DEF, DEF_SCOPE_LABEL, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
+import { CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Avatar } from './parts.tsx';
@@ -95,6 +95,8 @@ export function GroupModal({ workspaceId, onClose }: { workspaceId: string | nul
   const collab = !workspaceId;
   const [name, setName] = useState('');
   const [branch, setBranch] = useState('');
+  const [requirement, setRequirement] = useState('');
+  const [starter, setStarter] = useState(true);
   const [permission, setPermission] = useState<PermissionTier>('default');
   // The owner from the start: a definition id, or null for none (the first AI added later becomes owner).
   const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
@@ -114,7 +116,7 @@ export function GroupModal({ workspaceId, onClose }: { workspaceId: string | nul
   }, [workspaceId]);
   const { busy, error, run } = useSubmit(async () => {
     let { group } = await api<{ group: Group }>('POST', '/api/groups', collab
-      ? { name, permission, ...(branch.trim() ? { featureBranch: branch.trim() } : {}) }
+      ? { name, permission, starterDocs: starter, requirement, ...(branch.trim() ? { featureBranch: branch.trim() } : {}) }
       : { workspaceId, name, permission, ...(owner ? { owner: { def: owner } } : {}) });
     if (collab && owner) {
       try { group = (await api<{ group: Group }>('POST', `/api/groups/${group.id}/owner`, { def: owner })).group; }
@@ -151,6 +153,11 @@ export function GroupModal({ workspaceId, onClose }: { workspaceId: string | nul
       {collab && <div className="field"><label>功能分支（可不填）</label>
         <input value={branch} placeholder="例如 feature/login-v2；不填用 agentchat/群号/group" maxLength={200} onChange={e => setBranch(e.target.value)} />
         <small className="muted">每个 AI 默认把改动合并到自己仓库里的这个分支，不动主目录当前的分支。</small></div>}
+      {collab && <div className="field"><label>需求（可不填，会写进资料 需求.md）</label>
+        <textarea rows={4} value={requirement} maxLength={DOC_LIMITS.body} placeholder="例如：登录支持手机号 + 验证码；客户端加输入框，服务器加发码和校验接口"
+          onChange={e => setRequirement(e.target.value)} />
+        <label className="check"><input type="checkbox" checked={starter} onChange={e => setStarter(e.target.checked)} />
+          建好资料骨架：需求、协议、配置表、联调记录。各方的 AI 按同一份资料对齐</label></div>}
       <div className="field"><label>{collab ? '群主（可以不设；之后任何成员都能设一个，一个群最多一个）' : '群主（可以不选；之后可在成员列表里更换）'}</label>
         {defs === null ? <div className="muted small">读取中…</div> : (
           <div className="agent-grid owner-pick">

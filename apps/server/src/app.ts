@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type MemberDirPlan, type Message, type User, type Workspace } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type MemberDirPlan, type Message, type User, type Workspace } from '@agentchat/shared';
 import { fileDiff, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -29,6 +29,8 @@ import { registerDefRoutes } from './defs-routes.ts';
 import { registerThemeRoutes } from './theme-routes.ts';
 import { ThemeLibrary } from './themes.ts';
 import { LocalHost } from './agents/local-host.ts';
+import { REQUIREMENT_DOC, starterDocs } from './agents/starter-docs.ts';
+import { larkCli, larkFetchDoc } from './agents/lark.ts';
 import { NodeRegistry, RemoteHost, RoutingHost } from './node/remote-host.ts';
 import { checkDirsOnNode, registerNodeRoutes } from './node/routes.ts';
 
@@ -575,10 +577,18 @@ export async function buildApp(opts: AppOptions) {
       featureBranch: z.string().trim().max(200).optional(),
       // The group's owner from the start, e.g. the built-in captain; none = the first AI added later.
       owner: z.object({ def: z.string(), effort: z.string().optional() }).optional(),
+      // Collaboration groups: start with the document skeleton, and the requirement if given.
+      starterDocs: z.boolean().default(true),
+      requirement: z.string().max(DOC_LIMITS.body).default(''),
     }).parse(req.body);
     const ownerPick = body.owner ? defPick(body.owner.def, body.workspaceId ? store.getWorkspace(body.workspaceId) : null, body.owner.effort) : null;
     const id = store.createGroup({ workspaceId: body.workspaceId, name: body.name, permission: body.permission, featureBranch: body.featureBranch }, user);
     const msgs = store.listMessages(id, null, 1);
+    if (!body.workspaceId && (body.starterDocs || body.requirement.trim())) {
+      const docs = body.starterDocs ? starterDocs(body.requirement) : [{ path: REQUIREMENT_DOC, body: body.requirement }];
+      for (const d of docs) store.writeDoc(id, d.path, d.body, body.starterDocs ? '骨架' : '建群时写的需求', user.name);
+      msgs.push(store.systemNotice(id, `📄 ${user.name} 建好了资料：${docs.map(d => d.path).join('、')}。${body.requirement.trim() ? '需求已经写进 需求.md，' : ''}各方按这几份资料对齐，确认后再实现`, []));
+    }
     if (ownerPick) msgs.push(...store.addAgents(id, [ownerPick], store.memberForUser(id, user.id)!));
     hub.groupChanged(id, msgs);
     return { group: store.getGroup(id, user.id) };
@@ -600,6 +610,7 @@ export async function buildApp(opts: AppOptions) {
       ownerCreate: policy.optional(),
       listen: z.boolean().optional(),
       goal: z.string().trim().max(1000).optional(),   // any member may set it
+      phase: z.number().int().min(0).max(COLLAB_PHASES.length).optional(),   // collaboration groups; any member, like the goal
     }).parse(req.body);
     const creatorOnly = ['ownerId', 'budgetUsd', 'turnBudgetUsd', 'permission', 'ownerInvite', 'ownerCreate', 'listen'] as const;
     if (creatorOnly.some(k => body[k] !== undefined) && user.role !== 'owner') {
@@ -608,6 +619,7 @@ export async function buildApp(opts: AppOptions) {
     const msgs = [];
     if (body.name !== undefined) msgs.push(store.renameGroup(id, body.name, actor));
     if (body.goal !== undefined) { const n = store.setGoal(id, body.goal, actor.name); if (n) msgs.push(n); }
+    if (body.phase !== undefined) { const n = store.setPhase(id, body.phase, actor.name); if (n) msgs.push(n); }
     if (body.ownerId !== undefined) msgs.push(store.setOwner(id, body.ownerId, actor));
     if (body.budgetUsd !== undefined) { msgs.push(store.setBudget(id, body.budgetUsd, actor)); runner.budgetChanged(id); }
     if (body.turnBudgetUsd !== undefined) store.setTurnBudget(id, body.turnBudgetUsd);
@@ -859,6 +871,49 @@ export async function buildApp(opts: AppOptions) {
     const me = requireMember(id, user);
     const { path, body, note } = z.object({ path: z.string().min(1).max(400), body: z.string().max(DOC_LIMITS.body), note: z.string().max(300).default('') }).parse(req.body);
     const r = store.writeDoc(id, path, body, note, me.name);
+    if (r.changed) runner.docChanged(id, r.doc, { name: me.name, agent: false }, r.created);
+    return { doc: r.doc, group: store.getGroup(id, user.id) };
+  });
+
+  // A solo group becomes a collaboration group (creators only: it changes who may bring AIs in).
+  app.post('/api/groups/:id/collab', async req => {
+    const user = requireOwner(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const actor = requireMember(id, user);
+    const body = z.object({ featureBranch: z.string().trim().max(200).default(''), starterDocs: z.boolean().default(true) }).parse(req.body ?? {});
+    const group = store.getGroup(id, user.id);
+    if (group.mode === 'collab') throw new HttpError(400, '这个群已经是协作群');
+    if (group.members.some(m => m.state === 'busy')) throw new HttpError(409, '有 AI 正在工作，等它们这一轮结束再转');
+    for (const d of store.getWorkspace(group.workspaceId!).dirs) {
+      const holder = store.followHolder(d.path, id);
+      if (holder) throw new HttpError(409, `${d.path} 正被群「${holder.groupName}」直接修改。先让那个群改用自己的分支，再转协作群。`);
+    }
+    const msgs = [store.convertToCollab(id, body.featureBranch, actor)];
+    if (body.starterDocs && !store.listDocs(id).length) {
+      const docs = starterDocs('');
+      for (const d of docs) store.writeDoc(id, d.path, d.body, '骨架', user.name);
+      msgs.push(store.systemNotice(id, `📄 ${user.name} 建好了资料：${docs.map(d => d.path).join('、')}。各方按这几份资料对齐，确认后再实现`, []));
+    }
+    hub.groupChanged(id, msgs);
+    return { group: store.getGroup(id, user.id) };
+  });
+
+  // A Feishu document, read on this computer with lark-cli, saved as a group document.
+  app.get('/api/lark', async req => { requireUser(req); return { available: !!larkCli() }; });
+  app.post('/api/groups/:id/doc/import', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const me = requireMember(id, user);
+    const { url, path } = z.object({
+      url: z.string().trim().url().max(2000).refine(u => /^https:\/\//i.test(u), '只支持 https 链接'),
+      path: z.string().trim().max(400).optional(),
+    }).parse(req.body);
+    let got: { title: string; body: string };
+    try { got = await larkFetchDoc(url, homedir()); } catch (e) { throw new HttpError(502, (e as Error).message); }
+    if (got.body.length > DOC_LIMITS.body) throw new HttpError(400, `这份飞书文档有 ${got.body.length} 字，超过了 ${DOC_LIMITS.body} 字的上限`);
+    const fromTitle = got.title.replace(/[^\p{L}\p{N} _.\-]+/gu, ' ').trim().slice(0, 80);
+    const target = path || (fromTitle ? `${fromTitle}.md` : REQUIREMENT_DOC);
+    const r = store.writeDoc(id, target, got.body, `从飞书导入 ${url}`, me.name);
     if (r.changed) runner.docChanged(id, r.doc, { name: me.name, agent: false }, r.created);
     return { doc: r.doc, group: store.getGroup(id, user.id) };
   });

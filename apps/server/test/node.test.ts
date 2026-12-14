@@ -102,7 +102,11 @@ test('my AI on my computer: folders are checked there and its turns run there', 
   await h.idle(g.id);
   assert.equal(nodeFake.turns.length, 1, 'the turn ran on the node');
   assert.equal(h.fake.turns.length, 0, 'not on the Hub');
-  assert.deepEqual(nodeFake.turns[0]!.cwds, [dir]);
+  // Its folder, plus the read-only copy of the group's documents on that computer.
+  const [own, docs, ...rest] = nodeFake.turns[0]!.cwds;
+  assert.equal(own, dir);
+  assert.ok(docs?.includes('group-docs') && !docs.startsWith(h.srv.dir), `documents copied on the node: ${docs}`);
+  assert.deepEqual(rest, []);
   const last = (await h.messages(g.id)).filter(m => m.senderId === member.id).at(-1);
   assert.equal(last.body, 'done on the laptop');
 

@@ -3,7 +3,7 @@ import { MAX_AGENT_ROUNDS, PERMISSION_TIERS, type Group, type Member, type Messa
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { liveStep } from './Process.tsx';
-import { memberStatus } from './Collab.tsx';
+import { PhaseChip, memberStatus } from './Collab.tsx';
 import { ApprovalCard, PinBar, itemsOf } from './Attention.tsx';
 import { Avatar, Mosaic, deleteGroup, stopAgent, useOutside, working } from './parts.tsx';
 import { Icon } from './Icon.tsx';
@@ -129,6 +129,7 @@ export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode 
           <div className="menu">
             <button onClick={() => { setOpen(false); actions.openModal('permissions'); }}><Icon name="shield" />群权限与操作记录</button>
             {isOwner && <button onClick={() => { setOpen(false); actions.openModal('budget'); }}><Icon name="coins" />预算</button>}
+            {isOwner && g.mode !== 'collab' && <button onClick={() => { setOpen(false); actions.openModal('collab'); }}><Icon name="users" />转成协作群…</button>}
             {isOwner && <button className="danger" onClick={() => { setOpen(false); deleteGroup(g); }}><Icon name="trash" />删除群聊</button>}
           </div>
         )}
@@ -160,7 +161,7 @@ function TitleHeader({ g, messages }: { g: Group; messages: Message[] | undefine
   return (
     <header className="group-head head-title">
       <div className="head-row">
-        <TitleEditor group={g} /><StatePill g={g} />
+        <TitleEditor group={g} /><StatePill g={g} /><PhaseChip g={g} />
         <span className="head-right"><Faces g={g} /><HeaderActions g={g} /></span>
       </div>
       <Goal g={g} />
@@ -210,7 +211,7 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
       <div className="band-top">
         <Mosaic g={g} />
         <div className="band-title">
-          <div className="band-name"><TitleEditor group={g} /><StatePill g={g} /></div>
+          <div className="band-name"><TitleEditor group={g} /><StatePill g={g} /><PhaseChip g={g} /></div>
           <Goal g={g} />
         </div>
         <div className="band-stats"><Meters g={g} variant="stats" /><PermissionButton g={g} /><HeaderActions g={g} /></div>
@@ -276,7 +277,7 @@ function ImHeader({ g, messages, onDrawer }: { g: Group; messages: Message[] | u
       <div className="head-row">
         <Mosaic g={g} />
         <div className="im-title">
-          <div className="im-name"><TitleEditor group={g} /><StatePill g={g} /></div>
+          <div className="im-name"><TitleEditor group={g} /><StatePill g={g} /><PhaseChip g={g} /></div>
           <small>{g.members.length} 位成员 · {agents} 个 AI{owner ? ` · 群主 ${owner.name}` : ''}</small>
         </div>
         <HeaderActions g={g} />

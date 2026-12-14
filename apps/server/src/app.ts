@@ -589,7 +589,13 @@ export async function buildApp(opts: AppOptions) {
       for (const d of docs) store.writeDoc(id, d.path, d.body, body.starterDocs ? '骨架' : '建群时写的需求', user.name);
       msgs.push(store.systemNotice(id, `📄 ${user.name} 建好了资料：${docs.map(d => d.path).join('、')}。${body.requirement.trim() ? '需求已经写进 需求.md，' : ''}各方按这几份资料对齐，确认后再实现`, []));
     }
-    if (ownerPick) msgs.push(...store.addAgents(id, [ownerPick], store.memberForUser(id, user.id)!));
+    if (ownerPick) {
+      const me = store.memberForUser(id, user.id)!;
+      msgs.push(...store.addAgents(id, [ownerPick], me));
+      // A collaboration group names no owner by itself; this one was asked for.
+      const picked = store.members(id).find(m => m.kind === 'agent');
+      if (!store.owner(id) && picked) msgs.push(store.setOwner(id, picked.id, me, user.id));
+    }
     hub.groupChanged(id, msgs);
     return { group: store.getGroup(id, user.id) };
   });

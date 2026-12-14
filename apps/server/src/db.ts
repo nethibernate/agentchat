@@ -346,6 +346,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE groups ADD COLUMN phase INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE tasks ADD COLUMN phase INTEGER NOT NULL DEFAULT 0;
   `,
+  // v23 → v24: the folders a group's worktree checks out (git sparse-checkout); '[]' = all.
+  `
+  ALTER TABLE member_dirs ADD COLUMN sparse TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 export function openDb(file: string): DB {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { DefLibrary, Group, Member, Message, Task, WorktreeInfo } from '@agentchat/shared';
+import type { DefLibrary, Group, Member, Message, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import { DEF_SCOPE_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
@@ -287,17 +287,53 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
 
 const WT_TEXT: Record<WorktreeInfo['state'], string> = { clean: '已同步', pending: '有未合并改动', conflict: '冲突待解决', blocked: '合并受阻' };
 
+export const fmtBytes = (b: number) =>
+  b < 1024 ? `${b} B` : b < 1024 ** 2 ? `${(b / 1024).toFixed(0)} KB` : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${(b / 1024 ** 3).toFixed(2)} GB`;
+
 function Worktrees({ g }: { g: Group }) {
+  const me = useStore(s => s.me)!;
+  const [usage, setUsage] = useState<WorktreeUsage[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  // Measure again whenever the set of worktrees or their merges change.
+  const key = g.worktrees.map(w => `${w.memberId}${w.repo}${w.lastMergeSha ?? ''}${w.state}`).join('|');
+  useEffect(() => {
+    api<{ usage: WorktreeUsage[] }>('GET', `/api/groups/${g.id}/worktrees/usage`).then(r => setUsage(r.usage)).catch(() => setUsage([]));
+  }, [g.id, key]);
+  const size = (w: WorktreeInfo) => usage?.find(u => u.memberId === w.memberId && u.repo === w.repo)?.bytes;
+  const mayClean = (w: WorktreeInfo) => me.role === 'owner' || g.members.find(m => m.id === w.memberId)?.agentOwnerId === me.id;
+  const mine = g.worktrees.filter(w => mayClean(w) && (size(w) ?? 0) > 0);
+  const total = (usage ?? []).reduce((s, u) => s + (u.bytes ?? 0), 0);
+  const allDone = g.tasks.length > 0 && g.tasks.every(t => t.status === 'done');
+  const clean = async (memberIds?: string[]) => {
+    if (!confirm('清理后这些工作副本的文件夹会删掉，空间就释放了。\n没提交的改动会先提交到 AI 自己的分支上；分支上有没合并的改动就保留分支，下一轮重新检出。')) return;
+    setBusy(true);
+    try {
+      const r = await api<{ results: WorktreeRemoval[] }>('POST', `/api/groups/${g.id}/worktrees/clean`, memberIds ? { memberIds } : {});
+      const left = r.results.filter(x => !x.removed);
+      if (left.length) alert(`有 ${left.length} 个没清理：\n${[...new Set(left.map(x => x.note))].join('\n')}`);
+      setUsage(null);
+      api<{ usage: WorktreeUsage[] }>('GET', `/api/groups/${g.id}/worktrees/usage`).then(u => setUsage(u.usage)).catch(() => {});
+    } catch (e) { alert((e as Error).message); } finally { setBusy(false); }
+  };
   return (
     <>
+      <div className={`wt-bar ${allDone && total ? 'hint' : ''}`}>
+        <span>{usage === null ? '正在计算占用…' : total ? `共占 ${fmtBytes(total)}` : '没有占用空间'}
+          {allDone && total > 0 && <small>任务都完成了，可以清理工作副本释放空间</small>}</span>
+        {mine.length > 0 && <button className="btn sm" disabled={busy} onClick={() => clean(me.role === 'owner' ? undefined : [...new Set(mine.map(w => w.memberId))])}>
+          {busy ? '清理中…' : me.role === 'owner' ? '全部清理' : '清理我的 AI 的'}</button>}
+      </div>
       <ul className="worktrees">
         {g.worktrees.map(w => {
           const m = g.members.find(x => x.id === w.memberId);
           const busy = m?.state === 'busy';
+          const b = size(w);
           return (
             <li key={w.memberId + w.repo} className={`wt ${busy ? 'busy' : w.state}`} title={`${w.path}\n分支 ${w.branch}`}>
               <div className="wt-top">{m && <Avatar m={m} size="sm" />}<b>{repoName(w.repo)}</b>
-                <span className={`wt-st ${busy ? 'busy' : w.state}`}>{busy ? '工作中' : WT_TEXT[w.state]}</span></div>
+                {b === null ? <small className="wt-size" title="那台电脑不在线，量不到">—</small> : b ? <small className="wt-size">{fmtBytes(b)}</small> : null}
+                <span className={`wt-st ${busy ? 'busy' : w.state}`}>{busy ? '工作中' : WT_TEXT[w.state]}</span>
+                {!!b && mayClean(w) && !busy && <button className="link-btn" title="删掉这个工作副本，释放空间" onClick={() => clean([w.memberId])}>清理</button>}</div>
               <div className="wt-br"><Icon name="branch" />{w.branch}</div>
               {w.note && <div className={`wt-note ${w.state}`}>{w.note}</div>}
               {w.lastMergeSha && <div className="wt-br">上次合并 {w.lastMergeSha.slice(0, 7)} · {w.lastMergeFiles} 个文件 · {ago(w.lastMergeAt!)}</div>}

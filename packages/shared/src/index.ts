@@ -146,6 +146,10 @@ export type DirMode = 'branch' | 'follow';
 export interface MyAgentDir {
   path: string;
   isGitRepo: boolean;
+  // git sparse-checkout: a group's worktree of this repository checks out
+  // only these folders (relative, '/'-separated) plus the files at the top.
+  // Empty or missing = everything. The main checkout is never changed.
+  sparse?: string[];
 }
 
 export interface MyAgent {
@@ -423,6 +427,17 @@ export interface WorktreeInfo {
   lastMergeSha: string | null;
   lastMergeAt: number | null;
   lastMergeFiles: number;
+}
+
+// Disk a worktree takes on its computer. null: not measured (that computer is offline).
+export interface WorktreeUsage { memberId: string; repo: string; bytes: number | null }
+
+// What became of one worktree when it was cleaned up. `saved`: uncommitted
+// changes were committed onto its branch first. `branchKept`: the branch holds
+// commits that were never merged, so it stays. `note`: why it was not removed.
+export interface WorktreeRemoval {
+  memberId: string; repo: string; branch: string;
+  removed: boolean; branchKept: boolean; saved: boolean; note?: string;
 }
 
 export interface ToolCall {

@@ -1,6 +1,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
@@ -118,6 +119,43 @@ test('my AI on my computer: folders are checked there and its turns run there', 
   assert.equal(nodeFake.turns.length, 1);
   const sys = (await h.messages(g.id)).filter(m => m.kind === 'system').map(m => m.body as string);
   assert.ok(sys.some(b => b.includes('不在线')), sys.join('\n'));
+});
+
+test('worktrees on my computer: measured and cleaned there; offline, they stay', async () => {
+  const node = await connectNode();
+  const dir = folder();
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(dir, 'README.md'), '# c\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'init');
+  allowed = [dir];
+  const saved = await h.owner.req('POST', '/api/my-agents', { name: '分支客户端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote-wt' + n, featureBranch: 'feat/login' })).data.group;
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'branch' }] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'a.txt'), 'a'); return reply('ok'); };
+  await h.say(g.id, '@分支客户端 写');
+  await h.idle(g.id);
+  const wt = (await h.group(g.id)).worktrees[0];
+  assert.ok(wt && existsSync(wt.path) && wt.path.startsWith(nodeHome), `worktree on the node: ${wt?.path}`);
+
+  const usage = (await h.owner.req('GET', `/api/groups/${g.id}/worktrees/usage`)).data.usage;
+  assert.ok(usage[0].bytes > 0);
+  const cleaned = (await h.owner.req('POST', `/api/groups/${g.id}/worktrees/clean`, {})).data.results;
+  assert.deepEqual(cleaned.map((x: any) => x.removed), [true]);
+  assert.equal(existsSync(wt.path), false, 'removed on that computer');
+
+  // Made again by the next turn; then the computer goes offline.
+  await h.say(g.id, '@分支客户端 再写');
+  await h.idle(g.id);
+  node.ws.close();
+  await h.until(async () => !(await h.owner.req('GET', '/api/nodes')).data.nodes.find((x: any) => x.id === node.nodeId).online);
+  assert.equal((await h.owner.req('GET', `/api/groups/${g.id}/worktrees/usage`)).data.usage[0].bytes, null);
+  const off = (await h.owner.req('POST', `/api/groups/${g.id}/worktrees/clean`, {})).data.results;
+  assert.equal(off[0].removed, false);
+  assert.match(off[0].note, /不在线/);
+  assert.equal((await h.group(g.id)).worktrees.length, 1, 'its record stays');
 });
 
 test('a turn pointed at a folder the computer did not allow is refused there', async () => {

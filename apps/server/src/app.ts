@@ -6,11 +6,11 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type MemberDirPlan, type Message, type User, type Workspace } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type Member, type MemberDirPlan, type Message, type MyAgentDir, type User, type Workspace } from '@agentchat/shared';
 import { fileDiff, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
-import { HttpError, Store } from './store.ts';
+import { checkDir, HttpError, Store } from './store.ts';
 import { Hub } from './hub.ts';
 import type { AgentAdapter } from './agents/adapter.ts';
 import { ClaudeCodeAdapter } from './agents/claude-code.ts';
@@ -40,6 +40,14 @@ const name = z.string().trim().regex(NAME_RULE, '名称 1–32 个字符，不�
 const password = z.string().min(8, '密码至少 8 位').max(200);
 const groupName = z.string().trim().min(1).max(60);
 const tier = z.enum(['readonly', 'default', 'full', 'bypass']);
+// Folders inside a repository, for git sparse-checkout: relative, '/'-separated,
+// no '..', no glob characters. "Assets\\Scripts/" is kept as "Assets/Scripts".
+const sparsePaths = z.array(z.string().trim().transform(s => s.replace(/\\/g, '/').replace(/^\.\/|\/+$/g, '')).pipe(
+  z.string().min(1, '目录不能为空').max(300)
+    .refine(s => !/^\/|^[A-Za-z]:/.test(s), '只检出的目录要写成仓库里的相对路径，例如 Assets/Scripts')
+    .refine(s => !s.split('/').some(p => p === '..' || p === '.' || p === '' || p === '.git'), '目录里不能有 .. 或 .git')
+    .refine(s => !/[*?[\]!#\n\r]/.test(s), '目录名里不能有 * ? [ ] ! #'),
+)).max(50).transform(a => [...new Set(a)]);
 const DIFF_MAX_CHARS = 1_000_000;   // one file's diff sent to the browser at most
 
 export interface AppOptions {
@@ -414,7 +422,11 @@ export async function buildApp(opts: AppOptions) {
   const myAgentBody = z.object({
     name,
     defId: z.string().regex(ID_RULE, '定义 id 只能用字母、数字、中文、- _ .'),
-    dirs: z.array(z.string().trim().min(1).max(4096)).min(1),
+    // A folder path, or a path with the folders its group worktrees check out.
+    dirs: z.array(z.union([
+      z.string().trim().min(1).max(4096),
+      z.object({ path: z.string().trim().min(1).max(4096), sparse: sparsePaths }),
+    ])).min(1),
     ceiling: tier.default('default'),
     shareDiff: z.boolean().default(false),
     groupBudgetUsd: z.number().min(0).max(10_000).default(5),   // 0 = only the group budget limits it
@@ -422,8 +434,19 @@ export async function buildApp(opts: AppOptions) {
     nodeId: z.string().nullable().default(null),   // runs on one of my computers; null = on the Hub's
   });
   // Folders of an AI on one of my computers are checked there, not here.
-  const myAgentInput = async (userId: string, body: z.infer<typeof myAgentBody>) =>
-    body.nodeId ? { ...body, dirs: await checkDirsOnNode(nodes, store, userId, body.nodeId, body.dirs) } : body;
+  const myAgentInput = async (userId: string, body: z.infer<typeof myAgentBody>) => {
+    const want = body.dirs.map(d => (typeof d === 'string' ? { path: d, sparse: [] } : d));
+    const checked = body.nodeId
+      ? await checkDirsOnNode(nodes, store, userId, body.nodeId, want.map(d => d.path))
+      : want.map(d => checkDir(d.path));
+    const dirs: MyAgentDir[] = checked.map((c, i) => {
+      const sparse = want[i]!.sparse;
+      if (!sparse.length) return { path: c.path, isGitRepo: c.isGitRepo };
+      if (!c.isGitRepo) throw new HttpError(400, `${c.path} 不是 git 仓库，不能只检出部分目录`);
+      return { path: c.path, isGitRepo: true, sparse };
+    });
+    return { ...body, dirs };
+  };
 
   app.post('/api/my-agents', async req => {
     const user = requireUser(req);
@@ -461,6 +484,7 @@ export async function buildApp(opts: AppOptions) {
         mode: z.enum(['branch', 'follow']).optional(),
         base: z.string().trim().max(200).optional(),
         branch: z.string().trim().max(200).optional(),
+        sparse: sparsePaths.optional(),   // this group only; default: what the AI's folder says
       })).optional(),
       effort: z.string().optional(),
     }).parse(req.body);
@@ -476,9 +500,10 @@ export async function buildApp(opts: AppOptions) {
       if (mode === 'follow') {
         const holder = store.followHolder(d.path, id);
         if (holder) throw new HttpError(409, `${d.path} 正被群「${holder.groupName}」直接修改。同一时间只能有一个群用主目录，请改用本群分支。`);
-        return { ...d, mode, base: '', branch: '' };
+        // The main checkout is the person's own: it is never made sparse.
+        return { ...d, mode, base: '', branch: '', sparse: [] };
       }
-      return { ...d, mode, base: want?.base ?? '', branch: want?.branch || fallbackBranch };
+      return { ...d, mode, base: want?.base ?? '', branch: want?.branch || fallbackBranch, sparse: want?.sparse ?? d.sparse ?? [] };
     });
     // The role is looked up the way its turns will: the AI's own folders, then its owner's personal roles.
     const ownWs: Workspace = { id: `agent-${agent.id}`, name: group.name, createdAt: 0, dirs: agent.dirs.map(x => ({ path: x.path, isGitRepo: x.isGitRepo })) };
@@ -952,6 +977,31 @@ export async function buildApp(opts: AppOptions) {
     const n = store.systemNotice(id, `${me.name} 删除了资料 ${doc.path}`, []);
     hub.groupChanged(id, [n]);
     return { group: store.getGroup(id, user.id) };
+  });
+
+  // ---- worktrees: disk they take, and freeing it ----
+  app.get('/api/groups/:id/worktrees/usage', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    requireMember(id, user);
+    return { usage: await runner.treeUsage(id) };
+  });
+
+  // The creator cleans anyone's; others only their own AIs'. Uncommitted
+  // changes are committed onto the member's branch before its folder goes.
+  app.post('/api/groups/:id/worktrees/clean', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const { memberIds } = z.object({ memberIds: z.array(z.string()).max(200).optional() }).parse(req.body ?? {});
+    requireMember(id, user);
+    const mine = (m: Member) => user.role === 'owner' || m.agentOwnerId === user.id;
+    const agents = store.members(id).filter(m => m.kind === 'agent' && (!memberIds || memberIds.includes(m.id)));
+    const allowed = agents.filter(mine).map(m => m.id);
+    if (memberIds && allowed.length < agents.length) throw new HttpError(403, '只能清理你自己的 AI 的工作副本');
+    if (!allowed.length) return { results: [] };
+    const results = await runner.cleanTrees(id, allowed, user.name);
+    hub.groupChanged(id);
+    return { results };
   });
 
   // ---- messages ----

@@ -352,7 +352,7 @@ export class Store {
   memberDirs(memberId: string): MemberDirPlan[] {
     return (this.db.prepare('SELECT * FROM member_dirs WHERE member_id = ? ORDER BY position').all(memberId) as Row[]).map(r => ({
       path: String(r.path), isGitRepo: Number(r.is_git_repo) === 1, mode: r.mode as MemberDirPlan['mode'],
-      base: String(r.base ?? ''), branch: String(r.branch ?? ''),
+      base: String(r.base ?? ''), branch: String(r.branch ?? ''), sparse: JSON.parse(String(r.sparse ?? '[]')) as string[],
     }));
   }
 
@@ -363,8 +363,8 @@ export class Store {
   // No transaction of its own: addAgents already runs inside one.
   private writeMemberDirs(groupId: string, memberId: string, dirs: MemberDirPlan[]): void {
     this.db.prepare('DELETE FROM member_dirs WHERE member_id = ?').run(memberId);
-    const ins = this.db.prepare('INSERT INTO member_dirs (member_id, group_id, position, path, is_git_repo, mode, base, branch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-    dirs.forEach((d, i) => ins.run(memberId, groupId, i, d.path, d.isGitRepo ? 1 : 0, d.mode, d.base, d.branch));
+    const ins = this.db.prepare('INSERT INTO member_dirs (member_id, group_id, position, path, is_git_repo, mode, base, branch, sparse) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    dirs.forEach((d, i) => ins.run(memberId, groupId, i, d.path, d.isGitRepo ? 1 : 0, d.mode, d.base, d.branch, JSON.stringify(d.sparse ?? [])));
   }
 
   // Which other group already writes this folder by following the main checkout.
@@ -491,6 +491,12 @@ export class Store {
     const r = this.db.prepare(`SELECT COALESCE(SUM(json_extract(meta, '$.costUsd')), 0) AS s FROM messages WHERE group_id = ?`).get(groupId) as Row;
     const u = this.db.prepare('SELECT unlisted_spent_usd AS s FROM groups WHERE id = ?').get(groupId) as Row | undefined;
     return Number(r.s) + Number(u?.s ?? 0);
+  }
+
+  // What one member's replies in its group have cost (a personal AI's cap counts this).
+  memberSpent(memberId: string): number {
+    const r = this.db.prepare(`SELECT COALESCE(SUM(json_extract(meta, '$.costUsd')), 0) AS s FROM messages WHERE sender_id = ?`).get(memberId) as Row;
+    return Number(r.s);
   }
 
   // Spend that no message shows: listening triage, and owner replies that passed.
@@ -724,6 +730,10 @@ export class Store {
   getWorktree(memberId: string, repo: string): (WorktreeInfo & { conflictFiles: string[] }) | null {
     const r = this.db.prepare('SELECT * FROM worktrees WHERE member_id = ? AND repo = ?').get(memberId, repo) as Row | undefined;
     return r ? { ...toWorktree(r), conflictFiles: JSON.parse(String(r.conflict_files)) as string[] } : null;
+  }
+
+  deleteWorktree(memberId: string, repo: string): void {
+    this.db.prepare('DELETE FROM worktrees WHERE member_id = ? AND repo = ?').run(memberId, repo);
   }
 
   // Insert or update; fields not given keep their stored value.

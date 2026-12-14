@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs';
+import { lstat, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { agentEnv } from '../agents/env.ts';
@@ -69,7 +70,8 @@ export type MergeTarget = { kind: 'main' } | { kind: 'branch'; branch: string };
 export const mergeTargetName = (t: MergeTarget) => (t.kind === 'main' ? 'main' : t.branch);
 export const targetFromName = (name: string): MergeTarget => (name && name !== 'main' ? { kind: 'branch', branch: name } : { kind: 'main' });
 
-export interface Tree { repo: string; path: string; branch: string; target: MergeTarget }
+// sparse: folders the worktree checks out (cone mode), set when it is created; empty = all.
+export interface Tree { repo: string; path: string; branch: string; target: MergeTarget; sparse?: string[] }
 
 // The commit of a branch, or null when it does not exist.
 export async function branchTip(repo: string, branch: string): Promise<string | null> {
@@ -103,8 +105,21 @@ export async function ensureWorktree(t: Tree): Promise<{ ok: true } | { ok: fals
   // worktrees start from it, so everyone in the group works on the same code.
   const base = t.target.kind === 'branch' ? (await ensureBranch(t.repo, t.target.branch, repoHead)) ?? repoHead : repoHead;
   const hasBranch = (await git(t.repo, ['rev-parse', '--verify', '-q', `refs/heads/${t.branch}`])).code === 0;
-  const r = await git(t.repo, hasBranch ? ['worktree', 'add', t.path, t.branch] : ['worktree', 'add', '-b', t.branch, t.path, base]);
+  // A sparse worktree is added without files, told which folders to keep,
+  // then checked out: a large repository (a Unity project, say) is never
+  // written out in full. The setting lives in this worktree only.
+  const sparse = t.sparse ?? [];
+  const add = ['worktree', 'add', ...(sparse.length ? ['--no-checkout'] : [])];
+  const r = await git(t.repo, hasBranch ? [...add, t.path, t.branch] : [...add, '-b', t.branch, t.path, base]);
   if (r.code !== 0) return { ok: false, reason: r.stderr.trim().split('\n').pop() ?? 'git worktree add 失败' };
+  if (sparse.length) {
+    const set = await git(t.path, ['sparse-checkout', 'set', '--cone', '--', ...sparse]);
+    const co = set.code === 0 ? await git(t.path, ['checkout', '-q', t.branch]) : set;
+    if (co.code !== 0) {
+      await git(t.repo, ['worktree', 'remove', '--force', t.path]);
+      return { ok: false, reason: `只检出部分目录失败：${co.stderr.trim().split('\n').pop() ?? ''}` };
+    }
+  }
   const nm = join(t.repo, 'node_modules');
   if (existsSync(nm) && !existsSync(join(t.path, 'node_modules'))) {
     try { symlinkSync(nm, join(t.path, 'node_modules'), 'junction'); } catch { /* tests may need npm install */ }
@@ -112,9 +127,49 @@ export async function ensureWorktree(t: Tree): Promise<{ ok: true } | { ok: fals
   return { ok: true };
 }
 
-// The group is gone: remove the worktree (uncommitted changes go with it) and
-// its branch if everything on it was merged. Returns whether the branch was kept.
-export async function removeWorktree(repo: string, path: string, branch: string): Promise<{ removed: boolean; branchKept: boolean }> {
+// Before a worktree is deleted: commit what was never committed onto its own
+// branch, so the branch keeps it. A merge left half done is abandoned first
+// (the AI's own work was committed before that merge began). Returns whether
+// something was saved.
+export async function saveUncommitted(path: string, author: { name: string; email: string }): Promise<boolean> {
+  if (!existsSync(path)) return false;
+  if (await merging(path)) await git(path, ['merge', '--abort']);
+  if (!(await dirtyFiles(path)).length) return false;
+  await addAll(path);
+  return (await git(path, ['commit', '-q', '--no-verify', '-m', '清理工作副本前保存的未提交改动'], author)).code === 0;
+}
+
+// Stage everything. In a sparse worktree plain `add -A` skips files outside
+// the checked-out folders, so a file the AI wrote there would be left
+// behind; --sparse stages it too.
+async function addAll(path: string) {
+  const sparse = (await git(path, ['config', '--get', '--bool', 'core.sparseCheckout'])).stdout.trim() === 'true';
+  await git(path, ['add', '-A', ...(sparse ? ['--sparse'] : [])]);
+}
+
+// Bytes a worktree takes on disk: the checkout only (the objects live in the
+// main repository and are shared). Links are not followed, so the
+// node_modules link to the main checkout counts for nothing.
+export async function dirSize(path: string): Promise<number> {
+  let total = 0;
+  const walk = async (dir: string): Promise<void> => {
+    let entries: import('node:fs').Dirent[];
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = join(dir, e.name);
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) await walk(p);
+      else if (e.isFile()) { try { total += (await lstat(p)).size; } catch { /* gone meanwhile */ } }
+    }
+  };
+  await walk(path);
+  return total;
+}
+
+// Remove the worktree and its branch if everything on it was merged.
+// Uncommitted changes are committed onto the branch first, which then keeps them.
+export async function removeWorktree(repo: string, path: string, branch: string): Promise<{ removed: boolean; branchKept: boolean; saved: boolean }> {
+  const saved = await saveUncommitted(path, { name: 'AgentChat', email: 'agentchat@agentchat.local' }).catch(() => false);
   // The node_modules link points at the main checkout's own folder: unlink it
   // first so nothing can follow it while the worktree is deleted.
   const nm = join(path, 'node_modules');
@@ -124,7 +179,7 @@ export async function removeWorktree(repo: string, path: string, branch: string)
   await git(repo, ['worktree', 'prune']);
   const exists = (await git(repo, ['rev-parse', '--verify', '-q', `refs/heads/${branch}`])).code === 0;
   const branchKept = exists && (await git(repo, ['branch', '-d', branch])).code !== 0;
-  return { removed, branchKept };
+  return { removed, branchKept, saved };
 }
 
 // A worktree made under an earlier root: move it, work in progress included.
@@ -207,7 +262,7 @@ export function commitAndMerge(t: Tree, author: { name: string; email: string },
       if (left.length) return { kind: 'unresolved', files: left };
     }
     if ((await dirtyFiles(t.path)).length || (await merging(t.path))) {
-      await git(t.path, ['add', '-A']);
+      await addAll(t.path);
       const c = await git(t.path, ['commit', '-q', '--no-verify', '-m', message], author);
       if (c.code !== 0 && !/nothing to commit/.test(c.stdout + c.stderr)) return { kind: 'blocked', reason: (c.stderr || c.stdout).trim().slice(0, 300) };
     }

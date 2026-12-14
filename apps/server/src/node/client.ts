@@ -180,6 +180,8 @@ export class NodeAgent {
         }
       })
       .handle('compact.abort', (p: { memberId: string }) => { this.compacts.get(p.memberId)?.abort(); })
-      .handle('group.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => this.host.removeGroup(p.groupId, p.trees ?? []));
+      .handle('group.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => this.host.removeGroup(p.groupId, p.trees ?? []))
+      .handle('trees.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => this.host.removeTrees(p.groupId, p.trees ?? []))
+      .handle('trees.measure', (p: { trees: WorktreeInfo[] }) => this.host.measure(p.trees ?? []));
   }
 }

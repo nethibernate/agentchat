@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import type { GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
+import type { GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, CompactResult } from './adapter.ts';
 import { summarizeTool } from './adapter.ts';
 import { runtimeKind } from './catalog.ts';
@@ -147,6 +147,14 @@ export class LocalHost implements AgentHost {
   removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
     try { rmSync(join(this.dataDir, 'group-docs', groupId), { recursive: true, force: true }); } catch { /* in use: harmless leftovers */ }
     return this.workspaces.removeAll(groupId, trees);
+  }
+
+  removeTrees(groupId: string, trees: WorktreeInfo[]): Promise<WorktreeRemoval[]> {
+    return this.workspaces.removeTrees(groupId, trees);
+  }
+
+  measure(trees: WorktreeInfo[]): Promise<WorktreeUsage[]> {
+    return this.workspaces.measure(trees);
   }
 
   // The group's documents as files under the data folder: written when their

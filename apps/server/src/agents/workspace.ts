@@ -1,10 +1,10 @@
 import { existsSync, readdirSync, rmdirSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
-import type { Group, Member, Workspace, WorktreeInfo } from '@agentchat/shared';
+import type { Group, Member, Workspace, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { ApprovalRequest } from './adapter.ts';
 import type { TurnDirSpec } from './host.ts';
 import {
-  commitAndMerge, dirtyFiles, ensureWorktree, gitAvailable, mergeTargetName, moveWorktree, removeWorktree, syncToTarget, treeFor,
+  commitAndMerge, dirSize, dirtyFiles, ensureWorktree, gitAvailable, mergeTargetName, moveWorktree, removeWorktree, syncToTarget, treeFor,
   type MergeOutcome, type Tree,
 } from '../git/worktree.ts';
 
@@ -72,6 +72,7 @@ export class AgentWorkspaces {
         // A collaboration group collects its work on its own branch; a solo
         // group (and a "follow" folder) merges into the main checkout.
         t.target = dir.mode === 'branch' && dir.branch ? { kind: 'branch', branch: dir.branch } : { kind: 'main' };
+        if (t.target.kind === 'branch' && dir.sparse?.length) t.sparse = dir.sparse;
         const prev = this.store.getWorktree(me.id, t.repo);
         // Made under an earlier root: move it here, or keep using it where it is.
         if (prev && prev.path !== t.path && existsSync(join(prev.path, '.git')) && !existsSync(join(t.path, '.git'))
@@ -84,7 +85,8 @@ export class AgentWorkspaces {
           this.store.saveWorktree({ memberId: me.id, groupId: group.id, repo: t.repo, path: t.path, branch: t.branch, mergeTarget: mergeTargetName(t.target) });
           d.trees.push(t);
           const into = t.target.kind === 'branch' ? `合并到本群分支 ${t.target.branch}` : '合并回主目录';
-          d.lines.push(`${t.repo}（git 仓库）→ 你的工作副本：${t.path}（分支 ${t.branch}；本轮结束${into}）`);
+          const only = t.sparse?.length ? `；只检出了 ${t.sparse.join('、')} 和仓库根目录下的文件，其余目录不在这里，也不要新建` : '';
+          d.lines.push(`${t.repo}（git 仓库）→ 你的工作副本：${t.path}（分支 ${t.branch}；本轮结束${into}${only}）`);
           if (conflictFiles.length) d.conflicts.push({ repo: t.repo, path: t.path, files: conflictFiles });
           continue;
         }
@@ -155,16 +157,28 @@ export class AgentWorkspaces {
   // The group is being deleted: remove its worktrees. Returns the branches kept
   // because they hold commits that were never merged.
   async removeAll(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
-    const kept: string[] = [];
+    return keptBranches(await this.removeTrees(groupId, trees));
+  }
+
+  // Remove these worktrees (the group stays). Uncommitted changes are saved
+  // onto each branch first; a branch with unmerged commits is kept.
+  async removeTrees(groupId: string, trees: WorktreeInfo[]): Promise<WorktreeRemoval[]> {
+    const out: WorktreeRemoval[] = [];
     for (const t of trees) {
-      const r = await removeWorktree(t.repo, t.path, t.branch).catch(() => ({ removed: false, branchKept: true }));
-      if (r.branchKept || !r.removed) kept.push(`${repoName(t.repo)}：${t.branch}`);
+      const r = await removeWorktree(t.repo, t.path, t.branch).catch(e => ({ removed: false, branchKept: true, saved: false, note: String((e as Error).message) }));
+      out.push({ memberId: t.memberId, repo: t.repo, branch: t.branch, ...r, ...(r.removed ? {} : { note: ('note' in r && r.note) || '删除失败（文件可能被占用）' }) });
     }
     // Empty folders left under the root (one per member, one per group).
     const dir = join(this.root, groupId.slice(0, 8));
     for (const d of existsSync(dir) ? readdirSync(dir) : []) { try { rmdirSync(join(dir, d)); } catch { /* not empty */ } }
     try { rmdirSync(dir); } catch { /* not empty or gone */ }
-    return kept;
+    return out;
+  }
+
+  async measure(trees: WorktreeInfo[]): Promise<WorktreeUsage[]> {
+    const out: WorktreeUsage[] = [];
+    for (const t of trees) out.push({ memberId: t.memberId, repo: t.repo, bytes: existsSync(t.path) ? await dirSize(t.path) : 0 });
+    return out;
   }
 
   // After a successful turn: commit and merge every worktree.
@@ -210,3 +224,7 @@ export class AgentWorkspaces {
 }
 
 export const repoName = (p: string) => basename(p);
+
+// The branches a cleanup left behind, as the delete-group reply lists them.
+export const keptBranches = (rs: WorktreeRemoval[]) =>
+  rs.filter(r => r.branchKept || !r.removed).map(r => `${repoName(r.repo)}：${r.branch}${r.note ? `（${r.note}）` : ''}`);

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { Member, Runtime, WorktreeInfo } from '@agentchat/shared';
+import type { Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
 import { runtimeKind } from '../agents/catalog.ts';
 import type { AgentHost, CompactSpec, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, TurnDirInfo } from '../agents/host.ts';
@@ -244,6 +244,38 @@ export class RemoteHost implements AgentHost {
     }
     return kept;
   }
+
+  private byNode(trees: WorktreeInfo[]): Map<string, WorktreeInfo[]> {
+    const m = new Map<string, WorktreeInfo[]>();
+    for (const t of trees) {
+      const id = this.store.nodeOfMember(t.memberId);
+      if (id) m.set(id, [...(m.get(id) ?? []), t]);
+    }
+    return m;
+  }
+
+  // An offline computer keeps its worktrees: they are cleaned once it is back.
+  async removeTrees(groupId: string, trees: WorktreeInfo[]): Promise<WorktreeRemoval[]> {
+    const out: WorktreeRemoval[] = [];
+    for (const [id, list] of this.byNode(trees)) {
+      const c = this.nodes.get(id);
+      const left = (note: string) => list.map(t => ({ memberId: t.memberId, repo: t.repo, branch: t.branch, removed: false, branchKept: true, saved: false, note }));
+      if (!c) { out.push(...left(`${this.store.nodeById(id)?.name ?? '那台电脑'}不在线`)); continue; }
+      out.push(...await c.peer.request<WorktreeRemoval[]>('trees.remove', { groupId, trees: list })
+        .catch(e => left(String((e as Error).message))));
+    }
+    return out;
+  }
+
+  async measure(trees: WorktreeInfo[]): Promise<WorktreeUsage[]> {
+    const out: WorktreeUsage[] = [];
+    for (const [id, list] of this.byNode(trees)) {
+      const c = this.nodes.get(id);
+      const unknown = list.map(t => ({ memberId: t.memberId, repo: t.repo, bytes: null }));
+      out.push(...(c ? await c.peer.request<WorktreeUsage[]>('trees.measure', { trees: list }).catch(() => unknown) : unknown));
+    }
+    return out;
+  }
 }
 
 // Each member to where it runs: this computer, or its owner's.
@@ -263,6 +295,21 @@ export class RoutingHost implements AgentHost {
     const remote = trees.filter(t => this.store.nodeOfMember(t.memberId));
     const local = trees.filter(t => !remote.includes(t));
     return [...await this.local.removeGroup(groupId, local), ...(remote.length ? await this.remote.removeGroup(groupId, remote) : [])];
+  }
+
+  private split(trees: WorktreeInfo[]) {
+    const remote = trees.filter(t => this.store.nodeOfMember(t.memberId));
+    return { remote, local: trees.filter(t => !remote.includes(t)) };
+  }
+
+  async removeTrees(groupId: string, trees: WorktreeInfo[]): Promise<WorktreeRemoval[]> {
+    const { local, remote } = this.split(trees);
+    return [...(local.length ? await this.local.removeTrees(groupId, local) : []), ...(remote.length ? await this.remote.removeTrees(groupId, remote) : [])];
+  }
+
+  async measure(trees: WorktreeInfo[]): Promise<WorktreeUsage[]> {
+    const { local, remote } = this.split(trees);
+    return [...(local.length ? await this.local.measure(local) : []), ...(remote.length ? await this.remote.measure(remote) : [])];
   }
 }
 

@@ -1,7 +1,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { reply, type Script } from '../src/agents/fake.ts';
 import type { TurnRequest } from '../src/agents/adapter.ts';
@@ -154,4 +154,77 @@ test('a personal AI cannot join a single-person group, and the same AI joins a g
 
   const solo = (await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'solo' + n })).data.group;
   assert.equal((await bringIn(solo.id, agent.id, [])).status, 400);
+});
+
+test('a folder set to check out only some paths gets a sparse worktree; the main checkout stays whole', async () => {
+  const repoDir = repo();
+  for (const f of ['Assets/Scripts/a.cs', 'Assets/Art/big.png', 'Library/cache.bin', 'Config/game.json']) {
+    mkdirSync(join(repoDir, f, '..'), { recursive: true });
+    writeFileSync(join(repoDir, f), f);
+  }
+  git(repoDir, 'add', '-A');
+  git(repoDir, 'commit', '-q', '-m', 'unity');
+
+  const bad = await h.owner.req('POST', '/api/my-agents', { name: '坏路径', defId: 'client-dev', dirs: [{ path: repoDir, sparse: ['../x'] }] });
+  assert.equal(bad.status, 400);
+  const r = await h.owner.req('POST', '/api/my-agents', {
+    name: 'UnityAI', defId: 'client-dev', dirs: [{ path: repoDir, sparse: ['Assets\\Scripts/', 'Config'] }],
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(r.data.agent.dirs[0].sparse, ['Assets/Scripts', 'Config']);
+
+  const g = await collabGroup();
+  const joined = await bringIn(g.id, r.data.agent.id, [{ path: repoDir, mode: 'branch', branch: 'feature/sparse' }]);
+  assert.equal(joined.status, 200, JSON.stringify(joined.data));
+  let cwd = '';
+  let prompt = '';
+  script = req => {
+    cwd = req.cwds[0]!;
+    prompt = req.systemAppend + '\n' + req.prompt;
+    writeFileSync(join(cwd, 'Assets', 'Scripts', 'b.cs'), 'new');
+    // Told not to, it still writes outside the folders: that work is kept too.
+    mkdirSync(join(cwd, 'Library'));
+    writeFileSync(join(cwd, 'Library', 'stray.txt'), 'stray');
+    return reply('写好了');
+  };
+  await h.say(g.id, '@UnityAI 加个脚本');
+  await h.idle(g.id);
+
+  assert.ok(existsSync(join(cwd, 'Assets', 'Scripts', 'a.cs')));
+  assert.ok(existsSync(join(cwd, 'Config', 'game.json')));
+  assert.ok(existsSync(join(cwd, 'README.md')), 'files at the top are always there');
+  assert.equal(existsSync(join(cwd, 'Library', 'cache.bin')), false);
+  assert.equal(existsSync(join(cwd, 'Assets', 'Art')), false);
+  assert.match(prompt, /只检出了 Assets\/Scripts、Config/);
+  // The work is merged as usual, and the branch still has every file.
+  assert.equal(git(repoDir, 'show', 'feature/sparse:Assets/Scripts/b.cs'), 'new');
+  assert.equal(git(repoDir, 'show', 'feature/sparse:Library/stray.txt'), 'stray');
+  assert.equal(git(repoDir, 'show', 'feature/sparse:Library/cache.bin'), 'Library/cache.bin');
+  assert.ok(existsSync(join(repoDir, 'Library', 'cache.bin')), 'the main checkout is not sparse');
+  assert.equal(git(repoDir, 'status', '--porcelain'), '');
+});
+
+test('the cap its owner set counts everything the AI spent in the group, not just one turn', async () => {
+  const repoDir = repo();
+  const g = await collabGroup();
+  // Each fake reply costs $0.01: two turns fit under $0.015, the third does not.
+  const r = await h.owner.req('POST', '/api/my-agents', { name: '省钱AI', defId: 'client-dev', dirs: [repoDir], groupBudgetUsd: 0.015 });
+  const agent = r.data.agent;
+  assert.equal((await bringIn(g.id, agent.id, [{ path: repoDir, mode: 'branch', branch: 'feature/cap' }])).status, 200);
+  const budgets: number[] = [];
+  script = req => { budgets.push(req.budgetUsd ?? Infinity); return reply('ok'); };
+  for (const i of [1, 2, 3]) {
+    await h.say(g.id, `@省钱AI 第${i}次`);
+    await h.idle(g.id);
+  }
+  assert.equal(budgets.length, 2, 'the third turn does not start');
+  assert.ok(Math.abs(budgets[1]! - 0.005) < 1e-9, `the second turn gets what is left, got ${budgets[1]}`);
+  const notes = (await sys(g.id)).filter(b => b.includes('达到它的主人设的上限'));
+  assert.equal(notes.length, 1);
+
+  // Raising the cap lets it go on.
+  assert.equal((await h.owner.req('PUT', `/api/my-agents/${agent.id}`, { name: '省钱AI', defId: 'client-dev', dirs: [repoDir], groupBudgetUsd: 1 })).status, 200);
+  await h.say(g.id, '@省钱AI 继续');
+  await h.idle(g.id);
+  assert.equal(budgets.length, 3);
 });

@@ -62,7 +62,7 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
                 <div className="def-sub">{(() => {
                   const n = a.nodeId ? nodes.find(x => x.id === a.nodeId) : null;
                   return a.nodeId ? <span className={n?.online ? '' : 'c-err'}>{n ? `${n.name}${n.online ? '' : '（离线）'}` : '电脑已移除'} · </span> : null;
-                })()}{a.dirs.map(d => `${repoName(d.path)}${d.isGitRepo ? '' : '（非 git）'}`).join('、')}</div>
+                })()}{a.dirs.map(d => `${repoName(d.path)}${d.isGitRepo ? '' : '（非 git）'}${d.sparse?.length ? `（只检出 ${d.sparse.join('、')}）` : ''}`).join('、')}</div>
                 <div className="def-desc">权限上限：{PERMISSION_TIERS[a.ceiling].label} · diff {a.shareDiff ? '上传' : '不上传（只报文件名和行数）'}{a.groupBudgetUsd ? ` · 每群最多 $${a.groupBudgetUsd}` : ''}</div>
                 {a.instances.length > 0 && <div className="muted small">在群：{a.instances.map(i => i.name).join('、')}</div>}
               </div>
@@ -120,7 +120,10 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
 }) {
   const [name, setName] = useState(agent?.name ?? '');
   const [defId, setDefId] = useState(agent?.defId ?? roles.find(r => r.scope === 'personal')?.id ?? roles[0]?.id ?? '');
-  const [dirs, setDirs] = useState<string[]>(agent?.dirs.map(d => d.path) ?? ['']);
+  // sparse is typed as one line: "Assets/Scripts, Config".
+  const [dirs, setDirs] = useState<{ path: string; sparse: string }[]>(
+    agent?.dirs.map(d => ({ path: d.path, sparse: (d.sparse ?? []).join(', ') })) ?? [{ path: '', sparse: '' }]);
+  const setDir = (i: number, p: Partial<{ path: string; sparse: string }>) => setDirs(dirs.map((x, j) => (j === i ? { ...x, ...p } : x)));
   const [ceiling, setCeiling] = useState<PermissionTier>(agent?.ceiling ?? 'default');
   const [shareDiff, setShareDiff] = useState(agent?.shareDiff ?? false);
   const [budget, setBudget] = useState(String(agent?.groupBudgetUsd ?? 5));
@@ -132,7 +135,11 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
   useEffect(() => { if (!agent && here?.nodeId) setNodeId(id => id ?? here.nodeId!); }, [agent, here?.nodeId]);
   const onHere = !!nodeId && nodeId === here?.nodeId;
   const { busy, error, run } = useSubmit(async () => {
-    const body = { name, defId, dirs: dirs.map(d => d.trim()).filter(Boolean), ceiling, shareDiff, groupBudgetUsd: Number(budget) || 0, nodeId };
+    const list = dirs.filter(d => d.path.trim()).map(d => {
+      const sparse = d.sparse.split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean);
+      return sparse.length ? { path: d.path.trim(), sparse } : d.path.trim();
+    });
+    const body = { name, defId, dirs: list, ceiling, shareDiff, groupBudgetUsd: Number(budget) || 0, nodeId };
     await api(agent ? 'PUT' : 'POST', agent ? `/api/my-agents/${agent.id}` : '/api/my-agents', body);
     onSaved();
   });
@@ -163,13 +170,18 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
           : '在下面「我的电脑」里连上自己的电脑后，AI 就能改你本机的代码、用你本机登录的 Claude/Codex。'}</small></div>
       <div className="field"><label>工作目录（{nodeId ? '那台电脑' : '这台电脑'}上的绝对路径，至少一个）</label>
         {dirs.map((d, i) => (
-          <div className="dir-row" key={i}>
-            <input value={d} placeholder="D:\game\client" onChange={e => setDirs(dirs.map((x, j) => (j === i ? e.target.value : x)))} />
-            {desktop && <button className="btn ghost" title="选择文件夹" onClick={async () => { const p = await desktop!.pickFolder(d || undefined, onHere ? nodeId! : undefined); if (p) setDirs(dirs.map((x, j) => (j === i ? p : x))); }}>浏览…</button>}
-            {dirs.length > 1 && <button className="btn ghost" aria-label="移除" onClick={() => setDirs(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>}
+          <div className="dir-entry" key={i}>
+            <div className="dir-row">
+              <input value={d.path} placeholder="D:\game\client" aria-label="目录" onChange={e => setDir(i, { path: e.target.value })} />
+              {desktop && <button className="btn ghost" title="选择文件夹" onClick={async () => { const p = await desktop!.pickFolder(d.path || undefined, onHere ? nodeId! : undefined); if (p) setDir(i, { path: p }); }}>浏览…</button>}
+              {dirs.length > 1 && <button className="btn ghost" aria-label="移除" onClick={() => setDirs(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>}
+            </div>
+            <input className="sparse-in" value={d.sparse} placeholder="只检出这些目录（可选，git 仓库）：例如 Assets/Scripts, Config"
+              aria-label="只检出这些目录" onChange={e => setDir(i, { sparse: e.target.value })} />
           </div>
         ))}
-        <button className="btn ghost" onClick={() => setDirs([...dirs, ''])}>＋ 添加目录</button></div>
+        <button className="btn ghost" onClick={() => setDirs([...dirs, { path: '', sparse: '' }])}>＋ 添加目录</button>
+        <small className="muted">只检出：大仓库（比如 Unity 工程）在群分支的工作副本里只放这些目录和仓库根目录下的文件，省空间、检出快；你的主目录不变。拉进群时定下，之后修改对新拉进的群生效。</small></div>
       <div className="field"><label>权限上限（群里设得再宽，也不会超过这里）</label>
         <div className="seg">{TIERS.map(t => (
           <button key={t} className={ceiling === t ? 'on' : ''} onClick={() => setCeiling(t)}>{PERMISSION_TIERS[t].label}</button>
@@ -181,7 +193,7 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
         <input type="number" min={0} step={1} value={budget} onChange={e => setBudget(e.target.value)} /></div>
       {error && <div className="error">{error}</div>}
       <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={busy || !name.trim() || !defId || !dirs.some(d => d.trim())} onClick={run}>保存</button></div>
+        <button className="btn primary" disabled={busy || !name.trim() || !defId || !dirs.some(d => d.path.trim())} onClick={run}>保存</button></div>
     </Modal>
   );
 }

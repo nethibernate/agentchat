@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type GroupDoc, type Member, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace, type WorktreeRemoval, type WorktreeUsage } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -101,6 +101,7 @@ export class AgentRunner {
   private unclaimed = new Map<string, { timer: NodeJS.Timeout; names: Set<string> }>(); // groupId →
   private failures = new Map<string, number>();   // memberId → consecutive failed turns
   private budgetNoticed = new Set<string>();      // groupIds told they hit the budget
+  private capNoticed = new Set<string>();         // personal-AI members told they hit their owner's cap
   private reminded = new Map<string, number>();   // groupId → message id already reminded about
   private watchdog: NodeJS.Timeout;
 
@@ -110,6 +111,7 @@ export class AgentRunner {
   private listenTimers = new Map<string, { timer: NodeJS.Timeout; fromId: number }>(); // groupId → debounce
   private judging = new Map<string, AbortController>(); // groupId → triage call in flight
   private listening = new Map<string, string>();        // owner memberId → why its next turn is a listen-in
+  private cleaning = new Set<string>();                 // members whose worktrees are being removed: turns wait
   private closing = new Set<string>();                  // members of a group being deleted: start nothing new
   private limited = new Map<string, Limited>();         // runtime → out of usage (an account limit, not a group budget)
   private compacting = new Map<string, AbortController>(); // memberId → compaction in progress
@@ -216,6 +218,7 @@ export class AgentRunner {
       this.store.setRounds(gid, 0);
       if (this.store.storedState(gid) === 'done') this.store.setStoredState(gid, 'idle');
       this.budgetNoticed.delete(gid);
+      for (const m of members) this.capNoticed.delete(m.id);
       this.cancelUnclaimed(gid);
       const owner = this.store.owner(gid);
       // With two or more people, a message that @s nobody may be meant for the
@@ -378,7 +381,7 @@ export class AgentRunner {
   wake(memberId: string, listen = false): void {
     if (this.closing.has(memberId)) return;
     if (!listen) this.listening.delete(memberId);
-    if (this.running.has(memberId) || this.starting.has(memberId)) {
+    if (this.running.has(memberId) || this.starting.has(memberId) || this.cleaning.has(memberId)) {
       // People see that it will get to this after its current turn.
       if (!this.queued.has(memberId)) {
         this.queued.add(memberId);
@@ -488,6 +491,49 @@ export class AgentRunner {
       if (id === wokenAnyway) continue;
       try { this.wake(id); } catch { /* left the group meanwhile */ }
     }
+  }
+
+  // Disk each worktree of the group takes (null: its computer is offline).
+  treeUsage(groupId: string): Promise<WorktreeUsage[]> {
+    return this.host.measure(this.store.listWorktrees(groupId));
+  }
+
+  // Free the disk a group's worktrees take; the group stays. Only members not
+  // in a turn are cleaned, and none starts one meanwhile. Uncommitted changes
+  // are committed onto the member's branch first; a branch with unmerged
+  // commits stays (its record says so) and the member's next turn checks it
+  // out again. `memberIds`: limit to these members (default: everyone).
+  async cleanTrees(groupId: string, memberIds?: string[], by?: string): Promise<WorktreeRemoval[]> {
+    const all = this.store.listWorktrees(groupId).filter(t => !memberIds || memberIds.includes(t.memberId));
+    const busy = (id: string) => this.running.has(id) || this.starting.has(id) || this.closing.has(id) || this.cleaning.has(id);
+    const out: WorktreeRemoval[] = all.filter(t => busy(t.memberId))
+      .map(t => ({ memberId: t.memberId, repo: t.repo, branch: t.branch, removed: false, branchKept: true, saved: false, note: '正在工作，结束后再清理' }));
+    const trees = all.filter(t => !busy(t.memberId));
+    const ids = [...new Set(trees.map(t => t.memberId))];
+    for (const id of ids) this.cleaning.add(id);
+    try {
+      const done = await this.host.removeTrees(groupId, trees);
+      for (const r of done) {
+        if (!r.removed) continue;
+        const t = trees.find(x => x.memberId === r.memberId && x.repo === r.repo)!;
+        if (r.branchKept) {
+          this.store.saveWorktree({ ...t, groupId, state: 'pending', conflictFiles: [],
+            note: `工作副本已清理；分支 ${t.branch} 上还有没合并的改动，下一轮会重新检出` });
+        } else this.store.deleteWorktree(r.memberId, r.repo);
+      }
+      out.push(...done);
+    } finally {
+      for (const id of ids) this.cleaning.delete(id);
+    }
+    const freed = out.filter(r => r.removed).length;
+    if (freed || out.length) {
+      const kept = out.filter(r => r.removed && r.branchKept).length;
+      const left = out.filter(r => !r.removed).length;
+      this.post(groupId, `🧹 ${by ?? '有人'}清理了 ${freed} 个工作副本${kept ? `，其中 ${kept} 个的分支有没合并的改动，已保留` : ''}${left ? `；${left} 个没清理（${[...new Set(out.filter(r => !r.removed).map(r => r.note))].join('；')}）` : ''}。`);
+    }
+    // Woken while being cleaned: take the turn now.
+    for (const id of ids) if (this.queued.delete(id)) this.wake(id);
+    return out;
   }
 
   // Delete a group: stop its AI members, refuse what waits on a person, let
@@ -815,11 +861,24 @@ export class AgentRunner {
       }
       return;
     }
+    // A personal AI's owner capped what it may spend in one group, in total.
+    const mine = agent.myAgentId ? this.store.myAgentOf(agent.myAgentId) : null;
+    const cap = mine?.groupBudgetUsd || 0;
+    const capLeft = cap > 0 ? cap - this.store.memberSpent(memberId) : Infinity;
+    if (capLeft <= 0) {
+      this.queued.delete(memberId);
+      if (!this.capNoticed.has(memberId)) {
+        this.capNoticed.add(memberId);
+        const owner = this.store.members(groupId).find(m => m.kind === 'human' && m.userId === mine?.userId);
+        this.post(groupId, `⏸ ${agent.name} 在本群已花费 $${(cap - capLeft).toFixed(2)}，达到它的主人设的上限 $${cap}，暂停回复。在「我的 AI」里提高上限后再 @ 它即可继续。${owner ? ' @' + owner.name : ''}`, owner ? [owner.id] : []);
+      }
+      return;
+    }
     // Where this member works: its own folder plan in a collaboration group,
     // the group's workspace dirs otherwise (merged into the main checkout).
     const plan = this.store.memberDirs(memberId);
-    const turnDirs = (plan.length ? plan : (workspace?.dirs ?? []).map(d => ({ ...d, mode: 'follow' as const, base: '', branch: '' })))
-      .map(d => ({ path: d.path, isGitRepo: d.isGitRepo, mode: d.mode, base: d.base, branch: d.branch }));
+    const turnDirs = (plan.length ? plan : (workspace?.dirs ?? []).map((d): MemberDirPlan => ({ ...d, mode: 'follow', base: '', branch: '' })))
+      .map(d => ({ path: d.path, isGitRepo: d.isGitRepo, mode: d.mode, base: d.base, branch: d.branch, sparse: d.sparse ?? [] }));
     const skills = def?.skills ?? [];
     let prepared: PreparedTurn;
     try {
@@ -930,7 +989,7 @@ export class AgentRunner {
         budgetUsd: Math.min(
           group.turnBudgetUsd > 0 ? group.turnBudgetUsd : Infinity,
           group.budgetUsd > 0 ? group.budgetUsd - group.spentUsd : Infinity,
-          me.myAgentId ? (this.store.myAgentOf(me.myAgentId)?.groupBudgetUsd || 0) || Infinity : Infinity,
+          capLeft,
         ),
         tools: ownTools,
       });

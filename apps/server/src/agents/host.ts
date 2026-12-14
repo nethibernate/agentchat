@@ -1,4 +1,4 @@
-import type { Approval, AuditEntry, DirMode, Group, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo } from '@agentchat/shared';
+import type { Approval, AuditEntry, DirMode, Group, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from './adapter.ts';
 import type { TreeOutcome } from './workspace.ts';
 
@@ -33,6 +33,7 @@ export interface TurnDirSpec {
   mode: DirMode;
   base: string;               // 'branch' mode: what the group branch starts from ('' = the main checkout's HEAD)
   branch: string;             // 'branch' mode: the group branch for this repository
+  sparse?: string[];          // 'branch' mode: the folders its worktree checks out; empty = all
 }
 
 export interface PrepareRequest {
@@ -105,4 +106,9 @@ export interface AgentHost {
   // The group is being deleted: remove these worktrees (its members').
   // Returns branches kept because they hold unmerged work.
   removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]>;
+  // Free the disk: remove these worktrees, the group stays. A member's next
+  // turn makes a fresh one from its branch.
+  removeTrees(groupId: string, trees: WorktreeInfo[]): Promise<WorktreeRemoval[]>;
+  // How much disk each of these worktrees takes.
+  measure(trees: WorktreeInfo[]): Promise<WorktreeUsage[]>;
 }

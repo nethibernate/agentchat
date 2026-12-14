@@ -20,6 +20,7 @@ export interface TurnDirs {
   conflicts: { repo: string; path: string; files: string[] }[];
   warnings: string[];
   editsAllowed: boolean;                        // false: every dir is read-only this turn
+  docsDir?: string;                            // the read-only mirror of the group's documents
   readRoots?: string[];                         // more folders the agent may read without asking (its skills)
 }
 
@@ -131,6 +132,9 @@ export class AgentWorkspaces {
     // A search of a parent folder (Grep over the repository) or a shell command
     // can still reach these files; this only stops direct file access.
     if (this.protectedPaths.some(p => inside(raw, p))) return { allow: false, message: '这是 AgentChat 自己的数据（群聊记录、账号、会话），不能读写。' };
+    if (d.docsDir && inside(raw, d.docsDir) && !READ_TOOLS.test(req.tool)) {
+      return { allow: false, message: '这是本群共享资料的只读副本，改了不会生效。要改资料请用 write_doc 工具（写明改了什么），改完群里的人会看到。' };
+    }
     if (READ_TOOLS.test(req.tool)) {
       const roots = [...(workspace?.dirs.map(x => x.path) ?? []), ...this.store.listWorktrees(groupId).map(w => w.path), ...(d.readRoots ?? [])];
       return roots.some(r => inside(raw, r)) ? { allow: true } : null;

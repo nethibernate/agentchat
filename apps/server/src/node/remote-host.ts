@@ -171,7 +171,7 @@ export class RemoteHost implements AgentHost {
     let dirs: TurnDirInfo;
     try {
       dirs = await peer.request<TurnDirInfo>('turn.prepare', {
-        turnId, group: req.group, me: req.me, dirs: req.dirs, runtime: req.runtime, readOnly: req.readOnly,
+        turnId, group: req.group, me: req.me, dirs: req.dirs, runtime: req.runtime, readOnly: req.readOnly, docs: req.docs ?? [],
         // The skills' folders are on the Hub; a node uses only those it has too.
         skills: req.skills,
         trees: this.store.listWorktrees(req.group.id).filter(w => w.memberId === req.me.id)

@@ -69,7 +69,7 @@ test('a Codex member gets every group tool, but owner-only ones refuse it', asyn
   let refusal = { ok: true, text: '' };
   script = async function* (req) {
     if (req.runtime === 'codex') {
-      assert.deepEqual(req.tools.map(t => t.name).sort(), ['ask_human', 'create_member', 'create_tasks', 'invite_member', 'mark_done', 'read_message', 'record_decision', 'set_duty', 'set_goal', 'stop_member', 'update_task']);
+      assert.deepEqual(req.tools.map(t => t.name).sort(), ['ask_human', 'confirm_doc', 'create_member', 'create_tasks', 'invite_member', 'list_docs', 'mark_done', 'read_doc', 'read_message', 'record_decision', 'set_duty', 'set_goal', 'stop_member', 'update_task', 'write_doc']);
       refusal = await callTool(req, 'mark_done', { summary: 'x' });
     }
     yield* reply('收到');
@@ -105,7 +105,7 @@ test('an ACP member reaches the group tools over MCP at a per-turn URL', async (
   await h.say(g.id, '@kiro-test 看一下');
   await h.idle(g.id);
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[\w-]+$/);
-  assert.deepEqual(names, ['ask_human', 'create_member', 'create_tasks', 'invite_member', 'mark_done', 'read_message', 'record_decision', 'set_duty', 'set_goal', 'stop_member', 'update_task']);
+  assert.deepEqual(names, ['ask_human', 'confirm_doc', 'create_member', 'create_tasks', 'invite_member', 'list_docs', 'mark_done', 'read_doc', 'read_message', 'record_decision', 'set_duty', 'set_goal', 'stop_member', 'update_task', 'write_doc']);
   assert.equal(call.isError, true); // task #999 does not exist
   // The URL dies with the turn.
   const after = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });

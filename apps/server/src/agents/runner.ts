@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type Member, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type GroupDoc, type Member, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -391,6 +391,22 @@ export class AgentRunner {
     this.starting.set(memberId, token);
     const settle = () => { if (this.starting.get(memberId) === token) this.starting.delete(memberId); };
     void this.turn(memberId, settle).catch(err => console.error('turn failed:', err)).finally(settle);
+  }
+
+  // A shared document got a new revision. A notice goes in the chat. When people
+  // had confirmed an earlier revision, the AIs that read an older one are @-ed
+  // and woken, so nobody keeps building on the old protocol.
+  docChanged(groupId: string, doc: GroupDoc, by: { name: string; memberId?: string; agent: boolean }, created: boolean): void {
+    const stale = doc.confirmedRev ? this.store.staleReaders(groupId, doc.path).filter(id => id !== by.memberId) : [];
+    const members = this.store.members(groupId);
+    const names = stale.map(id => members.find(m => m.id === id)?.name).filter(Boolean) as string[];
+    const head = created ? `📄 ${by.name} 新建了资料 ${doc.path}` : `📄 ${by.name} 改了资料 ${doc.path}（v${doc.rev - 1} → v${doc.rev}）`;
+    const tail = doc.confirmedRev && doc.confirmedRev < doc.rev ? `。${doc.confirmedBy} 确认的是 v${doc.confirmedRev}，需要重新确认` : '';
+    const ask = names.length ? `。${names.map(n => '@' + n).join(' ')} 你们读过旧版本，请用 read_doc 看看改了什么，有影响就调整` : '';
+    const n = this.store.systemNotice(groupId, `${head}${doc.note ? `：${doc.note}` : ''}${tail}${ask}`, stale);
+    this.hub.groupChanged(groupId, [n]);
+    if (!stale.length || (by.agent && !this.countRound(groupId))) return;
+    for (const id of stale) this.wake(id);
   }
 
   stop(memberId: string, by: 'human' | 'owner' = 'human'): boolean {
@@ -795,6 +811,7 @@ export class AgentRunner {
     try {
       prepared = await this.host.prepare({
         group, me, workspace, dirs: turnDirs, runtime, readOnly: def?.snapshot.access === 'read', skills, permits: this.permits(groupId, memberId),
+        docs: this.store.allDocs(groupId),
       });
     } catch (e) {
       // e.g. its computer refused a folder, or a worktree could not be made: say so in the group.
@@ -852,6 +869,7 @@ export class AgentRunner {
       store: this.store, hub: this.hub, groupId, me, isOwner, fixedSet: kind !== 'claude-code',
       stopMember: id => this.stop(id, 'owner'),
       onMarkedDone: () => { this.cancelUnclaimed(groupId); this.queued.delete(memberId); },
+      onDocChanged: (doc, created) => this.docChanged(groupId, doc, { name: me.name, memberId, agent: true }, created),
       ask: q => {
         if (asked) throw new Error('本轮已经问过一个问题了；等人类回答后再问下一个。');
         asked = q;

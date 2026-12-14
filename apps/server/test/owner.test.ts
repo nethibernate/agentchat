@@ -57,14 +57,14 @@ test('prompts tell each agent its role, the owner, the creators and the task boa
   const [ownerTurn, workerTurn] = h.fake.turns;
   assert.match(ownerTurn!.prompt, /你的角色：群主/);
   assert.match(ownerTurn!.prompt, /创建者：alice/);
-  assert.deepEqual(ownerTurn!.tools.map(t => t.name).sort(), ['ask_human', 'create_member', 'create_tasks', 'invite_member', 'mark_done', 'read_message', 'record_decision', 'set_duty', 'set_goal', 'stop_member', 'update_task']);
+  assert.deepEqual(ownerTurn!.tools.map(t => t.name).sort(), ['ask_human', 'confirm_doc', 'create_member', 'create_tasks', 'invite_member', 'list_docs', 'mark_done', 'read_doc', 'read_message', 'record_decision', 'set_duty', 'set_goal', 'stop_member', 'update_task', 'write_doc']);
   // Tool names may be rewritten before the model sees them; descriptions carry the name.
   for (const t of ownerTurn!.tools) assert.ok(t.description.startsWith(`【群工具 ${t.name}】`), t.name);
   assert.match(ownerTurn!.prompt, /【群工具 create_tasks】/);
   assert.match(workerTurn!.prompt, /你的角色：成员/);
   assert.match(workerTurn!.prompt, /群主是 claude-opus-5\.5/);
   assert.match(workerTurn!.prompt, /#1 \[待办\] 写前端 → claude-sonnet-5\.5（写）/);
-  assert.deepEqual(workerTurn!.tools.map(t => t.name), ['update_task', 'read_message', 'ask_human'], 'members get update_task, read_message and ask_human');
+  assert.deepEqual(workerTurn!.tools.map(t => t.name), ['update_task', 'read_message', 'ask_human', 'list_docs', 'read_doc', 'write_doc'], 'members get update_task, read_message and ask_human');
 });
 
 test('task board: owner creates and reassigns; a member updates only its own task', async () => {

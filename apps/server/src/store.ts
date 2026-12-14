@@ -4,10 +4,10 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import type {
-  AppNotification, Approval, AuditDecision, AuditEntry, Decision, Group, GroupState, Member, MemberDirPlan, Message, MessageMeta,
+  AppNotification, Approval, AuditDecision, AuditEntry, Decision, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupState, Member, MemberDirPlan, Message, MessageMeta,
   MyAgent, MyAgentDir, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, Task, Workspace, WorkspaceDir, WorktreeInfo,
 } from '@agentchat/shared';
-import { AUTO_AVATARS, mentionsAll, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+import { AUTO_AVATARS, DOC_LIMITS, DOC_PATH, mentionsAll, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 import type { WorktreeSave } from './agents/workspace.ts';
 
 export class HttpError extends Error {
@@ -15,6 +15,19 @@ export class HttpError extends Error {
 }
 
 type Row = Record<string, unknown>;
+
+// A document path, normalised: forward slashes, no leading or trailing "/".
+export function docPath(raw: string): string {
+  const p = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/|\/$/g, '');
+  if (!p || p.length > DOC_LIMITS.path || !DOC_PATH.test(p)) throw new HttpError(400, `资料路径不对：${raw.slice(0, 80)}（用字母、数字、中文、- _ . 和 /，例如 protocol/login.md）`);
+  return p;
+}
+
+const toDocInfo = (r: Row): GroupDocInfo => ({
+  path: String(r.path), rev: Number(r.rev), size: String(r.body ?? '').length, note: String(r.note ?? ''), by: String(r.author),
+  updatedAt: Number(r.updated_at), confirmedRev: r.confirmed_rev == null ? null : Number(r.confirmed_rev),
+  confirmedBy: (r.confirmed_by as string | null) ?? null, confirmedAt: r.confirmed_at == null ? null : Number(r.confirmed_at),
+});
 
 const toMessage = (r: Row): Message => ({
   id: Number(r.id),
@@ -417,7 +430,7 @@ export class Store {
       name: String(r.name), goal: String(r.goal ?? ''), decisions: this.decisions(id),
       state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
       ownerId: (r.owner_member_id as string | null) ?? null, ownerBy: (r.owner_by as string | null) ?? null,
-      members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id),
+      members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id), docs: this.listDocs(id),
       permission: (r.permission as PermissionTier) ?? 'default', rules: this.listRules(id),
       budgetUsd: Number(r.budget_usd), spentUsd: this.groupSpent(id), turnBudgetUsd: Number(r.turn_budget_usd), rounds: Number(r.agent_rounds),
       ownerInvite: r.owner_invite as OwnerPolicy, ownerCreate: r.owner_create as OwnerPolicy, listen: Number(r.listen) === 1,
@@ -1060,6 +1073,98 @@ export class Store {
 
   recordDecision(groupId: string, text: string, by: string): Message {
     return this.systemNotice(groupId, `📌 已定：${text}（${by}）`, [], { decision: { text, by } });
+  }
+
+  // ---- shared documents (M12e) ----
+
+  listDocs(groupId: string): GroupDocInfo[] {
+    return (this.db.prepare('SELECT * FROM group_docs WHERE group_id = ? ORDER BY path').all(groupId) as Row[]).map(toDocInfo);
+  }
+
+  getDoc(groupId: string, raw: string): GroupDoc | null {
+    const r = this.db.prepare('SELECT * FROM group_docs WHERE group_id = ? AND path = ?').get(groupId, docPath(raw)) as Row | undefined;
+    return r ? { ...toDocInfo(r), body: String(r.body) } : null;
+  }
+
+  // Every document's current text: what an AI's computer mirrors each turn.
+  allDocs(groupId: string): GroupDoc[] {
+    return (this.db.prepare('SELECT * FROM group_docs WHERE group_id = ? ORDER BY path').all(groupId) as Row[])
+      .map(r => ({ ...toDocInfo(r), body: String(r.body) }));
+  }
+
+  // One earlier revision's text (the current one when rev is the latest).
+  docRev(groupId: string, raw: string, rev: number): GroupDoc | null {
+    const doc = this.getDoc(groupId, raw);
+    if (!doc || rev === doc.rev) return doc;
+    const r = this.db.prepare('SELECT v.* FROM group_doc_revs v JOIN group_docs d ON d.id = v.doc_id WHERE d.group_id = ? AND d.path = ? AND v.rev = ?')
+      .get(groupId, doc.path, rev) as Row | undefined;
+    return r ? { ...doc, rev, body: String(r.body), note: String(r.note), by: String(r.author), size: String(r.body).length, updatedAt: Number(r.created_at) } : null;
+  }
+
+  docRevs(groupId: string, raw: string): GroupDocRev[] {
+    return (this.db.prepare(`SELECT v.rev, v.note, v.author, length(v.body) size, v.created_at FROM group_doc_revs v JOIN group_docs d ON d.id = v.doc_id
+      WHERE d.group_id = ? AND d.path = ? ORDER BY v.rev DESC`).all(groupId, docPath(raw)) as Row[])
+      .map(r => ({ rev: Number(r.rev), note: String(r.note), by: String(r.author), size: Number(r.size), createdAt: Number(r.created_at) }));
+  }
+
+  // A new revision (or the first). Same text as now: nothing changes. The
+  // confirmation stays on the revision people confirmed: a change after it
+  // shows as "confirmed v2, now v3" until someone confirms again.
+  writeDoc(groupId: string, raw: string, body: string, note: string, by: string): { doc: GroupDoc; changed: boolean; created: boolean } {
+    const path = docPath(raw);
+    if (body.length > DOC_LIMITS.body) throw new HttpError(400, `资料太长：最多 ${DOC_LIMITS.body} 字`);
+    return tx(this.db, () => {
+      const prev = this.getDoc(groupId, path);
+      if (prev && prev.body === body) return { doc: prev, changed: false, created: false };
+      const others = Number((this.db.prepare('SELECT COALESCE(SUM(length(body)), 0) n, COUNT(*) c FROM group_docs WHERE group_id = ? AND path != ?').get(groupId, path) as Row).n);
+      if (others + body.length > DOC_LIMITS.perGroup) throw new HttpError(400, `本群资料总量最多 ${DOC_LIMITS.perGroup} 字，删掉一些旧资料再写`);
+      if (!prev && this.listDocs(groupId).length >= DOC_LIMITS.docs) throw new HttpError(400, `本群最多 ${DOC_LIMITS.docs} 份资料`);
+      const now = Date.now();
+      const rev = (prev?.rev ?? 0) + 1;
+      const clean = note.trim().replace(/\s+/g, ' ').slice(0, 300);
+      if (prev) {
+        this.db.prepare('UPDATE group_docs SET rev = ?, body = ?, note = ?, author = ?, updated_at = ? WHERE group_id = ? AND path = ?')
+          .run(rev, body, clean, by, now, groupId, path);
+      } else {
+        this.db.prepare('INSERT INTO group_docs (group_id, path, rev, body, note, author, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(groupId, path, rev, body, clean, by, now);
+      }
+      const id = Number((this.db.prepare('SELECT id FROM group_docs WHERE group_id = ? AND path = ?').get(groupId, path) as Row).id);
+      this.db.prepare('INSERT INTO group_doc_revs (doc_id, rev, body, note, author, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, rev, body, clean, by, now);
+      return { doc: this.getDoc(groupId, path)!, changed: true, created: !prev };
+    });
+  }
+
+  // People confirm the current revision (or take the confirmation back).
+  confirmDoc(groupId: string, raw: string, by: string | null): GroupDoc {
+    const doc = this.getDoc(groupId, raw);
+    if (!doc) throw new HttpError(404, '没有这份资料');
+    this.db.prepare('UPDATE group_docs SET confirmed_rev = ?, confirmed_by = ?, confirmed_at = ? WHERE group_id = ? AND path = ?')
+      .run(by ? doc.rev : null, by, by ? Date.now() : null, groupId, doc.path);
+    return this.getDoc(groupId, doc.path)!;
+  }
+
+  deleteDoc(groupId: string, raw: string): boolean {
+    return Number(this.db.prepare('DELETE FROM group_docs WHERE group_id = ? AND path = ?').run(groupId, docPath(raw)).changes) > 0;
+  }
+
+  // An AI read this revision (read_doc, or the mirror it was given).
+  markDocRead(groupId: string, raw: string, memberId: string, rev: number): void {
+    this.db.prepare(`INSERT INTO group_doc_reads (doc_id, member_id, rev) SELECT id, ?, ? FROM group_docs WHERE group_id = ? AND path = ?
+      ON CONFLICT (doc_id, member_id) DO UPDATE SET rev = excluded.rev`).run(memberId, rev, groupId, docPath(raw));
+  }
+
+  // The AI members that read an earlier revision than the current one.
+  staleReaders(groupId: string, raw: string): string[] {
+    return (this.db.prepare(`SELECT r.member_id FROM group_doc_reads r JOIN group_docs d ON d.id = r.doc_id
+      WHERE d.group_id = ? AND d.path = ? AND r.rev < d.rev`).all(groupId, docPath(raw)) as Row[]).map(r => String(r.member_id));
+  }
+
+  // The ask_human questions `askerId` asked that people answered after `since`,
+  // newest first: the proof an AI needs before it changes or confirms a document.
+  answeredSince(groupId: string, askerId: string, since: number): Question[] {
+    const rows = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND sender_id = ? AND json_extract(meta, '$.question.state') = 'answered'
+      AND json_extract(meta, '$.question.answer.at') > ? ORDER BY id DESC LIMIT 20`).all(groupId, askerId, since) as Row[];
+    return rows.map(toMessage).map(m => m.meta.question!);
   }
 
   // The most recent decisions, oldest first.

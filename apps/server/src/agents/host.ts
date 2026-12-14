@@ -1,4 +1,4 @@
-import type { Approval, AuditEntry, DirMode, Group, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo } from '@agentchat/shared';
+import type { Approval, AuditEntry, DirMode, Group, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from './adapter.ts';
 import type { TreeOutcome } from './workspace.ts';
 
@@ -43,6 +43,9 @@ export interface PrepareRequest {
   runtime: Runtime;
   readOnly: boolean;          // the member's definition says it only reads
   skills: SkillInfo[];
+  // The group's shared documents: the host mirrors them into a read-only
+  // folder on the AI's computer, so it can read protocol/*.proto like code.
+  docs?: GroupDoc[];
   permits: PermitHooks;
 }
 

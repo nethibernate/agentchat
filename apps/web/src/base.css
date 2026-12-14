@@ -1220,3 +1220,28 @@ kbd { font-family: var(--ac-font-mono); font-size: 10.5px; padding: 0 4px; borde
 .computers .node-dot.on { background: var(--ac-ok, #3fb950); }
 .computers .pair-box { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .computers .pair-box pre { white-space: pre-wrap; user-select: all; }
+
+/* Shared documents: the side panel's list and the view / edit dialog */
+.docs-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0 8px; }
+.docs { list-style: none; margin: 0; padding: 0; }
+.docs .doc { padding: 8px 0; }
+.docs .doc + .doc { border-top: 1px solid var(--ac-line); }
+.doc-open { display: flex; align-items: center; gap: 6px; width: 100%; padding: 0; border: 0; background: none; color: var(--ac-ink); font: inherit; text-align: left; cursor: pointer; }
+.doc-open:hover .doc-path { text-decoration: underline; }
+.doc-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.doc-rev { font-size: 11.5px; color: var(--ac-ink-3); }
+.doc-sub { font-size: 12px; color: var(--ac-ink-3); padding-left: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doc-st { font-size: 11.5px; margin: 4px 0 0 22px; padding: 0 7px; width: fit-content; border-radius: 5px; }
+.doc.confirmed .doc-st { background: var(--ac-ok-soft); color: var(--ac-ok); }
+.doc.drift .doc-st { background: var(--ac-attn-soft); color: var(--ac-attn); }
+.doc-view { display: flex; gap: 12px; align-items: stretch; min-height: 240px; }
+.doc-body { flex: 1; min-width: 0; margin: 0; max-height: 60vh; overflow: auto; padding: 10px 12px; border-radius: var(--ac-radius); background: var(--ac-sunk); font-family: var(--ac-mono, ui-monospace, monospace); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+.doc-revs { list-style: none; margin: 0; padding: 0; width: 180px; flex: none; max-height: 60vh; overflow: auto; }
+.doc-revs button { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: none; color: var(--ac-ink); font: inherit; text-align: left; cursor: pointer; }
+.doc-revs button:hover { background: var(--ac-hover); }
+.doc-revs li.on button { background: var(--ac-selected); }
+.doc-revs small { font-size: 11.5px; color: var(--ac-ink-3); }
+.doc-revs small.note { color: var(--ac-ink-2, var(--ac-ink-3)); }
+textarea.doc-edit { width: 100%; font-family: var(--ac-mono, ui-monospace, monospace); font-size: 12.5px; resize: vertical; }
+.modal-foot .grow { flex: 1; }
+@media (max-width: 720px) { .doc-view { flex-direction: column; } .doc-revs { width: auto; } }

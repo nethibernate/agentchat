@@ -307,6 +307,40 @@ const MIGRATIONS: string[] = [
   );
   ALTER TABLE my_agents ADD COLUMN node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;
   `,
+  // v21 → v22 (M12e): a group's shared documents. Every write keeps a revision;
+  // doc_reads records which revision each AI last read, so a change to a
+  // confirmed document can wake those that relied on it.
+  `
+  CREATE TABLE group_docs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    confirmed_rev INTEGER,
+    confirmed_by TEXT,
+    confirmed_at INTEGER,
+    UNIQUE (group_id, path)
+  );
+  CREATE TABLE group_doc_revs (
+    doc_id INTEGER NOT NULL REFERENCES group_docs(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (doc_id, rev)
+  );
+  CREATE TABLE group_doc_reads (
+    doc_id INTEGER NOT NULL REFERENCES group_docs(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL,
+    PRIMARY KEY (doc_id, member_id)
+  );
+  `,
 ];
 
 export function openDb(file: string): DB {

@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, Group, Runtime, Workspace } from '@agentchat/shared';
 import { CAPTAIN_DEF, DEF_SCOPE_LABEL, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
@@ -30,10 +31,13 @@ export function Modal({ title, sub, children, onClose, wide }: { title: string; 
     addEventListener('keydown', k);
     return () => removeEventListener('keydown', k);
   }, [onClose]);
-  return (
+  // On <body>, so a dialog opened from a panel that hides on narrow screens
+  // (the inspector) stays on screen.
+  return createPortal(
     <div className="modal-mask" onMouseDown={e => e.target === e.currentTarget && onClose()}>
       <div className={`modal ${wide ? 'wide' : ''}`}><h3>{title}</h3>{sub && <div className="sub">{sub}</div>}{children}</div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

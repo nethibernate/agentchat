@@ -4,6 +4,7 @@ import { DEF_SCOPE_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
 import { GoalSection, memberStatus } from './Collab.tsx';
+import { DocsPane } from './Docs.tsx';
 import { liveStep } from './Process.tsx';
 import { DrawerList, itemsOf } from './Attention.tsx';
 import { Avatar, ContextLine, ago, hasEfforts, modelLine, repoName, setEffort, setOwner, stopAgent, working } from './parts.tsx';
@@ -15,7 +16,7 @@ import { useLayout } from './theme/ThemeProvider.tsx';
 // as folding sections (the theme picks). Tasks show as a list with a
 // progress bar, or in lanes (stuck / doing / to do / done).
 
-type Tab = 'todo' | 'tasks' | 'members';
+type Tab = 'todo' | 'tasks' | 'docs' | 'members';
 
 export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Message[] | undefined; tab: Tab | null; onTab: (t: Tab) => void }) {
   const { inspector, attention } = useLayout();
@@ -23,20 +24,26 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
   const drawer = attention.includes('drawer');
   const waiting = itemsOf(g).length;
   const done = g.tasks.filter(t => t.status === 'done').length;
+  const docs = g.docs ?? [];
+  // A confirmed document that changed after it was confirmed wants a look.
+  const drift = docs.some(d => d.confirmedRev && d.confirmedRev < d.rev);
   const tabs: { id: Tab; label: string; count?: string; hot?: boolean }[] = [
     ...(drawer ? [{ id: 'todo' as const, label: '待处理', count: waiting ? String(waiting) : undefined, hot: waiting > 0 }] : []),
     { id: 'tasks', label: '任务与目标', count: g.tasks.length ? `${done}/${g.tasks.length}` : undefined },
+    { id: 'docs', label: '资料', count: docs.length ? String(docs.length) : undefined, hot: drift },
     { id: 'members', label: '成员', count: String(g.members.length) },
   ];
   const current = tabs.find(t => t.id === tab)?.id ?? (drawer && waiting ? 'todo' : 'tasks');
   const body = (t: Tab) => t === 'todo' ? <DrawerList g={g} />
     : t === 'tasks' ? <Plan g={g} />
+    : t === 'docs' ? <DocsPane g={g} />
     : <><Members g={g} messages={messages} />{g.worktrees.length > 0 && <section className="plan-copies"><h4 className="plan-h">工作副本 <small>每轮结束自动合并</small></h4><Worktrees g={g} /></section>}</>;
 
   if (inspector === 'sections') {
     const parts: { id: string; label: string; aux?: string; node: React.ReactNode }[] = [
       ...(drawer && waiting ? [{ id: 'todo', label: '待处理', aux: String(waiting), node: <DrawerList g={g} /> }] : []),
       { id: 'tasks', label: '任务与目标', aux: g.tasks.length ? `${done}/${g.tasks.length}` : undefined, node: <Plan g={g} /> },
+      { id: 'docs', label: '资料', aux: docs.length ? String(docs.length) : undefined, node: <DocsPane g={g} /> },
       { id: 'members', label: '成员', aux: String(g.members.length), node: <Members g={g} messages={messages} /> },
       ...(g.worktrees.length ? [{ id: 'copies', label: '工作副本', aux: '自动合并', node: <Worktrees g={g} /> }] : []),
     ];

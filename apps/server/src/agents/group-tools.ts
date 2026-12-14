@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import type { Member, Task } from '@agentchat/shared';
+import type { GroupDoc, GroupDocInfo, Member, Question, Task } from '@agentchat/shared';
+import { DOC_LIMITS } from '@agentchat/shared';
 import type { Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { GroupTool } from './adapter.ts';
@@ -13,7 +14,21 @@ export const tag = (name: string) => `【群工具 ${name}】`;
 // Bump when a group tool is added. Codex fixes a thread's tool list when the
 // thread starts, so older threads do not have the newer tools.
 //   1: read_message   2: ask_human, set_goal, record_decision   3: set_duty   4: lark_cli
-export const TOOLS_REV = 4;
+//   5: list_docs, read_doc, write_doc, confirm_doc
+export const TOOLS_REV = 5;
+
+// " · 已确认 v2（小王）", or that it changed since.
+export const confirmText = (d: GroupDocInfo) => !d.confirmedRev ? ''
+  : d.confirmedRev === d.rev ? ` · 已确认（${d.confirmedBy}）` : ` · ${d.confirmedBy} 确认的是 v${d.confirmedRev}，之后改过`;
+
+// An answer that says yes: a picked option or a written reply that is not a refusal.
+const REFUSAL = /不同意|不行|不可以|拒绝|不要|先别|暂不|^\s*(?:不|否|no)(?![a-z])/i;
+export function agrees(q: Question): boolean {
+  const a = q.answer;
+  if (!a) return false;
+  const said = [...a.choices.map(i => q.options[i]?.label ?? ''), a.text].filter(Boolean);
+  return said.length > 0 && !said.some(x => REFUSAL.test(x));
+}
 
 // A question for people (ask_human), attached to the asking AI's reply when its turn ends.
 export interface AskSpec { question: string; options: { label: string; description?: string }[]; multi: boolean; toIds: string[] }
@@ -29,6 +44,7 @@ export interface ToolContext {
   fixedSet?: boolean;
   stopMember(memberId: string): boolean;
   onMarkedDone(): void;
+  onDocChanged?(doc: GroupDoc, created: boolean): void;  // a document got a new revision (notice, wake its readers)
   ask?(q: AskSpec): string;      // absent: this turn cannot carry a question
   owner?: OwnerActions;
   lark?: LarkContext;            // run lark-cli as the user (absent: no Feishu tool)
@@ -128,8 +144,59 @@ export function groupTools(ctx: ToolContext): GroupTool[] {
       return ctx.ask({ question, options: options ?? [], multi: !!multi && (options?.length ?? 0) > 1, toIds });
     },
   };
+  // ---- shared documents (M12e) ----
+  // A confirmed document is the version people agreed on. An AI changes or
+  // confirms one only with a person's answer to an ask_human question that
+  // named the document, asked after its last change.
+  const consent = (path: string, since: number) => store.answeredSince(groupId, me.id, since).find(q => q.question.includes(path) && agrees(q));
+  const docLine = (d: GroupDocInfo) => `- ${d.path}  v${d.rev}，${d.size} 字，${d.by} ${d.note ? `：${d.note}` : ''}${confirmText(d)}`;
+  const listDocs: GroupTool = {
+    name: 'list_docs',
+    description: tag('list_docs') + '列出本群的共享资料（需求、方案、协议、配置表结构、联调记录等）：路径、版本、谁改的、是否已确认。',
+    shape: {},
+    async run() {
+      const docs = store.listDocs(groupId);
+      return docs.length ? docs.map(docLine).join('\n') : '本群还没有资料。用 write_doc 新建，例如 需求.md、protocol/login.proto。';
+    },
+  };
+  const readDoc: GroupTool = {
+    name: 'read_doc',
+    description: tag('read_doc') + '读取一份群资料的全文。读过的资料之后被改动，你会收到提醒。',
+    shape: {
+      path: z.string().min(1).max(200).describe('资料路径，例如 protocol/login.proto'),
+      rev: z.number().int().positive().optional().describe('读某个旧版本；不写就读最新'),
+    },
+    async run(input) {
+      const { path, rev } = input as { path: string; rev?: number };
+      const doc = rev ? store.docRev(groupId, path, rev) : store.getDoc(groupId, path);
+      if (!doc) throw new Error(`没有这份资料或这个版本：${path}${rev ? ` v${rev}` : ''}。现有资料：${store.listDocs(groupId).map(d => d.path).join('、') || '无'}`);
+      if (!rev || rev === store.getDoc(groupId, path)?.rev) store.markDocRead(groupId, doc.path, me.id, doc.rev);
+      return `${doc.path} v${doc.rev}（${doc.by}${doc.note ? `：${doc.note}` : ''}）${confirmText(doc)}\n\n${doc.body}`;
+    },
+  };
+  const writeDoc: GroupTool = {
+    name: 'write_doc',
+    description: tag('write_doc') + '新建或改写一份群资料（整份替换，每次写入留一个版本，群里会出一条通知）。已确认的资料要先用 ask_human 请相关的人同意（问题里写出资料路径），同意后再写；写完会提醒读过它的 AI。',
+    shape: {
+      path: z.string().min(1).max(200).describe('资料路径，例如 方案.md、protocol/login.proto、config/item.md'),
+      body: z.string().max(DOC_LIMITS.body).describe('完整内容（不是增量）'),
+      note: z.string().min(1).max(300).describe('这次改了什么，一句话'),
+    },
+    async run(input) {
+      const { path, body, note } = input as { path: string; body: string; note: string };
+      const prev = store.getDoc(groupId, path);
+      if (prev?.confirmedRev && !consent(prev.path, prev.updatedAt)) {
+        throw new Error(`${prev.path} 已由 ${prev.confirmedBy} 确认（v${prev.confirmedRev}）。先用 ask_human 请相关的人同意这次修改，问题里写出「${prev.path}」和要改什么；对方同意后再调用 write_doc。`);
+      }
+      const r = store.writeDoc(groupId, path, body, note, me.name);
+      if (!r.changed) return `${r.doc.path} 内容没有变化，仍是 v${r.doc.rev}。`;
+      store.markDocRead(groupId, r.doc.path, me.id, r.doc.rev);
+      ctx.onDocChanged?.(r.doc, r.created);
+      return `已写入 ${r.doc.path} v${r.doc.rev}。${r.doc.confirmedRev ? `它此前确认的是 v${r.doc.confirmedRev}；改动已获同意，需要的话请群主或那位同事重新确认。` : ''}`;
+    },
+  };
   const lark = ctx.lark ? larkTool(ctx.lark, tag) : null;
-  const common = [updateTask, readMessage, askHuman, ...(lark ? [lark] : [])];
+  const common = [updateTask, readMessage, askHuman, listDocs, readDoc, writeDoc, ...(lark ? [lark] : [])];
   if (!ctx.isOwner && !ctx.fixedSet) return common;
 
   const ownerOnly = (t: GroupTool): GroupTool => ctx.isOwner ? t : {
@@ -180,6 +247,21 @@ export function groupTools(ctx: ToolContext): GroupTool[] {
         store.setDuty(groupId, m.id, text);
         hub.groupChanged(groupId);
         return text ? `已记下：${m.name} 负责 ${text}` : `已清除 ${m.name} 的职责。`;
+      },
+    },
+    {
+      name: 'confirm_doc',
+      description: tag('confirm_doc') + '把一份群资料的当前版本标为「已确认」（例如协议、配置表结构双方都认可后）。需要先用 ask_human 问过相关的人（问题里写出资料路径），对方同意后再标记。',
+      shape: { path: z.string().min(1).max(200).describe('资料路径') },
+      async run(input) {
+        const doc = store.getDoc(groupId, String((input as { path: string }).path));
+        if (!doc) throw new Error(`没有这份资料。现有资料：${store.listDocs(groupId).map(d => d.path).join('、') || '无'}`);
+        if (doc.confirmedRev === doc.rev) return `${doc.path} v${doc.rev} 已经确认过了（${doc.confirmedBy}）。`;
+        const q = consent(doc.path, doc.updatedAt);
+        if (!q?.answer) throw new Error(`还没有人同意 ${doc.path} v${doc.rev}。先用 ask_human 请相关的人确认，问题里写出「${doc.path}」；对方同意后再调用 confirm_doc。`);
+        const done = store.confirmDoc(groupId, doc.path, q.answer.by);
+        hub.groupChanged(groupId, [store.systemNotice(groupId, `✅ ${q.answer.by} 确认了 ${done.path}（v${done.rev}），由群主 ${me.name} 标记`)]);
+        return `已标记 ${done.path} v${done.rev} 为已确认（${q.answer.by}）。`;
       },
     },
     {
@@ -259,7 +341,7 @@ export function groupTools(ctx: ToolContext): GroupTool[] {
 
 // Group tools that only read: a reply that used nothing else still counts as
 // "did nothing" (e.g. the owner reading a message in full before passing).
-export const READ_ONLY_TOOLS = new Set(['read_message']);
+export const READ_ONLY_TOOLS = new Set(['read_message', 'list_docs', 'read_doc']);
 
 // ---- group tools as text, for agents that cannot reach them as tools ----
 // (an ACP agent without MCP). The agent ends its reply with

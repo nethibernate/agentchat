@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import type { Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import type { GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, CompactResult } from './adapter.ts';
 import { summarizeTool } from './adapter.ts';
 import { runtimeKind } from './catalog.ts';
@@ -52,6 +52,14 @@ export class LocalHost implements AgentHost {
     // other runtimes get a list in the prompt and read SKILL.md themselves.
     const skillRoot = skills.length && (kind === 'claude-code' || kind === 'codex') ? this.skillRoot(skills) : undefined;
     dirs.readRoots = [...skills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
+    if (req.docs?.length) {
+      const m = this.mirrorDocs(group.id, req.docs);
+      dirs.readRoots.push(m.dir);
+      dirs.docsDir = m.dir;
+      if (!dirs.cwds.includes(m.dir)) dirs.cwds.push(m.dir);
+      dirs.lines.push(`${m.dir}（本群共享资料的只读副本，${req.docs.length} 份，每轮开始时更新。要改资料用 write_doc，直接改这里的文件不会生效）`);
+      if (m.failed.length) dirs.warnings.push(`这些资料没能写到本机副本里（文件名在这台电脑上不可用），请用 read_doc 读：${m.failed.join('、')}`);
+    }
     const approve = (r: ApprovalRequest) => this.permit(req, dirs, r);
     const mcp = this.opts.mcp;
     let toolsReg: { url: string; release: () => void } | undefined;
@@ -137,7 +145,38 @@ export class LocalHost implements AgentHost {
   }
 
   removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
+    try { rmSync(join(this.dataDir, 'group-docs', groupId), { recursive: true, force: true }); } catch { /* in use: harmless leftovers */ }
     return this.workspaces.removeAll(groupId, trees);
+  }
+
+  // The group's documents as files under the data folder: written when their
+  // text changed, removed when the document was deleted. Doc paths are checked
+  // on write (no '..', no absolute paths); a name this computer cannot hold
+  // (e.g. CON on Windows) is skipped and reported.
+  private mirrorDocs(groupId: string, docs: GroupDoc[]): { dir: string; failed: string[] } {
+    const dir = join(this.dataDir, 'group-docs', groupId);
+    mkdirSync(dir, { recursive: true });
+    const failed: string[] = [];
+    const keep = new Set<string>();
+    for (const d of docs) {
+      const file = join(dir, ...d.path.split('/'));
+      if (relative(dir, file).startsWith('..')) { failed.push(d.path); continue; }
+      keep.add(file);
+      try {
+        if (existsSync(file) && readFileSync(file, 'utf8') === d.body) continue;
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, d.body);
+      } catch { failed.push(d.path); }
+    }
+    const sweep = (at: string) => {
+      for (const e of readdirSync(at, { withFileTypes: true })) {
+        const p = join(at, e.name);
+        if (e.isDirectory()) { sweep(p); if (!readdirSync(p).length) rmSync(p, { recursive: true }); }
+        else if (!keep.has(p)) rmSync(p, { force: true });
+      }
+    };
+    try { sweep(dir); } catch { /* a file in use: it goes next turn */ }
+    return { dir, failed };
   }
 
   // A folder that is both a Claude Code plugin and a Codex skills root,

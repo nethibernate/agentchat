@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
-import type { Group, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
+import type { Group, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter.ts';
 import type { PermitHooks, PreparedTurn, RunSpec, TurnDirSpec } from '../agents/host.ts';
 import { LocalHost } from '../agents/local-host.ts';
@@ -111,7 +111,7 @@ export class NodeAgent {
         return d;
       }))
       .handle('turn.prepare', async (p: {
-        turnId: string; group: Group; me: Member; dirs: TurnDirSpec[]; runtime: Runtime; readOnly: boolean; skills: SkillInfo[]; trees: SavedWorktree[];
+        turnId: string; group: Group; me: Member; dirs: TurnDirSpec[]; runtime: Runtime; readOnly: boolean; skills: SkillInfo[]; trees: SavedWorktree[]; docs?: GroupDoc[];
       }) => {
         if (this.turns.has(p.turnId)) throw new Error('这一轮已经开始了');
         for (const d of p.dirs ?? []) this.allowed(d.path);
@@ -135,6 +135,7 @@ export class NodeAgent {
         const skills = (p.skills ?? []).filter(s => existsSync(s.dir));
         const turn = await this.host.prepare({
           group: p.group, me: p.me, workspace: null, dirs: p.dirs, runtime: p.runtime, readOnly: !!p.readOnly, skills, permits,
+          docs: Array.isArray(p.docs) ? p.docs : [],
         });
         this.turns.set(turnId, { turn, abort: new AbortController(), memberId: p.me.id });
         const missing = (p.skills ?? []).length - skills.length;

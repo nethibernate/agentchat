@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type MemberDirPlan, type Message, type User, type Workspace } from '@agentchat/shared';
+import { DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type FileDiff, type Group, type MemberDirPlan, type Message, type User, type Workspace } from '@agentchat/shared';
 import { fileDiff, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -835,6 +835,60 @@ export async function buildApp(opts: AppOptions) {
     const me = requireMember(id, user);
     const { text } = z.object({ text: z.string().trim().min(1).max(500) }).parse(req.body);
     const n = store.recordDecision(id, text, me.name);
+    hub.groupChanged(id, [n]);
+    return { group: store.getGroup(id, user.id) };
+  });
+
+  // ---- shared documents ----
+  // Every member reads and writes them. A person's write needs no consent: the
+  // consent rule is for AIs. Taking a confirmed document away needs a creator.
+  const docQuery = z.object({ path: z.string().min(1).max(400), rev: z.coerce.number().int().positive().optional() });
+  app.get('/api/groups/:id/doc', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    requireMember(id, user);
+    const { path, rev } = docQuery.parse(req.query);
+    const doc = rev ? store.docRev(id, path, rev) : store.getDoc(id, path);
+    if (!doc) throw new HttpError(404, '没有这份资料或这个版本');
+    return { doc, revs: store.docRevs(id, path) };
+  });
+
+  app.put('/api/groups/:id/doc', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const me = requireMember(id, user);
+    const { path, body, note } = z.object({ path: z.string().min(1).max(400), body: z.string().max(DOC_LIMITS.body), note: z.string().max(300).default('') }).parse(req.body);
+    const r = store.writeDoc(id, path, body, note, me.name);
+    if (r.changed) runner.docChanged(id, r.doc, { name: me.name, agent: false }, r.created);
+    return { doc: r.doc, group: store.getGroup(id, user.id) };
+  });
+
+  app.post('/api/groups/:id/doc/confirm', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const me = requireMember(id, user);
+    const { path, confirm } = z.object({ path: z.string().min(1).max(400), confirm: z.boolean() }).parse(req.body);
+    const before = store.getDoc(id, path);
+    if (!before) throw new HttpError(404, '没有这份资料');
+    if (!confirm && before.confirmedBy && before.confirmedBy !== me.name && user.role !== 'owner') {
+      throw new HttpError(403, `这份资料是 ${before.confirmedBy} 确认的，只有他们或创建者能取消`);
+    }
+    const doc = store.confirmDoc(id, path, confirm ? me.name : null);
+    const n = store.systemNotice(id, confirm ? `📌 ${me.name} 确认了资料 ${doc.path}（v${doc.rev}）。之后 AI 要改它，得先问过人` : `${me.name} 取消了资料 ${doc.path} 的确认`, []);
+    hub.groupChanged(id, [n]);
+    return { doc, group: store.getGroup(id, user.id) };
+  });
+
+  app.delete('/api/groups/:id/doc', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const me = requireMember(id, user);
+    const { path } = docQuery.parse(req.query);
+    const doc = store.getDoc(id, path);
+    if (!doc) throw new HttpError(404, '没有这份资料');
+    if (doc.confirmedRev && user.role !== 'owner') throw new HttpError(403, '已确认的资料只有创建者能删除，可以先取消确认');
+    store.deleteDoc(id, path);
+    const n = store.systemNotice(id, `${me.name} 删除了资料 ${doc.path}`, []);
     hub.groupChanged(id, [n]);
     return { group: store.getGroup(id, user.id) };
   });

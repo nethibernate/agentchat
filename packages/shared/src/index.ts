@@ -336,6 +336,27 @@ export type OwnerPolicy = 'allow' | 'approve' | 'deny';
 // Something decided in the group, kept for AIs that join later or start over.
 export interface Decision { messageId: number; text: string; by: string; at: number }
 
+// A shared document of the group (M12e): requirements, protocol, config
+// layouts. Every write is a new revision. A confirmed document is the agreed
+// version; an AI may change it only after the person who confirmed it (or
+// another person) agreed through ask_human.
+export interface GroupDocInfo {
+  path: string;           // e.g. "protocol/login.proto"
+  rev: number;
+  size: number;           // characters
+  note: string;           // what the last revision changed
+  by: string;             // who wrote the last revision (member or user name)
+  updatedAt: number;
+  confirmedRev: number | null;  // the revision people confirmed (null: not confirmed)
+  confirmedBy: string | null;
+  confirmedAt: number | null;
+}
+export interface GroupDoc extends GroupDocInfo { body: string }
+export interface GroupDocRev { rev: number; note: string; by: string; size: number; createdAt: number }
+export const DOC_LIMITS = { body: 200_000, perGroup: 2_000_000, docs: 200, path: 200 } as const;
+// A document path: segments of letters, digits, CJK, - _ . and spaces, joined by "/", no "..".
+export const DOC_PATH = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[\p{L}\p{N} _.\-]+(?:\/[\p{L}\p{N} _.\-]+)*$/u;
+
 // solo: the group works in a workspace's folders, changes merge into the main
 // checkout (single-person mode). collab: the group has no workspace; each AI
 // brings its owner's folders and merges into the group's own branch.
@@ -355,6 +376,7 @@ export interface Group {
   members: Member[];
   tasks: Task[];
   worktrees: WorktreeInfo[];
+  docs: GroupDocInfo[];   // the group's shared documents, by path
   permission: PermissionTier;
   rules: string[];        // "always allow" rules set by the creator, e.g. "git push"
   budgetUsd: number;      // 0 = no limit

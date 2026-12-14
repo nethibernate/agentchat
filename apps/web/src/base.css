@@ -1213,3 +1213,10 @@ kbd { font-family: var(--ac-font-mono); font-size: 10.5px; padding: 0 4px; borde
 .join-pop .dir-row { align-items: center; gap: 8px; }
 .join-pop .row { display: flex; gap: 6px; justify-content: flex-end; }
 .field label.check { display: flex; align-items: center; gap: 6px; font-weight: normal; cursor: pointer; }
+
+/* My computers (M12c): paired machines and the pairing instructions */
+.computers { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--ac-line); display: flex; flex-direction: column; gap: 8px; }
+.computers .node-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ac-line); flex: none; align-self: center; }
+.computers .node-dot.on { background: var(--ac-ok, #3fb950); }
+.computers .pair-box { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.computers .pair-box pre { white-space: pre-wrap; user-select: all; }

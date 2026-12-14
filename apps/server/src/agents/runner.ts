@@ -88,6 +88,8 @@ export interface RunnerOptions {
 
 // Runs agent turns and decides, deterministically, who should act next.
 // The owner agent makes the decisions; this class only decides when to ask it.
+const TIER_ORDER: PermissionTier[] = ['readonly', 'default', 'full', 'bypass'];
+
 export class AgentRunner {
   private running = new Map<string, Running>();   // memberId → turn in flight
   private starting = new Map<string, symbol>();   // memberIds setting up a turn (git work is async)
@@ -102,7 +104,7 @@ export class AgentRunner {
   private reminded = new Map<string, number>();   // groupId → message id already reminded about
   private watchdog: NodeJS.Timeout;
 
-  private unavailableNoticed = new Set<string>(); // memberIds told their runtime is missing
+  private unavailableNoticed = new Map<string, string>(); // memberId → why it was told it cannot run
   private defNoticed = new Map<string, string>();  // memberId → last definition problem reported
   // Listening in on people's un-@ messages (groups with 2+ people).
   private listenTimers = new Map<string, { timer: NodeJS.Timeout; fromId: number }>(); // groupId → debounce
@@ -481,7 +483,7 @@ export class AgentRunner {
         if (Date.now() > end) throw new HttpError(409, 'AI 还在收尾，请稍后再删除');
         await new Promise(r => setTimeout(r, 50));
       }
-      const keptBranches = await this.host.removeGroup(groupId);
+      const keptBranches = await this.host.removeGroup(groupId, this.store.listWorktrees(groupId));
       this.store.deleteGroup(groupId);
       this.reminded.delete(groupId);
       this.budgetNoticed.delete(groupId);
@@ -532,22 +534,32 @@ export class AgentRunner {
   // The tier changed: settle pending cards the new tier no longer asks about.
   // Cards about the group's members (kind 'member') follow the owner settings
   // in 🛡, not the tier: a tier change leaves them alone.
-  permissionChanged(gid: string, tier: PermissionTier, by: string): void {
+  permissionChanged(gid: string, groupTier: PermissionTier, by: string): void {
     for (const card of this.store.pendingApprovalsIn(gid)) {
       const a = card.meta.approval!;
       if (a.kind === 'member') continue;
+      // A personal AI never goes past the ceiling its owner set.
+      const tier = this.tierFor(gid, a.memberId, groupTier);
       if (tier === 'full' && a.kind !== 'outside') this.decide(a.id, true, `${by}（完全授权）`);
       if (tier === 'bypass') this.decide(a.id, true, `${by}（全部放行）`);
       if (tier === 'readonly') this.decide(a.id, false, `${by}（切换为只读）`);
     }
   }
 
+  // The tier a member works at: the group's, but never looser than the
+  // ceiling the owner of a personal AI gave it (readonly < default < full < bypass).
+  tierFor(groupId: string, memberId: string, groupTier = this.store.permission(groupId)): PermissionTier {
+    const myAgentId = this.store.getAgent(memberId).myAgentId;
+    const ceiling = myAgentId ? this.store.myAgentOf(myAgentId)?.ceiling : undefined;
+    return ceiling && TIER_ORDER.indexOf(ceiling) < TIER_ORDER.indexOf(groupTier) ? ceiling : groupTier;
+  }
+
   // What the host needs from the group to settle a member's permission
   // requests: the policy (read live), the audit log, and people's approval.
   private permits(groupId: string, memberId: string): PermitHooks {
     return {
-      policy: () => ({ tier: this.store.permission(groupId), rules: this.store.listRules(groupId) }),
-      audit: e => this.store.audit(groupId, e),
+      policy: async () => ({ tier: this.tierFor(groupId, memberId), rules: this.store.listRules(groupId) }),
+      audit: async e => this.store.audit(groupId, e),
       ask: (req, detail, reason, kind, rule, auditId) => this.askApproval(groupId, memberId, req, detail, reason, kind, rule, auditId),
     };
   }
@@ -568,7 +580,7 @@ export class AgentRunner {
     if (this.running.has(memberId) || this.starting.has(memberId)) throw new HttpError(409, `${agent.name} 正在工作，等它这一轮结束`);
     if (!agent.sessionId) throw new HttpError(400, `${agent.name} 还没有会话，不需要压缩`);
     const runtime = agent.runtime ?? 'claude-code';
-    if (!this.host.canCompact(runtime)) throw new HttpError(400, `${agent.name} 的运行方式不支持手动压缩；可以「重开会话」`);
+    if (!this.host.canCompact(runtime, this.store.getMember(agent.groupId, memberId))) throw new HttpError(400, `${agent.name} 的运行方式不支持手动压缩；可以「重开会话」`);
     const group = this.store.getGroup(agent.groupId, '');
     const me = this.store.getMember(agent.groupId, memberId);
     const workspace = this.defWorkspace(group, me);
@@ -583,7 +595,7 @@ export class AgentRunner {
     this.store.setAgentState(memberId, 'busy');
     this.hub.groupChanged(agent.groupId);
     try {
-      const r = await this.host.compact({ runtime, model: agent.model ?? '', sessionId: agent.sessionId, workspace, cwd, signal: abort.signal });
+      const r = await this.host.compact({ me, runtime, model: agent.model ?? '', sessionId: agent.sessionId, workspace, cwd, signal: abort.signal });
       if (r.window) this.store.setContext(memberId, { used: r.used ?? 0, window: r.window, at: Date.now() });
       this.store.addUnlistedSpend(agent.groupId, r.costUsd ?? 0);
       const fmt = (u: { used: number; window: number } | null | undefined) => (u ? (u.window === 100 ? `${u.used}%` : `${Math.round(u.used / 1000)}k`) : '?');
@@ -741,13 +753,16 @@ export class AgentRunner {
     const agent = this.store.getAgent(memberId);
     const runtime = agent.runtime ?? 'claude-code';
     const kind = runtimeKind(runtime);
-    if (!this.host.available(runtime)) {
-      if (!this.unavailableNoticed.has(memberId)) {
-        this.unavailableNoticed.add(memberId);
-        this.post(groupId, `⚠ ${agent.name} 的运行方式（${runtime}）在这台电脑上不可用，它不会回复。`);
+    const missing = this.host.unavailable(runtime, me);
+    if (missing) {
+      // Said once per reason: a node going offline and back says it again next time.
+      if (this.unavailableNoticed.get(memberId) !== missing) {
+        this.unavailableNoticed.set(memberId, missing);
+        this.post(groupId, `⚠ ${missing}`);
       }
       return;
     }
+    this.unavailableNoticed.delete(memberId);
 
     const fresh = agent.lastSeenId === 0 || !agent.sessionId;
     const since = fresh ? 0 : agent.lastSeenId;
@@ -776,9 +791,16 @@ export class AgentRunner {
     const turnDirs = (plan.length ? plan : (workspace?.dirs ?? []).map(d => ({ ...d, mode: 'follow' as const, base: '', branch: '' })))
       .map(d => ({ path: d.path, isGitRepo: d.isGitRepo, mode: d.mode, base: d.base, branch: d.branch }));
     const skills = def?.skills ?? [];
-    const prepared: PreparedTurn = await this.host.prepare({
-      group, me, workspace, dirs: turnDirs, runtime, readOnly: def?.snapshot.access === 'read', skills, permits: this.permits(groupId, memberId),
-    });
+    let prepared: PreparedTurn;
+    try {
+      prepared = await this.host.prepare({
+        group, me, workspace, dirs: turnDirs, runtime, readOnly: def?.snapshot.access === 'read', skills, permits: this.permits(groupId, memberId),
+      });
+    } catch (e) {
+      // e.g. its computer refused a folder, or a worktree could not be made: say so in the group.
+      this.post(groupId, `⚠ ${me.name} 没能开始这一轮：${(e as Error).message}`);
+      return;
+    }
     const dirs = prepared.dirs;
     for (const w of dirs.warnings) this.post(groupId, `⚠ ${w}`);
     if (this.store.storedState(groupId) === 'done') this.store.setStoredState(groupId, 'idle');
@@ -852,7 +874,7 @@ export class AgentRunner {
         effort: agent.effort ?? '',
         prompt: renderPrompt({
           me, groupName: group.name, members, ownerId: group.ownerId, creators: this.store.creatorMembers(groupId),
-          dirLines: dirs.lines, conflicts: dirs.conflicts, usesWorktrees: dirs.usesWorktrees, permission: this.store.permission(groupId),
+          dirLines: dirs.lines, conflicts: dirs.conflicts, usesWorktrees: dirs.usesWorktrees, permission: this.tierFor(groupId, memberId),
           tasks: group.tasks, history, fresh,
           updatedInstructions: def?.instructionsChanged && !fresh ? def.snapshot.instructions : undefined,
           skillList: skills.length && !skillRoot ? skills : undefined,

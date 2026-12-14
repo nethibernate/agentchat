@@ -288,6 +288,25 @@ const MIGRATIONS: string[] = [
   `,
   // v19 → v20: who brought the group owner in; its approvals go to them.
   `ALTER TABLE groups ADD COLUMN owner_by TEXT REFERENCES users(id) ON DELETE SET NULL;`,
+  // v20 → v21 (M12c): people's computers. A personal AI may run on one; the
+  // token is stored only as a hash, and a pairing code is good for one use.
+  `
+  CREATE TABLE nodes (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    last_seen_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE node_pairings (
+    code_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  ALTER TABLE my_agents ADD COLUMN node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;
+  `,
 ];
 
 export function openDb(file: string): DB {

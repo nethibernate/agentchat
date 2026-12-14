@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { AGENT_MODELS, DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type Member, type Message, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo, type Workspace } from '@agentchat/shared';
+import { AGENT_MODELS, DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type Member, type Message, type NodeInfo, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo, type Workspace } from '@agentchat/shared';
 import { api } from './api.ts';
 import type { ProcessView } from './Process.tsx';
 import type { DiffView } from './Diff.tsx';
@@ -23,6 +23,7 @@ interface State {
   workspaces: Workspace[];
   groups: Group[];
   users: UserInfo[];
+  nodes: NodeInfo[];                      // my computers (M12c)
   messages: Record<string, Message[]>; // by group id, ascending
   activeWs: string | null;
   activeGroup: string | null;
@@ -51,7 +52,7 @@ export const COLLAB = 'collab';
 export const spaceOf = (g: Group) => g.workspaceId ?? COLLAB;
 
 let state: State = {
-  me: null, workspaces: [], groups: [], users: [], messages: {},
+  me: null, workspaces: [], groups: [], users: [], nodes: [], messages: {},
   activeWs: null, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
   catalog: { models: AGENT_MODELS, runtimes: [], loaded: false },
   drafts: {}, composerFocus: 0,
@@ -208,6 +209,10 @@ export const actions = {
     set({ users: (await api<{ users: UserInfo[] }>('GET', '/api/users')).users });
   },
 
+  async loadNodes() {
+    set({ nodes: (await api<{ nodes: NodeInfo[] }>('GET', '/api/nodes')).nodes });
+  },
+
   selectWs(id: string) {
     set({ activeWs: id, activeGroup: null, inbox: false, side: null });
   },
@@ -275,6 +280,8 @@ export const actions = {
       set({ notifications: state.notifications.map(n => (ids.has(n.id) ? { ...n, read: true } : n)), unreadNotes: e.unread });
     } else if (e.type === 'users.changed') {
       actions.loadUsers().catch(() => {});
+    } else if (e.type === 'nodes.changed') {
+      actions.loadNodes().catch(() => {});
     }
   },
 

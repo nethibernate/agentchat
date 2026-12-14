@@ -158,6 +158,17 @@ export interface MyAgent {
   shareDiff: boolean;         // upload merged diffs (false: names and line counts only)
   groupBudgetUsd: number;     // most this AI may spend in one group; 0 = only the group budget
   avatar: string;
+  nodeId: string | null;      // the computer it runs on (M12c); null = the computer running AgentChat
+  createdAt: number;
+}
+
+// A person's computer connected to AgentChat (M12c): their AIs run there,
+// on their own folders, with their own CLI logins.
+export interface NodeInfo {
+  id: string;
+  name: string;               // e.g. "小王的笔记本"
+  online: boolean;
+  lastSeenAt: number | null;
   createdAt: number;
 }
 
@@ -181,6 +192,7 @@ export interface Member {
   userId: string | null;
   myAgentId: string | null; // agents in a collaboration group: the personal AI (my_agents) it is an instance of
   agentOwnerId?: string | null; // that personal AI's owner (a user id); they approve its requests
+  node?: { name: string; online: boolean } | null; // that personal AI runs on its owner's computer
   name: string;
   model: string | null;   // agents only: the model id passed to the runtime
   runtime: Runtime | null; // agents only: which program runs it
@@ -535,6 +547,7 @@ export type ServerEvent =
   | { type: 'notification.created'; notification: AppNotification }
   | { type: 'notifications.read'; ids: number[]; unread: number }
   | { type: 'workspace.upserted'; workspace: Workspace }
+  | { type: 'nodes.changed' }   // one of my computers came online, went offline, was added or removed
   | { type: 'users.changed' }   // someone joined, was disabled or enabled: refetch /api/users
   | { type: 'message.deleted'; groupId: string; id: number }
   | { type: 'group.deleted'; groupId: string };

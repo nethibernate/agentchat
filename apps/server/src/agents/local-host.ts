@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Runtime, SkillInfo } from '@agentchat/shared';
-import type { Store } from '../store.ts';
+import type { Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, CompactResult } from './adapter.ts';
 import { summarizeTool } from './adapter.ts';
 import { runtimeKind } from './catalog.ts';
@@ -10,7 +9,7 @@ import { insideAny } from './commands.ts';
 import type { AgentHost, CompactSpec, PermitResult, PrepareRequest, PreparedTurn, RunSpec } from './host.ts';
 import type { GroupToolServer } from './mcp-http.ts';
 import { decide } from './permissions.ts';
-import { AgentWorkspaces, type TurnDirs } from './workspace.ts';
+import { AgentWorkspaces, type TurnDirs, type WorktreeRecords } from './workspace.ts';
 
 export interface LocalHostOptions {
   mcp?: GroupToolServer;      // group tools over MCP for ACP agents
@@ -22,7 +21,7 @@ export interface LocalHostOptions {
 export class LocalHost implements AgentHost {
   private workspaces: AgentWorkspaces;
 
-  constructor(private store: Store, private adapters: Record<string, AgentAdapter>, private dataDir: string, private opts: LocalHostOptions) {
+  constructor(private store: WorktreeRecords, private adapters: Record<string, AgentAdapter>, private dataDir: string, private opts: LocalHostOptions) {
     this.workspaces = new AgentWorkspaces(store, opts.worktreeRoot, opts.protectedPaths);
   }
 
@@ -30,11 +29,16 @@ export class LocalHost implements AgentHost {
     return this.adapters[runtimeKind(runtime)];
   }
 
-  available(runtime: Runtime): boolean {
-    return !!this.adapter(runtime);
+  unavailable(runtime: Runtime, me: Member): string | null {
+    return this.adapter(runtime) ? null : `${me.name} 的运行方式（${runtime}）在这台电脑上不可用，它不会回复。`;
   }
 
-  canCompact(runtime: Runtime): boolean {
+  // The runtime kinds this computer can run (a node reports them to the Hub).
+  kinds(): string[] {
+    return Object.keys(this.adapters);
+  }
+
+  canCompact(runtime: Runtime, _me?: Member): boolean {
     return !!this.adapter(runtime)?.compact;
   }
 
@@ -49,6 +53,7 @@ export class LocalHost implements AgentHost {
     const skillRoot = skills.length && (kind === 'claude-code' || kind === 'codex') ? this.skillRoot(skills) : undefined;
     dirs.readRoots = [...skills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
     const approve = (r: ApprovalRequest) => this.permit(req, dirs, r);
+    const mcp = this.opts.mcp;
     let toolsReg: { url: string; release: () => void } | undefined;
     return {
       dirs: {
@@ -57,12 +62,12 @@ export class LocalHost implements AgentHost {
         skillRoot,
       },
       approve,
-      run: (spec: RunSpec) => {
-        const tier = permits.policy().tier;
+      run: async function* (this: void, spec: RunSpec) {
+        const tier = (await permits.policy()).tier;
         const editsAllowed = dirs.editsAllowed && tier !== 'readonly';
         // ACP agents reach the group tools over MCP at a per-turn URL.
-        if (kind === 'acp') toolsReg = this.opts.mcp?.register(spec.tools);
-        return adapter.run({
+        if (kind === 'acp') toolsReg = mcp?.register(spec.tools);
+        yield* adapter.run({
           runtime: req.runtime,
           model: spec.model,
           effort: spec.effort,
@@ -95,10 +100,10 @@ export class LocalHost implements AgentHost {
   // Settle a permission request: workspace rules first (reads, worktree
   // redirects, dir locks), then the group's tier and rules. Every decision
   // except routine workspace reads is written to the audit log.
-  private permit(turn: PrepareRequest, dirs: TurnDirs, req0: ApprovalRequest): Promise<PermitResult> {
+  private async permit(turn: PrepareRequest, dirs: TurnDirs, req0: ApprovalRequest): Promise<PermitResult> {
     const { group, me, workspace, permits } = turn;
     const groupId = group.id, memberId = me.id;
-    const { tier, rules } = permits.policy();
+    const { tier, rules } = await permits.policy();
     const roots = [...(workspace?.dirs.map(d => d.path) ?? []), ...turn.dirs.map(d => d.path),
       ...this.store.listWorktrees(groupId).map(w => w.path), ...(dirs.readRoots ?? [])];
     // Claude Code reports a "blocked path" for file commands even inside the
@@ -108,19 +113,19 @@ export class LocalHost implements AgentHost {
     const canEdit = dirs.editsAllowed && tier !== 'readonly';
     const auto = this.workspaces.autoDecide(groupId, workspace, dirs, req, canEdit);
     if (auto) {
-      if (!auto.allow) permits.audit({ memberId, tool: req.tool, detail, level: 'workspace', reason: auto.message ?? '', decision: 'auto-deny', decidedBy: null });
-      return Promise.resolve(auto);
+      if (!auto.allow) await permits.audit({ memberId, tool: req.tool, detail, level: 'workspace', reason: auto.message ?? '', decision: 'auto-deny', decidedBy: null });
+      return auto;
     }
     const d = decide(tier, rules, req, roots);
     if (d.kind === 'allow') {
-      permits.audit({ memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: d.byRule ? 'rule' : 'auto-allow', decidedBy: d.byRule ? `规则「${d.byRule}」` : null });
-      return Promise.resolve({ allow: true });
+      await permits.audit({ memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: d.byRule ? 'rule' : 'auto-allow', decidedBy: d.byRule ? `规则「${d.byRule}」` : null });
+      return { allow: true };
     }
     if (d.kind === 'deny') {
-      permits.audit({ memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: 'auto-deny', decidedBy: null });
-      return Promise.resolve({ allow: false, message: d.message });
+      await permits.audit({ memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: 'auto-deny', decidedBy: null });
+      return { allow: false, message: d.message };
     }
-    const auditId = permits.audit({ memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: 'pending', decidedBy: null });
+    const auditId = await permits.audit({ memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: 'pending', decidedBy: null });
     return permits.ask(req, detail, d.reason, d.approvalKind, d.rule, auditId);
   }
 
@@ -131,8 +136,8 @@ export class LocalHost implements AgentHost {
     return adapter.compact({ runtime: spec.runtime, model: spec.model, sessionId: spec.sessionId, cwd, signal: spec.signal });
   }
 
-  removeGroup(groupId: string): Promise<string[]> {
-    return this.workspaces.removeAll(groupId, this.store.listWorktrees(groupId));
+  removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
+    return this.workspaces.removeAll(groupId, trees);
   }
 
   // A folder that is both a Claude Code plugin and a Codex skills root,

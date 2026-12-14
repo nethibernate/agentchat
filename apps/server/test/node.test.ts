@@ -1,0 +1,175 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import WebSocket from 'ws';
+import { FakeAdapter, callTool, reply, type Script } from '../src/agents/fake.ts';
+import { NodeAgent } from '../src/node/client.ts';
+import { Peer, type Wire } from '../src/node/peer.ts';
+import { agentHarness } from './harness.ts';
+
+// M12c: an AI on its owner's own computer. The computer pairs with a
+// one-time code, keeps a socket to the Hub, and runs the AI's turns there
+// with its own CLIs and folders; the Hub keeps the chat and the approvals.
+
+let h: Awaited<ReturnType<typeof agentHarness>>;
+let nodeScript: Script = () => reply('from the node');
+const nodeFake = new FakeAdapter((req, i) => nodeScript(req, i));
+let nodeHome = '';
+let allowed: string[] = [];
+let n = 0;
+
+before(async () => {
+  h = await agentHarness();
+  const defs = join(h.srv.dir, 'global-defs', 'agents');
+  mkdirSync(defs, { recursive: true });
+  writeFileSync(join(defs, 'client-dev.md'), ['---', 'name: 客户端开发', 'model: claude-opus-5.5', 'access: write', '---', '你负责客户端代码。'].join('\n'));
+  nodeHome = mkdtempSync(join(tmpdir(), 'agentchat-node-'));
+});
+after(() => h.srv.app.close());
+beforeEach(() => { h.reset(); nodeFake.turns = []; nodeScript = () => reply('from the node'); });
+
+async function pairCode(name = 'laptop') {
+  const r = await h.owner.req('POST', '/api/nodes/pairing', { name });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  return r.data.code as string;
+}
+
+async function claim(code: string) {
+  return fetch(`${h.srv.base}/api/nodes/claim`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }),
+  }).then(async r => ({ status: r.status, data: await r.json() as any }));
+}
+
+// A paired computer, connected. Folders it allows are in `allowed`.
+async function connectNode(name = 'laptop' + ++n) {
+  const c = await claim(await pairCode(name));
+  assert.equal(c.status, 200, JSON.stringify(c.data));
+  const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${c.data.token}` } });
+  await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+  const agent = new NodeAgent({
+    adapters: { 'claude-code': nodeFake }, dataDir: nodeHome, worktreeRoot: join(nodeHome, 'wt'), allowedDirs: () => allowed,
+  });
+  const hello = await agent.attach(new Peer(ws as unknown as Wire), 'test-host');
+  return { ws, nodeId: c.data.node.id as string, token: c.data.token as string, hello };
+}
+
+const folder = () => { const d = join(h.srv.dir, `node-dir${++n}`); mkdirSync(d); return d; };
+
+test('a pairing code works once, and a wrong one is refused', async () => {
+  const code = await pairCode();
+  assert.match(code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+  const bad = await claim('AAAA-AAAA');
+  assert.equal(bad.status, 401);
+  // Typed in lower case without the dash: still the same code.
+  const ok = await claim(code.replace('-', '').toLowerCase());
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal((await claim(code)).status, 401, 'used once already');
+});
+
+test('a socket without a valid token is closed', async () => {
+  const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: 'Bearer nope' } });
+  const code = await new Promise<number>(res => ws.on('close', c => res(c)));
+  assert.equal(code, 4401);
+});
+
+test('my AI on my computer: folders are checked there and its turns run there', async () => {
+  const node = await connectNode();
+  assert.equal(node.hello.user, 'alice');
+  const listed = (await h.owner.req('GET', '/api/nodes')).data.nodes.find((x: any) => x.id === node.nodeId);
+  assert.equal(listed.online, true);
+
+  const dir = folder();
+  // Not allowed on that computer yet: saving fails with what to run there.
+  allowed = [];
+  const refused = await h.owner.req('POST', '/api/my-agents', { name: '客户端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId });
+  assert.equal(refused.status, 400);
+  assert.match(refused.data.error, /allow/);
+
+  allowed = [dir];
+  const saved = await h.owner.req('POST', '/api/my-agents', { name: '客户端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote' })).data.group;
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'follow' }] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const member = r.data.group.members.find((m: any) => m.name === '客户端');
+  assert.deepEqual(member.node, { name: listed.name, online: true });
+
+  nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'hello.txt'), 'hi'); return reply('done on the laptop'); };
+  await h.say(g.id, '@客户端 写个文件');
+  await h.idle(g.id);
+  assert.equal(nodeFake.turns.length, 1, 'the turn ran on the node');
+  assert.equal(h.fake.turns.length, 0, 'not on the Hub');
+  assert.deepEqual(nodeFake.turns[0]!.cwds, [dir]);
+  const last = (await h.messages(g.id)).filter(m => m.senderId === member.id).at(-1);
+  assert.equal(last.body, 'done on the laptop');
+
+  // The computer goes away: the AI says so instead of hanging.
+  node.ws.close();
+  await h.until(async () => !(await h.owner.req('GET', '/api/nodes')).data.nodes.find((x: any) => x.id === node.nodeId).online);
+  await h.say(g.id, '@客户端 还在吗');
+  await h.idle(g.id);
+  assert.equal(nodeFake.turns.length, 1);
+  const sys = (await h.messages(g.id)).filter(m => m.kind === 'system').map(m => m.body as string);
+  assert.ok(sys.some(b => b.includes('不在线')), sys.join('\n'));
+});
+
+test('a turn pointed at a folder the computer did not allow is refused there', async () => {
+  const node = await connectNode();
+  const dir = folder();
+  allowed = [dir];
+  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '服务端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote2' })).data.group;
+  await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'follow' }] });
+  // Later the owner takes the folder back on that computer.
+  allowed = [];
+  await h.say(g.id, '@服务端 改代码');
+  await h.idle(g.id);
+  assert.equal(nodeFake.turns.length, 0);
+  const all = await h.messages(g.id);
+  assert.ok(all.some(m => /没有允许使用/.test(m.body) || /没有允许使用/.test(m.meta?.error ?? '')), JSON.stringify(all.map(m => [m.body, m.meta?.error])));
+  node.ws.close();
+});
+
+test('from the node: approvals come to the AI\'s owner, and group tools run on the Hub', async () => {
+  const node = await connectNode();
+  const dir = folder();
+  allowed = [dir];
+  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '策划', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote3' })).data.group;
+  await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'follow' }] });
+
+  const firstId = (await h.messages(g.id))[0].id;
+  let allowedRun: { allow: boolean } | undefined;
+  let tool: { ok: boolean; text: string } | undefined;
+  nodeScript = async function* (req) {
+    tool = await callTool(req, 'read_message', { id: firstId });
+    allowedRun = await req.approve({ tool: 'Bash', input: { command: 'git push origin main' }, signal: req.signal });
+    yield* reply('built');
+  };
+  await h.say(g.id, '@策划 定下协议然后推送');
+  // The approval waits on the Hub, for the AI's owner.
+  const ap = await h.until(async () => (await h.owner.req('GET', `/api/groups/${g.id}/approvals`)).data.approvals?.[0]);
+  assert.match(ap.detail, /git push/);
+  const meId = (await h.owner.req('GET', '/api/me')).data.user?.id;
+  if (ap.approvers && meId) assert.deepEqual(ap.approvers, [meId]);
+  assert.equal((await h.owner.req('POST', `/api/approvals/${ap.id}`, { allow: true })).status, 200);
+  await h.idle(g.id);
+
+  assert.equal(allowedRun?.allow, true);
+  assert.equal(tool?.ok, true, tool?.text);
+  assert.match(tool!.text, /创建了群聊/, 'read on the Hub, from the group messages');
+  node.ws.close();
+});
+
+test('removing a computer disconnects it and its token stops working', async () => {
+  const node = await connectNode();
+  const closed = new Promise<number>(res => node.ws.on('close', c => res(c)));
+  const r = await h.owner.req('DELETE', `/api/nodes/${node.nodeId}`);
+  assert.equal(r.status, 200);
+  assert.equal(await closed, 4401);
+  const again = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${node.token}` } });
+  assert.equal(await new Promise<number>(res => again.on('close', c => res(c))), 4401);
+});

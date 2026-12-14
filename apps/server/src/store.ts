@@ -1,13 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import type {
   AppNotification, Approval, AuditDecision, AuditEntry, Decision, Group, GroupState, Member, MemberDirPlan, Message, MessageMeta,
-  MyAgent, NotificationKind, PendingQuestion, PermissionTier, Question, Task, Workspace, WorkspaceDir, WorktreeInfo,
+  MyAgent, MyAgentDir, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, Task, Workspace, WorkspaceDir, WorktreeInfo,
 } from '@agentchat/shared';
 import { AUTO_AVATARS, mentionsAll, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+import type { WorktreeSave } from './agents/workspace.ts';
 
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -90,8 +91,17 @@ const myAgentFromRow = (r: Row): MyAgent => ({
   id: String(r.id), userId: String(r.user_id), name: String(r.name), defId: String(r.def_id),
   dirs: JSON.parse(String(r.dirs ?? '[]')) as MyAgent['dirs'],
   ceiling: (r.ceiling as PermissionTier) ?? 'default', shareDiff: Number(r.share_diff) === 1,
-  groupBudgetUsd: Number(r.group_budget_usd), avatar: String(r.avatar ?? ''), createdAt: Number(r.created_at),
+  groupBudgetUsd: Number(r.group_budget_usd), avatar: String(r.avatar ?? ''),
+  nodeId: (r.node_id as string | null) ?? null, createdAt: Number(r.created_at),
 });
+
+// online is filled in by the node registry; the database knows only when it was last seen.
+const nodeFromRow = (r: Row): NodeInfo => ({
+  id: String(r.id), name: String(r.name), online: false,
+  lastSeenAt: r.last_seen_at == null ? null : Number(r.last_seen_at), createdAt: Number(r.created_at),
+});
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 const toNotification = (r: Row): AppNotification => ({
   id: Number(r.id), groupId: String(r.group_id), messageId: Number(r.message_id), kind: r.kind as NotificationKind,
@@ -217,8 +227,15 @@ export class Store {
     return r ? myAgentFromRow(r) : null;
   }
 
-  saveMyAgent(userId: string, input: { id?: string; name: string; defId: string; dirs: string[]; ceiling: PermissionTier; shareDiff: boolean; groupBudgetUsd: number; avatar?: string }): MyAgent {
-    const dirs = input.dirs.map(checkDir);
+  // dirs: checked here, or (an AI on someone's computer) already checked by
+  // that computer and passed in as MyAgentDir.
+  saveMyAgent(userId: string, input: {
+    id?: string; name: string; defId: string; dirs: (string | MyAgentDir)[]; ceiling: PermissionTier; shareDiff: boolean;
+    groupBudgetUsd: number; avatar?: string; nodeId?: string | null;
+  }): MyAgent {
+    const dirs = input.dirs.map(d => (typeof d === 'string' ? checkDir(d) : d));
+    const nodeId = input.nodeId ?? null;
+    if (nodeId) this.getNode(userId, nodeId);
     if (!dirs.length) throw new HttpError(400, '至少绑定一个目录');
     if (new Set(dirs.map(d => d.path.toLowerCase())).size !== dirs.length) throw new HttpError(400, '目录重复');
     const clash = (this.db.prepare('SELECT id FROM my_agents WHERE user_id = ? AND name = ?').get(userId, input.name) as Row | undefined)?.id;
@@ -227,11 +244,11 @@ export class Store {
     const avatar = input.avatar ?? '';
     if (input.id) {
       this.getMyAgent(userId, input.id);
-      this.db.prepare('UPDATE my_agents SET name = ?, def_id = ?, dirs = ?, ceiling = ?, share_diff = ?, group_budget_usd = ?, avatar = ? WHERE id = ?')
-        .run(input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, id);
+      this.db.prepare('UPDATE my_agents SET name = ?, def_id = ?, dirs = ?, ceiling = ?, share_diff = ?, group_budget_usd = ?, avatar = ?, node_id = ? WHERE id = ?')
+        .run(input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, nodeId, id);
     } else {
-      this.db.prepare('INSERT INTO my_agents (id, user_id, name, def_id, dirs, ceiling, share_diff, group_budget_usd, avatar, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, userId, input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, Date.now());
+      this.db.prepare('INSERT INTO my_agents (id, user_id, name, def_id, dirs, ceiling, share_diff, group_budget_usd, avatar, node_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, userId, input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, nodeId, Date.now());
     }
     return this.getMyAgent(userId, id);
   }
@@ -241,6 +258,73 @@ export class Store {
   deleteMyAgent(userId: string, id: string): void {
     this.getMyAgent(userId, id);
     this.db.prepare('DELETE FROM my_agents WHERE id = ?').run(id);
+  }
+
+  // ---- people's computers (M12c) ----
+  // A pairing code is shown once in the page and typed into the node's
+  // command line; it is good for 10 minutes and one use.
+  createPairing(userId: string, name: string, code: string): number {
+    const expiresAt = Date.now() + 10 * 60_000;
+    this.db.prepare('DELETE FROM node_pairings WHERE expires_at < ?').run(Date.now());
+    this.db.prepare('INSERT INTO node_pairings (code_hash, user_id, name, expires_at) VALUES (?, ?, ?, ?)').run(sha256(code), userId, name, expiresAt);
+    return expiresAt;
+  }
+
+  // Trade a pairing code for a node; the token is kept only as a hash.
+  claimPairing(code: string, token: string): NodeInfo & { userId: string } {
+    return tx(this.db, () => {
+      const r = this.db.prepare('SELECT * FROM node_pairings WHERE code_hash = ?').get(sha256(code)) as Row | undefined;
+      if (!r || Number(r.expires_at) < Date.now()) throw new HttpError(401, '配对码无效或已过期，请在网页「我的电脑」里重新生成');
+      this.db.prepare('DELETE FROM node_pairings WHERE code_hash = ?').run(sha256(code));
+      const id = randomUUID();
+      this.db.prepare('INSERT INTO nodes (id, user_id, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(id, String(r.user_id), String(r.name), sha256(token), Date.now());
+      return { ...this.getNode(String(r.user_id), id), userId: String(r.user_id) };
+    });
+  }
+
+  nodeForToken(token: string): (NodeInfo & { userId: string }) | null {
+    const r = this.db.prepare('SELECT * FROM nodes WHERE token_hash = ?').get(sha256(token)) as Row | undefined;
+    return r ? { ...nodeFromRow(r), userId: String(r.user_id) } : null;
+  }
+
+  listNodes(userId: string): NodeInfo[] {
+    return (this.db.prepare('SELECT * FROM nodes WHERE user_id = ? ORDER BY created_at').all(userId) as Row[])
+      .map(nodeFromRow).map(n => ({ ...n, online: this.nodeOnline(n.id) }));
+  }
+
+  getNode(userId: string, id: string): NodeInfo {
+    const r = this.db.prepare('SELECT * FROM nodes WHERE id = ? AND user_id = ?').get(id, userId) as Row | undefined;
+    if (!r) throw new HttpError(404, '没有这台电脑');
+    return nodeFromRow(r);
+  }
+
+  // Name and owner of a node by id (a member's computer, whoever asks).
+  nodeById(id: string): (NodeInfo & { userId: string }) | null {
+    const r = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) as Row | undefined;
+    return r ? { ...nodeFromRow(r), userId: String(r.user_id) } : null;
+  }
+
+  touchNode(id: string): void {
+    this.db.prepare('UPDATE nodes SET last_seen_at = ? WHERE id = ?').run(Date.now(), id);
+  }
+
+  // Its AIs go back to "no computer" (ON DELETE SET NULL) and cannot run until given one.
+  deleteNode(userId: string, id: string): void {
+    this.getNode(userId, id);
+    this.db.prepare('DELETE FROM nodes WHERE id = ?').run(id);
+  }
+
+  // The computer a group member runs on, or null for this one.
+  // Groups with an AI that runs on this computer.
+  groupsOfNode(nodeId: string): string[] {
+    return (this.db.prepare('SELECT DISTINCT m.group_id FROM members m JOIN my_agents a ON a.id = m.my_agent_id WHERE a.node_id = ?').all(nodeId) as Row[])
+      .map(r => String(r.group_id));
+  }
+
+  nodeOfMember(memberId: string): string | null {
+    const r = this.db.prepare('SELECT a.node_id FROM members m JOIN my_agents a ON a.id = m.my_agent_id WHERE m.id = ?').get(memberId) as Row | undefined;
+    return (r?.node_id as string | null | undefined) ?? null;
   }
 
   // Groups whose agent member is an instance of this personal AI.
@@ -292,10 +376,16 @@ export class Store {
   // ---- groups ----
   members(groupId: string): Member[] {
     const owners = new Map((this.db.prepare(
-      'SELECT a.id, a.user_id FROM my_agents a JOIN members m ON m.my_agent_id = a.id WHERE m.group_id = ?').all(groupId) as Row[])
-      .map(r => [String(r.id), String(r.user_id)]));
+      `SELECT a.id, a.user_id, a.node_id, n.name AS node_name FROM my_agents a JOIN members m ON m.my_agent_id = a.id
+       LEFT JOIN nodes n ON n.id = a.node_id WHERE m.group_id = ?`).all(groupId) as Row[])
+      .map(r => [String(r.id), r]));
     return (this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? ORDER BY rowid`).all(groupId) as Row[])
-      .map(toMember).map(m => (m.myAgentId ? { ...m, agentOwnerId: owners.get(m.myAgentId) ?? null } : m));
+      .map(toMember).map(m => {
+        const o = m.myAgentId ? owners.get(m.myAgentId) : undefined;
+        if (!m.myAgentId) return m;
+        const node = o?.node_id ? { name: String(o.node_name), online: this.nodeOnline(String(o.node_id)) } : null;
+        return { ...m, agentOwnerId: o ? String(o.user_id) : null, node };
+      });
   }
 
   memberForUser(groupId: string, userId: string): Member | null {
@@ -339,6 +429,8 @@ export class Store {
 
   // AI members queued to run again (the runner keeps that, in memory).
   queuedIn: (groupId: string) => string[] = () => [];
+  // Set by the node registry: whether that computer is connected now.
+  nodeOnline: (nodeId: string) => boolean = () => false;
 
   // 1. an approval is pending → need-user   2. the owner marked it done → done
   // 3. an agent is working → running        4. an AI asked a person → need-user
@@ -622,7 +714,7 @@ export class Store {
   }
 
   // Insert or update; fields not given keep their stored value.
-  saveWorktree(w: Pick<WorktreeInfo, 'memberId' | 'repo' | 'path' | 'branch'> & { groupId: string } & Partial<WorktreeInfo> & { conflictFiles?: string[] }): void {
+  saveWorktree(w: WorktreeSave): void {
     const cur = this.getWorktree(w.memberId, w.repo);
     const v = {
       state: w.state ?? cur?.state ?? 'clean', note: w.note ?? cur?.note ?? '',

@@ -190,6 +190,7 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
                 {m.kind === 'agent' ? (
                   <div className="m-sub">
                     {modelLine(m).split(' · ')[0]}
+                    {m.node && <span title={`在 ${m.node.name} 上运行，改那台电脑上的目录`}>{' · '}{m.node.name}</span>}
                     {hasEfforts(m) && <>{' · '}
                       {isOwner
                         ? <select className="eff" aria-label="effort" value={m.effort ?? ''} onChange={e => setEffort(g.id, m.id, e.target.value)}>

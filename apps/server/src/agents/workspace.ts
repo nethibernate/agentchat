@@ -1,7 +1,6 @@
 import { existsSync, readdirSync, rmdirSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Group, Member, Workspace, WorktreeInfo } from '@agentchat/shared';
-import type { Store } from '../store.ts';
 import type { ApprovalRequest } from './adapter.ts';
 import type { TurnDirSpec } from './host.ts';
 import {
@@ -26,6 +25,16 @@ export interface TurnDirs {
 
 export type TreeOutcome = MergeOutcome & { tree: Tree };
 
+// Where worktree state is kept: the Hub's database (the Store), or, on a
+// node, a copy of this member's records that saves go back to the Hub.
+export type SavedWorktree = WorktreeInfo & { conflictFiles: string[] };
+export type WorktreeSave = Pick<WorktreeInfo, 'memberId' | 'repo' | 'path' | 'branch'> & { groupId: string } & Partial<WorktreeInfo> & { conflictFiles?: string[] };
+export interface WorktreeRecords {
+  getWorktree(memberId: string, repo: string): SavedWorktree | null;
+  saveWorktree(w: WorktreeSave): void;
+  listWorktrees(groupId: string): WorktreeInfo[];
+}
+
 const READ_TOOLS = /^(Read|Grep|Glob|LS|NotebookRead)$/;
 const WRITE_TOOLS = /^(Edit|Write|MultiEdit|NotebookEdit)$/;
 const key = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
@@ -41,7 +50,7 @@ export class AgentWorkspaces {
   // protectedPaths: AgentChat's own data (the database with every group's
   // messages and the accounts, API models' conversations). File tools may
   // neither read nor write them, even when they sit inside a workspace.
-  constructor(private store: Store, private root: string, private protectedPaths: string[] = []) {}
+  constructor(private store: WorktreeRecords, private root: string, private protectedPaths: string[] = []) {}
 
   async prepare(group: Group, me: Member, specs: TurnDirSpec[], opts: { readOnly?: boolean } = {}): Promise<TurnDirs> {
     const d: TurnDirs = { cwds: [], trees: [], owned: [], readOnly: [], lines: [], conflicts: [], warnings: [], editsAllowed: true };

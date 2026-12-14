@@ -3,7 +3,7 @@ import type { AgentDefInfo, DefLibrary, Group, MyAgent, MemberDirPlan } from '@a
 import { DEF_SCOPE_LABEL, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
-import { Avatar, repoName } from './parts.tsx';
+import { Avatar, ago, repoName } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { Modal, useSubmit } from './Modals.tsx';
 
@@ -24,9 +24,11 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
   const groups = useStore(s => s.groups);
   const activeGroup = useStore(s => s.activeGroup);
   const group = groups.find(g => g.id === activeGroup && g.mode === 'collab');
+  const nodes = useStore(s => s.nodes);
   const load = async () => setList((await api<{ agents: Listed[] }>('GET', '/api/my-agents')).agents);
   useEffect(() => {
     void load().catch(e => setError((e as Error).message));
+    actions.loadNodes().catch(() => {});
     api<DefLibrary>('GET', '/api/defs').then(l => setRoles(l.agents.filter(a => !a.shadowedBy && ROLE_SCOPES.includes(a.scope)))).catch(() => {});
   }, []);
 
@@ -56,7 +58,10 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
               <Avatar m={{ name: a.name, def: { avatar: a.avatar || role?.avatar } }} />
               <div className="def-info">
                 <b>{a.name}<small>{role ? `${role.name} · ${DEF_SCOPE_LABEL[role.scope]}` : `角色 ${a.defId} 找不到`}</small></b>
-                <div className="def-sub">{a.dirs.map(d => `${repoName(d.path)}${d.isGitRepo ? '' : '（非 git）'}`).join('、')}</div>
+                <div className="def-sub">{(() => {
+                  const n = a.nodeId ? nodes.find(x => x.id === a.nodeId) : null;
+                  return a.nodeId ? <span className={n?.online ? '' : 'c-err'}>{n ? `${n.name}${n.online ? '' : '（离线）'}` : '电脑已移除'} · </span> : null;
+                })()}{a.dirs.map(d => `${repoName(d.path)}${d.isGitRepo ? '' : '（非 git）'}`).join('、')}</div>
                 <div className="def-desc">权限上限：{PERMISSION_TIERS[a.ceiling].label} · diff {a.shareDiff ? '上传' : '不上传（只报文件名和行数）'}{a.groupBudgetUsd ? ` · 每群最多 $${a.groupBudgetUsd}` : ''}</div>
                 {a.instances.length > 0 && <div className="muted small">在群：{a.instances.map(i => i.name).join('、')}</div>}
               </div>
@@ -70,6 +75,7 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
           );
         })}
       {!group && list?.length ? <div className="muted small">打开一个协作群后再来这里，就能把 AI 拉进那个群。</div> : null}
+      <Computers />
     </Modal>
   );
 }
@@ -117,8 +123,11 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
   const [ceiling, setCeiling] = useState<PermissionTier>(agent?.ceiling ?? 'default');
   const [shareDiff, setShareDiff] = useState(agent?.shareDiff ?? false);
   const [budget, setBudget] = useState(String(agent?.groupBudgetUsd ?? 5));
+  const nodes = useStore(s => s.nodes);
+  const [nodeId, setNodeId] = useState<string | null>(agent?.nodeId ?? null);
+  const node = nodes.find(n => n.id === nodeId);
   const { busy, error, run } = useSubmit(async () => {
-    const body = { name, defId, dirs: dirs.map(d => d.trim()).filter(Boolean), ceiling, shareDiff, groupBudgetUsd: Number(budget) || 0 };
+    const body = { name, defId, dirs: dirs.map(d => d.trim()).filter(Boolean), ceiling, shareDiff, groupBudgetUsd: Number(budget) || 0, nodeId };
     await api(agent ? 'PUT' : 'POST', agent ? `/api/my-agents/${agent.id}` : '/api/my-agents', body);
     onSaved();
   });
@@ -136,7 +145,16 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
           </select>
         )}
         {role?.description && <small className="muted">{role.description}</small>}</div>
-      <div className="field"><label>工作目录（你电脑上的绝对路径，至少一个）</label>
+      <div className="field"><label>在哪台电脑上运行</label>
+        <select value={nodeId ?? ''} onChange={e => setNodeId(e.target.value || null)}>
+          <option value="">运行 AgentChat 的这台电脑</option>
+          {nodes.map(n => <option key={n.id} value={n.id}>{n.name}{n.online ? '' : '（离线）'}</option>)}
+          {nodeId && !node && <option value={nodeId}>已移除的电脑</option>}
+        </select>
+        <small className="muted">{nodeId
+          ? `目录在 ${node?.name ?? '那台电脑'} 上检查，必须是它用 allow 放行过的目录；保存时那台电脑要在线。`
+          : '在下面「我的电脑」里连上自己的电脑后，AI 就能改你本机的代码、用你本机登录的 Claude/Codex。'}</small></div>
+      <div className="field"><label>工作目录（{nodeId ? '那台电脑' : '这台电脑'}上的绝对路径，至少一个）</label>
         {dirs.map((d, i) => (
           <div className="dir-row" key={i}>
             <input value={d} placeholder="D:\game\client" onChange={e => setDirs(dirs.map((x, j) => (j === i ? e.target.value : x)))} />
@@ -157,5 +175,50 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
       <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
         <button className="btn primary" disabled={busy || !name.trim() || !defId || !dirs.some(d => d.trim())} onClick={run}>保存</button></div>
     </Modal>
+  );
+}
+
+// My computers: pair one with a code it types into agentchat-node, see which
+// are online, remove one (its token stops working at once).
+function Computers() {
+  const nodes = useStore(s => s.nodes);
+  const [name, setName] = useState('');
+  const [code, setCode] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [error, setError] = useState('');
+  const pair = useSubmit(async () => {
+    setCode(await api<{ code: string; expiresAt: number }>('POST', '/api/nodes/pairing', { name: name.trim() }));
+  });
+  const remove = async (id: string, n: string) => {
+    if (!confirm(`移除「${n}」？它马上断开，跑在它上面的 AI 会停用，直到你给它们换一台电脑。`)) return;
+    try { await api('DELETE', `/api/nodes/${id}`); await actions.loadNodes(); } catch (e) { setError((e as Error).message); }
+  };
+  const hub = location.origin;
+  return (
+    <section className="computers">
+      <h4 className="plan-h">我的电脑 <small>AI 在你自己的电脑上运行，改那里的代码</small></h4>
+      {nodes.map(n => (
+        <div key={n.id} className="def-card">
+          <span className={`node-dot ${n.online ? 'on' : ''}`} />
+          <div className="def-info"><b>{n.name}<small>{n.online ? '在线' : n.lastSeenAt ? `离线 · ${ago(n.lastSeenAt)}在线过` : '还没连上过'}</small></b></div>
+          <div className="def-act"><button className="btn ghost sm danger" onClick={() => remove(n.id, n.name)}>移除</button></div>
+        </div>
+      ))}
+      {error && <div className="error">{error}</div>}
+      {code ? (
+        <div className="pair-box">
+          <div>在那台电脑上，进入 AgentChat 代码目录运行（10 分钟内有效，只能用一次）：</div>
+          <pre className="ap-cmd">npm run node -w @agentchat/server -- pair {hub} {code.code}</pre>
+          <div>再放行 AI 能用的目录，然后保持运行：</div>
+          <pre className="ap-cmd">{String.raw`npm run node -w @agentchat/server -- allow D:\game\client`}{'\n'}npm run node -w @agentchat/server</pre>
+          <button className="btn ghost sm" onClick={() => { setCode(null); setName(''); }}>完成</button>
+        </div>
+      ) : (
+        <div className="dir-row">
+          <input value={name} placeholder="给这台电脑起个名字，例如「小王的笔记本」" maxLength={60} onChange={e => setName(e.target.value)} />
+          <button className="btn sm" disabled={pair.busy || !name.trim()} onClick={pair.run}>生成配对码</button>
+        </div>
+      )}
+      {pair.error && <div className="error">{pair.error}</div>}
+    </section>
   );
 }

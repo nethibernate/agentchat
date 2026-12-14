@@ -28,6 +28,9 @@ import { apiTriage, claudeTriage, TRIAGE_DEFAULTS, type Triage } from './agents/
 import { registerDefRoutes } from './defs-routes.ts';
 import { registerThemeRoutes } from './theme-routes.ts';
 import { ThemeLibrary } from './themes.ts';
+import { LocalHost } from './agents/local-host.ts';
+import { NodeRegistry, RemoteHost, RoutingHost } from './node/remote-host.ts';
+import { checkDirsOnNode, registerNodeRoutes } from './node/routes.ts';
 
 const COOKIE = 'ac_session';
 
@@ -106,13 +109,24 @@ export async function buildApp(opts: AppOptions) {
     const cfg = catalog.apiConfig(m.runtime);
     return cfg ? apiTriage(cfg, m) : null;
   };
-  const runner = new AgentRunner(store, hub, adapters, dataDir, {
-    mcp, defs: { library, models }, triage, worktreeRoot: opts.worktreeRoot ?? join(homedir(), '.agentchat', 'wt'),
-    protectedPaths: [
-      ...(opts.dbFile === ':memory:' ? [] : ['', '-wal', '-shm', '-journal'].map(s => resolve(opts.dbFile) + s)),
-      join(dataDir, 'api-sessions'),
-    ],
+  const protectedPaths = [
+    ...(opts.dbFile === ':memory:' ? [] : ['', '-wal', '-shm', '-journal'].map(s => resolve(opts.dbFile) + s)),
+    join(dataDir, 'api-sessions'),
+  ];
+  // AIs run on this computer, or on their owner's (a paired node).
+  const nodes = new NodeRegistry(store);
+  const localHost = new LocalHost(store, adapters, dataDir, {
+    mcp, worktreeRoot: opts.worktreeRoot ?? join(homedir(), '.agentchat', 'wt'), protectedPaths,
   });
+  const runner = new AgentRunner(store, hub, adapters, dataDir, {
+    mcp, defs: { library, models }, triage, host: new RoutingHost(store, localHost, new RemoteHost(store, nodes)),
+  });
+  // A computer came online or went offline: groups with its AIs show it.
+  nodes.onChange = nodeId => {
+    for (const gid of store.groupsOfNode(nodeId)) hub.groupChanged(gid, []);
+    const n = store.nodeById(nodeId);
+    if (n) hub.send(n.userId, { type: 'nodes.changed' });
+  };
   const app = Fastify({ logger: false });
   const share = new LanShare(app, {
     envHost: opts.envHost, webBuilt: !!opts.webDist && existsSync(opts.webDist), addresses: opts.lanAddresses,
@@ -403,12 +417,16 @@ export async function buildApp(opts: AppOptions) {
     shareDiff: z.boolean().default(false),
     groupBudgetUsd: z.number().min(0).max(10_000).default(5),   // 0 = only the group budget limits it
     avatar: z.string().max(40).optional(),
+    nodeId: z.string().nullable().default(null),   // runs on one of my computers; null = on the Hub's
   });
+  // Folders of an AI on one of my computers are checked there, not here.
+  const myAgentInput = async (userId: string, body: z.infer<typeof myAgentBody>) =>
+    body.nodeId ? { ...body, dirs: await checkDirsOnNode(nodes, store, userId, body.nodeId, body.dirs) } : body;
 
   app.post('/api/my-agents', async req => {
     const user = requireUser(req);
     const body = myAgentBody.parse(req.body);
-    return { agent: store.saveMyAgent(user.id, body) };
+    return { agent: store.saveMyAgent(user.id, await myAgentInput(user.id, body)) };
   });
 
   app.put('/api/my-agents/:id', async req => {
@@ -416,7 +434,7 @@ export async function buildApp(opts: AppOptions) {
     const { id } = z.object({ id: z.string() }).parse(req.params);
     store.getMyAgent(user.id, id);
     const body = myAgentBody.parse(req.body);
-    return { agent: store.saveMyAgent(user.id, { ...body, id }) };
+    return { agent: store.saveMyAgent(user.id, { ...await myAgentInput(user.id, body), id }) };
   });
 
   app.delete('/api/my-agents/:id', async req => {
@@ -474,6 +492,11 @@ export async function buildApp(opts: AppOptions) {
     hub.groupChanged(id, msgs);
     const member = store.members(id).find(m => m.myAgentId === agent.id)!;
     return { group: store.getGroup(id, user.id), memberId: member.id, dirs: plan };
+  });
+
+  registerNodeRoutes(app, {
+    store, nodes, requireUser, hub, throttle,
+    userOf: id => auth.listUsersInfo([]).find(u => u.id === id),
   });
 
   // ---- groups ----
@@ -944,5 +967,5 @@ export async function buildApp(opts: AppOptions) {
     socket.on('close', () => auth.touch(user.id));
   });
 
-  return { app, db, runner, catalog, share };
+  return { app, db, runner, catalog, share, nodes };
 }

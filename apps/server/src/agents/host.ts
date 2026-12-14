@@ -1,4 +1,4 @@
-import type { Approval, AuditEntry, DirMode, Group, Member, PermissionTier, Runtime, SkillInfo, Workspace } from '@agentchat/shared';
+import type { Approval, AuditEntry, DirMode, Group, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from './adapter.ts';
 import type { TreeOutcome } from './workspace.ts';
 
@@ -17,8 +17,9 @@ export type PermitResult = { allow: boolean; message?: string };
 // What the runner provides to the host for permission requests.
 export interface PermitHooks {
   // Read at each request: the tier and rules may change during a turn.
-  policy(): { tier: PermissionTier; rules: string[] };
-  audit(e: Omit<AuditEntry, 'id' | 'createdAt'>): number;
+  // (On a node this is a round trip to the Hub.)
+  policy(): Promise<{ tier: PermissionTier; rules: string[] }>;
+  audit(e: Omit<AuditEntry, 'id' | 'createdAt'>): Promise<number>;
   // A person has to decide. Resolves when they do (or the card expires).
   ask(req: ApprovalRequest, detail: string, reason: string, kind: Approval['kind'], rule: string | null, auditId: number): Promise<PermitResult>;
 }
@@ -82,6 +83,7 @@ export interface PreparedTurn {
 }
 
 export interface CompactSpec {
+  me: Member;
   runtime: Runtime;
   model: string;
   sessionId: string;
@@ -91,10 +93,13 @@ export interface CompactSpec {
 }
 
 export interface AgentHost {
-  available(runtime: Runtime): boolean;
-  canCompact(runtime: Runtime): boolean;
+  // Why this member cannot take a turn right now (its runtime is missing, its
+  // computer is offline), or null when it can.
+  unavailable(runtime: Runtime, me: Member): string | null;
+  canCompact(runtime: Runtime, me: Member): boolean;
   prepare(req: PrepareRequest): Promise<PreparedTurn>;
   compact(spec: CompactSpec): Promise<CompactResult>;
-  // The group is being deleted: remove its worktrees. Returns branches kept because they hold unmerged work.
-  removeGroup(groupId: string): Promise<string[]>;
+  // The group is being deleted: remove these worktrees (its members').
+  // Returns branches kept because they hold unmerged work.
+  removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]>;
 }

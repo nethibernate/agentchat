@@ -153,12 +153,13 @@ test('a role on my computer may use a model only that computer has', async () =>
   const saved = await h.owner.req('POST', '/api/my-agents', { name: '本机AI', defId: 'local-model', dirs: [dir], nodeId: node.nodeId });
   assert.equal(saved.status, 200, JSON.stringify(saved.data));
   const g = (await h.owner.req('POST', '/api/groups', { name: 'node-models' + ++n })).data.group;
-  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'follow' }] });
+  // The page got the model from that computer's own list and sends it; the Hub records it.
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'follow' }], model: nodeOnly });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   const member = r.data.group.members.find((m: any) => m.name === '本机AI');
   assert.equal(member.model, 'node-only');
 
-  // A model that computer does not have is refused, naming it.
+  // Without the model from the page, the Hub cannot record what it does not know.
   const bad = ['---', 'name: 没有的模型', 'model: codex-ghost', '---', 'hi'].join('\n');
   assert.equal((await h.owner.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'local-bad', content: bad })).status, 200);
   const dir2 = folder();
@@ -169,6 +170,16 @@ test('a role on my computer may use a model only that computer has', async () =>
   const r2 = await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: saved2.data.agent.id, dirs: [{ path: dir2, mode: 'follow' }] });
   assert.equal(r2.status, 400);
   assert.match(r2.data.error, /codex-ghost/);
+
+  // Whatever the page sends is recorded without the Hub checking it; the computer refuses when it runs.
+  const ghost = { id: 'ghost', model: 'ghost', runtime: 'codex', provider: 'x', client: 'Codex CLI', efforts: [], defaultEffort: '' };
+  const r3 = await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: saved2.data.agent.id, dirs: [{ path: dir2, mode: 'follow' }], model: ghost });
+  assert.equal(r3.status, 200, JSON.stringify(r3.data));
+  await h.say(g2.id, '@缺模型AI 在吗');
+  await h.idle(g2.id);
+  const sys = (await h.messages(g2.id)).filter(m => m.kind === 'system').map(m => m.body as string);
+  assert.ok(sys.some(b => b.includes('不可用')), sys.join('\n'));
+  assert.equal(nodeFake.turns.length, 0, 'the turn never reached the computer');
 });
 
 test('worktrees on my computer: measured and cleaned there; offline, they stay', async () => {

@@ -23,7 +23,7 @@ import { ApiAdapter } from './agents/api.ts';
 import { GroupToolServer } from './agents/mcp-http.ts';
 import { LanShare } from './share.ts';
 import { Throttle } from './throttle.ts';
-import { catalogLookup, composeDef, DefinitionLibrary, ID_RULE, type ModelLookup } from './agents/library.ts';
+import { composeDef, DefinitionLibrary, ID_RULE, type ModelLookup } from './agents/library.ts';
 import type { TagOverrides } from './agents/model-meta.ts';
 import { apiTriage, claudeTriage, TRIAGE_DEFAULTS, type Triage } from './agents/triage.ts';
 import { registerDefRoutes } from './defs-routes.ts';
@@ -33,7 +33,7 @@ import { LocalHost } from './agents/local-host.ts';
 import { REQUIREMENT_DOC, starterDocs } from './agents/starter-docs.ts';
 import { larkCli, larkFetchDoc } from './agents/lark.ts';
 import { NodeRegistry, RemoteHost, RoutingHost } from './node/remote-host.ts';
-import { checkDirsOnNode, modelsOnNode, registerNodeRoutes } from './node/routes.ts';
+import { checkDirsOnNode, registerNodeRoutes } from './node/routes.ts';
 
 const COOKIE = 'ac_session';
 
@@ -489,6 +489,13 @@ export async function buildApp(opts: AppOptions) {
         sparse: sparsePaths.optional(),   // this group only; default: what the AI's folder says
       })).optional(),
       effort: z.string().optional(),
+      // The model the person picked, from their own computer's list. The Hub
+      // records it as given; whether it can run is decided where it runs.
+      model: z.object({
+        id: z.string().min(1).max(200), model: z.string().max(200).default(''), runtime: z.string().min(1).max(200),
+        provider: z.string().max(100).default(''), client: z.string().max(100).default(''),
+        efforts: z.array(z.string().max(20)).max(20).default([]), defaultEffort: z.string().max(20).default(''),
+      }).optional(),
     }).parse(req.body);
     const agent = store.getMyAgent(user.id, body.agentId);
     if (store.members(id).some(m => m.myAgentId === agent.id)) throw new HttpError(409, `${agent.name} 已经在这个群里了`);
@@ -509,13 +516,13 @@ export async function buildApp(opts: AppOptions) {
     });
     // The role is looked up the way its turns will: the AI's own folders, then its owner's personal roles.
     const ownWs: Workspace = { id: `agent-${agent.id}`, name: group.name, createdAt: 0, dirs: agent.dirs.map(x => ({ path: x.path, isGitRepo: x.isGitRepo })) };
-    // On one of the person's own computers, the model must be one that computer can run.
-    const nodeCatalog = agent.nodeId ? await modelsOnNode(nodes, store, user.id, agent.nodeId) : undefined;
-    const lookup = nodeCatalog ? catalogLookup(() => nodeCatalog) : models;
-    const d = library.resolve(agent.defId, ownWs, lookup, user.id);
+    // The page got the model from the AI's own computer. The Hub records what
+    // it was given and does not check it; that computer says no when it runs.
+    const d = library.resolve(agent.defId, ownWs, models, user.id, { lenientModel: true });
     if (!d) throw new HttpError(400, `找不到 ${agent.name} 的 AI 成员定义：${agent.defId}`);
-    if (d.problems.length || !d.model) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
-    const model = lookup.get(d.model)!;
+    if (d.problems.length) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
+    const model = body.model as AgentModel | undefined ?? catalog.get(d.model ?? '');
+    if (!model) throw new HttpError(400, `「${d.name}」的模型 ${d.model ?? '（没写）'} 不在请求里，这台 Hub 上也不认识。先在「我的 AI」里重新选一个模型`);
     const snapshot = {
       scope: d.scope, name: agent.name, description: d.description, access: d.access, avatar: agent.avatar || d.avatar,
       instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort, ...(d.scope === 'personal' ? { userId: user.id } : {}),

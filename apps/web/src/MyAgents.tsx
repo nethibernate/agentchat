@@ -67,7 +67,7 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
                 {a.instances.length > 0 && <div className="muted small">在群：{a.instances.map(i => i.name).join('、')}</div>}
               </div>
               <div className="def-act">
-                {group && !here && <JoinButton agent={a} group={group} onDone={load} />}
+                {group && !here && <JoinButton agent={a} role={roles.find(r => r.id === a.defId)} group={group} onDone={load} />}
                 {here && <span className="tag">已在本群</span>}
                 <button className="btn ghost sm" onClick={() => setEdit(a)}>编辑</button>
                 <button className="btn ghost sm danger" onClick={() => remove(a)}>删除</button>
@@ -83,12 +83,22 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
 
 // Bring one AI into the open collaboration group. A git folder defaults to the
 // group's own branch; it may instead follow the main checkout.
-function JoinButton({ agent, group, onDone }: { agent: Listed; group: Group; onDone: () => Promise<void> }) {
+function JoinButton({ agent, role, group, onDone }: { agent: Listed; role: AgentDefInfo | undefined; group: Group; onDone: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [modes, setModes] = useState<Record<string, MemberDirPlan['mode']>>({});
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
+  const hubCatalog = useStore(s => s.catalog);
+  useEffect(() => { if (open && agent.nodeId) void actions.loadNodeCatalog(agent.nodeId); }, [open, agent.nodeId]);
+  // The model comes from the computer that will run it; the Hub just records it.
+  const catalog = agent.nodeId ? nodeCatalogs[agent.nodeId] : hubCatalog;
+  const model = catalog && role
+    ? role.models.map(w => catalog.models.find(m => m.id === w || m.model === w)).find(m => m && (catalog.runtimes.find(r => r.runtime === m.runtime)?.available ?? true))
+      ?? role.models.map(w => catalog.models.find(m => m.id === w || m.model === w)).find(Boolean)
+    : undefined;
   const { busy, error, run } = useSubmit(async () => {
+    if (!model) throw new Error('这个角色的模型在你那台电脑上找不到，先编辑角色换一个');
     const dirs = agent.dirs.map(d => ({ path: d.path, mode: d.isGitRepo ? modes[d.path] ?? 'branch' : 'follow' as const }));
-    const r = await api<{ group: Group }>('POST', `/api/groups/${group.id}/my-agents`, { agentId: agent.id, dirs });
+    const r = await api<{ group: Group }>('POST', `/api/groups/${group.id}/my-agents`, { agentId: agent.id, dirs, model });
     actions.onEvent({ type: 'group.upserted', group: r.group });
     setOpen(false);
     await onDone();
@@ -108,9 +118,11 @@ function JoinButton({ agent, group, onDone }: { agent: Listed; group: Group; onD
           ) : <small className="muted">不是 git 仓库，直接修改</small>}
         </div>
       ))}
+      {!model && <div className="c-warn small">这个角色的模型{agent.nodeId ? '在那台电脑上' : '在这台电脑上'}找不到。先编辑角色换一个，或在「管理我的角色」里把模型改成那台电脑有的。</div>}
+      {model && <div className="muted small">用模型 {model.id}</div>}
       {error && <div className="error">{error}</div>}
       <div className="row"><button className="btn ghost sm" onClick={() => setOpen(false)}>取消</button>
-        <button className="btn primary sm" disabled={busy} onClick={run}>确定</button></div>
+        <button className="btn primary sm" disabled={busy || !model} onClick={run}>确定</button></div>
     </div>
   );
 }

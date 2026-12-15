@@ -141,6 +141,10 @@ AI 都在你的电脑上跑，花你的额度，同事只需要浏览器。
 
 - 要备份的是数据库文件（默认 `data/agentchat.db`，桌面客户端在应用数据目录）和 `~/.agentchat/`。AI 的工作副本（`~/.agentchat/wt/`）可以随时重建，不用备份。
 - 升级：装新版客户端，或 `git pull` 后重新 `npm install; npm run build; npm start`。启动时自动升级表结构。
+- **数据在哪，跟着哪种版本走**：
+  - 安装版：数据在系统的应用数据目录（Windows `%APPDATA%\AgentChat`，macOS `~/Library/Application Support/AgentChat`），装新版不会动它。
+  - Windows 绿色版、解压出来的程序：数据在 `AgentChat.exe` 旁边的 `data`，解压到新文件夹就是一套新数据。
+- **用绿色版当 Hub 时**，升级前先退出 AgentChat，把旧的 `data` 文件夹拷进新版本的目录，再启动。不拷的话新版会建一个空库：账号、群和邀请链接都不在，原来的成员会一直提示「用户名或密码不对」。上次用的 `data` 文件夹不记得在哪的话，就找上一次运行的那份程序旁边的 `data`。
 
 ## 使用
 

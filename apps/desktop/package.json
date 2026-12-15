@@ -10,6 +10,7 @@
     "start": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron .",
     "dev": "node scripts/bundle.mjs && electron .",
     "dist": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --win --x64",
+    "dist:mac": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --mac",
     "typecheck": "tsc -p tsconfig.json"
   },
   "build": {
@@ -17,15 +18,28 @@
     "electronVersion": "45.7.0",
     "productName": "AgentChat",
     "directories": { "output": "dist", "buildResources": "build" },
-    "files": ["build/**/*", "!build/**/*.map", "package.json"],
+    "files": ["build/**/*", "!build/**/*.map", "!build/icon-mac.png", "package.json"],
+    "artifactName": "AgentChat-${version}-${os}-${arch}.${ext}",
     "extraResources": [
       { "from": "../web/dist", "to": "web" },
       { "from": "../web/themes", "to": "themes" },
-      { "from": "../server/builtin", "to": "builtin" },
-      { "from": "../../node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe", "to": "bin/claude.exe" }
+      { "from": "../server/builtin", "to": "builtin" }
     ],
     "protocols": [{ "name": "AgentChat", "schemes": ["agentchat"] }],
-    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "build/icon.ico" },
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "icon": "build/icon.ico",
+      "extraResources": [{ "from": "../../node_modules/@anthropic-ai/claude-agent-sdk-win32-${arch}/claude.exe", "to": "bin/claude.exe" }]
+    },
+    "mac": {
+      "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }],
+      "icon": "build/icon-mac.png",
+      "category": "public.app-category.developer-tools",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "extraResources": [{ "from": "../../node_modules/@anthropic-ai/claude-agent-sdk-darwin-${arch}/claude", "to": "bin/claude" }]
+    },
+    "dmg": { "title": "AgentChat ${version}" },
     "nsis": {
       "oneClick": false,
       "perMachine": false,

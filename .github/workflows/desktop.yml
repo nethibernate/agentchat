@@ -1,0 +1,73 @@
+name: Desktop app
+
+# Builds the Windows installer and the macOS disk images. Run it by hand from
+# the Actions tab, or push a tag like v0.1.0 to also attach them to a release.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            script: dist
+            files: apps/desktop/dist/*.exe
+          - os: macos-latest
+            script: dist:mac
+            files: apps/desktop/dist/*.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # npm installs the Claude CLI only for this machine's CPU. The Mac job
+      # builds for both Apple Silicon and Intel, so fetch the other one too.
+      - name: Claude CLI for both Mac CPUs
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          v=$(node -p "require('./node_modules/@anthropic-ai/claude-agent-sdk/package.json').version")
+          for a in arm64 x64; do
+            d="node_modules/@anthropic-ai/claude-agent-sdk-darwin-$a"
+            if [ ! -f "$d/claude" ]; then
+              mkdir -p "$d"
+              t=$(npm pack "@anthropic-ai/claude-agent-sdk-darwin-$a@$v" --silent)
+              tar -xzf "$t" -C "$d" --strip-components=1
+              rm "$t"
+            fi
+            chmod +x "$d/claude"
+          done
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run ${{ matrix.script }}
+        env:
+          # No signing certificate here: Windows builds are unsigned, macOS ones
+          # are ad-hoc signed (see "identity" in apps/desktop/package.json).
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-${{ runner.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.files }}

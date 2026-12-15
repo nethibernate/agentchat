@@ -5,6 +5,7 @@ import { nodes, onNodesChanged } from './nodes.ts';
 import { paths } from './paths.ts';
 import { startServer, type LocalServer } from './server.ts';
 import { badgeImage } from './badge.ts';
+import { useLoginShellPath } from './shell-path.ts';
 
 // AgentChat on the desktop: this computer's own server, a window onto it or
 // onto a colleague's Hub (a "space"), a tray icon that keeps it running, and
@@ -13,12 +14,15 @@ import { badgeImage } from './badge.ts';
 // agentchat://join?url=<invite link>  opens an invite in the app (from the join page in a browser).
 
 const PROTOCOL = 'agentchat';
-const HIDDEN = process.argv.includes('--hidden');   // started with Windows: tray only
+const MAC = process.platform === 'darwin';
+useLoginShellPath();                                // macOS: find git and the AI CLIs like Terminal does
+// Started with the computer: tray (menu bar) only.
+const HIDDEN = process.argv.includes('--hidden') || (MAC && app.getLoginItemSettings().wasOpenedAtLogin);
 
 // A second launch (say, from an invite link) hands its argv to the first and exits.
 const first = app.requestSingleInstanceLock();
 if (!first) app.exit(0);
-app.setAppUserModelId('com.agentchat.desktop');     // Windows notifications need it
+if (process.platform === 'win32') app.setAppUserModelId('com.agentchat.desktop');   // Windows notifications need it
 if (process.defaultApp) app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [resolve(process.argv[1] ?? '.')]);
 else app.setAsDefaultProtocolClient(PROTOCOL);
 
@@ -136,9 +140,13 @@ const serverList = () => {
   };
 };
 
+// Windows passes the link on the command line; macOS sends it as an open-url event.
 function deepLink(argv: string[]) {
   const link = argv.find(a => a.startsWith(`${PROTOCOL}://`));
-  if (!link) return false;
+  return link ? openLink(link) : false;
+}
+
+function openLink(link: string) {
   try {
     const u = new URL(link);
     const target = u.searchParams.get('url');
@@ -184,7 +192,7 @@ async function leave(origin: string) {
 }
 
 function setAutoStart(on: boolean) {
-  app.setLoginItemSettings({ openAtLogin: on, args: ['--hidden'] });
+  app.setLoginItemSettings(MAC ? { openAtLogin: on } : { openAtLogin: on, args: ['--hidden'] });
   refreshTray();
   return app.getLoginItemSettings().openAtLogin;
 }
@@ -223,7 +231,8 @@ ipcMain.on('notify', (e, n: { title?: string; body?: string; groupId?: string })
 ipcMain.on('badge', (e, count: number) => {
   if (!win || e.sender !== win.webContents) return;
   badge = Math.max(0, Math.floor(Number(count) || 0));
-  win.setOverlayIcon(badge ? badgeImage() : null, badge ? `${badge} 条待处理` : '');
+  if (process.platform === 'win32') win.setOverlayIcon(badge ? badgeImage() : null, badge ? `${badge} 条待处理` : '');
+  else app.setBadgeCount(badge);    // the red number on the Dock icon
   refreshTray();
 });
 
@@ -268,6 +277,10 @@ ipcMain.on('open-connect', e => { if (ours(senderOrigin(e))) openJoin(); });
 // ---- start ----
 
 app.on('second-instance', (_e, argv) => { if (!deepLink(argv)) show(); });
+// macOS: a link can arrive before the local server is up; keep it until then.
+let earlyLink: string | null = null;
+app.on('open-url', (e, link) => { e.preventDefault(); if (local) openLink(link); else earlyLink = link; });
+app.on('activate', () => { if (local) show(); });   // macOS: clicking the Dock icon
 app.on('before-quit', () => { quitting = true; nodes.stopAll(); local?.proc.kill(); });
 app.on('window-all-closed', () => { /* stay in the tray */ });
 
@@ -290,5 +303,6 @@ if (first) app.whenReady().then(async () => {
   }
   nodes.startAll(settings.get().spaces.map(s => s.origin));
   createWindow();
-  if (!deepLink(process.argv) && !HIDDEN) show();
+  const linked = earlyLink ? openLink(earlyLink) : deepLink(process.argv);
+  if (!linked && !HIDDEN) show();
 });

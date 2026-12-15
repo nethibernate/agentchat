@@ -99,4 +99,6 @@ function ico(images) {
 const sizes = [16, 24, 32, 48, 64, 128, 256].map(n => [n, icon(n)]);
 writeFileSync(join(out, 'icon.png'), sizes.find(([n]) => n === 256)[1]);
 writeFileSync(join(out, 'icon.ico'), ico(sizes));
+// macOS wants a large one; electron-builder turns it into icon.icns.
+writeFileSync(join(out, 'icon-mac.png'), icon(1024));
 console.log(`bundled desktop app v${version} into ${out}`);

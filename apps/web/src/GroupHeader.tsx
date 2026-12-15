@@ -122,6 +122,7 @@ export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode 
     <span className="head-actions">
       {extra}
       <button className="icon-btn narrow-only" title="任务、成员与目标" onClick={() => actions.toggleInspector()}><Icon name="sidebar" /></button>
+      {g.mode === 'collab' && <button className="icon-btn" title="拉我的 AI 进群" onClick={() => actions.openModal('my-agents')}><Icon name="bot" /></button>}
       {isOwner && <button className="icon-btn" title="添加成员" onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>}
       <span className="more-wrap" ref={box}>
         <button className="icon-btn" title="更多" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="more" /></button>
@@ -226,6 +227,7 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
             const u = users.find(x => x.id === h.userId);
             return <div key={h.id} className="human-row"><Avatar m={h} size="xs" /><span>{h.name}</span><i className={`presence ${u?.online ? 'on' : ''}`} /></div>;
           })}
+          {g.mode === 'collab' && !!agents.length && <button className="crew-add" onClick={() => actions.openModal('my-agents')}><Icon name="bot" />拉我的 AI 进群</button>}
           {isOwner && <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />拉人进群</button>}
         </div>
       </div>

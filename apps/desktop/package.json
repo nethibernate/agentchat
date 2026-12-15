@@ -1,7 +1,7 @@
 {
   "name": "@agentchat/desktop",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "AgentChat desktop app: the local server, tray, notifications and folder picker",
   "author": "AgentChat",
   "main": "build/main.cjs",

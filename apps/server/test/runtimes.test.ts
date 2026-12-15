@@ -214,6 +214,32 @@ test('ACP: permission options, group tools, MCP server, credits', async () => {
   assert.equal(r.usageText, '0.050 credits');
 });
 
+test('ACP (Antigravity shapes): model and effort as config options, its own files, call_mcp_tool, token usage', async () => {
+  const own = join(tmpdir(), 'agy-own', 'mcp');
+  let prepared = 0;
+  const adapter = new AcpAdapter({ fake: {
+    label: 'Fake agy', command: process.execPath, args: [fixture('fake-acp.mjs')], prepare: () => { prepared++; }, ownFiles: () => own,
+  } });
+  process.env.FAKE_MODE = 'agy';
+  process.env.FAKE_OWN_FILE = join(own, 'agentchat', 'update_task.json');
+  try {
+    const req = turnReq({ runtime: 'acp:fake', model: 'g-pro', effort: 'high', toolsUrl: 'http://127.0.0.1:1/mcp/t' });
+    const evs = await collect(adapter.run(req));
+    assert.equal(prepared, 1);
+    // Reading its tool description and calling the group tool need nobody;
+    // the command and the write go to the group, read from capitalised inputs.
+    assert.deepEqual(req.asks.map(a => [a.tool, a.input.command ?? a.input.file_path]), [['Bash', 'npm test'], ['Write', join(req.cwds[0]!, 'out.txt')]]);
+    assert.deepEqual(evs.filter(e => e.type === 'tool_call').map(e => [(e as any).name, (e as any).input]),
+      [['Read', { file_path: process.env.FAKE_OWN_FILE }], ['mcp__agentchat__update_task', { id: 3, note: 'x' }], ['Bash', { command: 'npm test' }], ['Write', { file_path: join(req.cwds[0]!, 'out.txt') }]]);
+    const r = resultOf(evs)!;
+    assert.equal(r.text, 'agy=allow,allow,allow,allow cfg=model=g-pro,thought_level=high');
+    assert.equal(r.usageText, '4.5k 输入（缓存 3.0k） · 200 输出 tokens');
+  } finally {
+    delete process.env.FAKE_MODE;
+    delete process.env.FAKE_OWN_FILE;
+  }
+});
+
 test('ACP: without MCP the group tools are offered as text calls', async () => {
   process.env.FAKE_MODE = 'nomcp';
   try {

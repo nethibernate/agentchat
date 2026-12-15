@@ -263,7 +263,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
           </Fragment>
         );
       })}
-      {!catalog.loaded && <div className="muted small field-gap">正在检测本机的 Codex、Kiro……</div>}
+      {!catalog.loaded && <div className="muted small field-gap">正在检测本机的 Codex、Kiro、Antigravity……</div>}
       <div className="provider">同事</div>
       <div className="agent-grid">
         {candidates.map(u => (

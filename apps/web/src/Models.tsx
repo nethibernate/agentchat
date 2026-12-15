@@ -67,7 +67,7 @@ export function ModelsModal({ onClose }: { onClose: () => void }) {
                 onOwnerUse={v => save(m.id, { ownerUse: v })} onReset={() => save(m.id, { reset: true })} />)}
         </section>
       ))}
-      {!catalog.loaded && <div className="muted small">正在检测本机的 Codex、Kiro……</div>}
+      {!catalog.loaded && <div className="muted small">正在检测本机的 Codex、Kiro、Antigravity……</div>}
       <div className="modal-foot"><button className="btn primary" onClick={onClose}>完成</button></div>
     </Modal>
   );

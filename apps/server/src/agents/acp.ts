@@ -1,11 +1,13 @@
-import { resolve } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
 import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type ApprovalRequest, type TurnRequest } from './adapter.ts';
 import { agentEnv } from './env.ts';
 import { textToolGuide } from './group-tools.ts';
 import { EventQueue, RpcError, StdioRpc } from './rpc.ts';
 
-// Agents that speak the Agent Client Protocol over stdio (Kiro CLI today;
-// Gemini CLI and others work the same way). One process per turn; the agent
+// Agents that speak the Agent Client Protocol over stdio (Kiro CLI and
+// Antigravity CLI; others work the same way). One process per turn; the agent
 // keeps sessions itself, so session/load continues a member's conversation.
 // Group tools reach the agent as an MCP server over HTTP (toolsUrl).
 //
@@ -19,6 +21,8 @@ export interface AcpAgentConfig {
   command: string;
   args: string[];
   modelFlag?: string;    // passes the member's model on the command line
+  prepare?: () => void;  // runs before each turn (e.g. writes the agent's own settings)
+  ownFiles?: () => string; // a folder of the agent's own that it may always read (its tool descriptions)
 }
 
 // Mutable so tests can shorten it.
@@ -26,10 +30,35 @@ export const ACP_LIMITS = {
   cancelGraceMs: 15_000,   // after a stop, how long the agent gets to wind down before it is closed
 };
 
+// Antigravity keeps AgentChat's sessions and settings in a folder of their own
+// (~/.gemini/agentchat), apart from the user's own `agy`. Its settings make it
+// ask before reading, writing and running anything, so every such call reaches
+// the group's rules; the sign-in is shared with the user's `agy`.
+export const ANTIGRAVITY_DIR = 'agentchat';
+export const antigravityHome = () => join(homedir(), '.gemini', ANTIGRAVITY_DIR);
+export const ANTIGRAVITY_SETTINGS = {
+  allowNonWorkspaceAccess: false,
+  permissions: { ask: ['read_file(*)', 'write_file(*)', 'command(*)', 'read_url(*)', 'execute_url(*)'] },
+};
+function prepareAntigravity(): void {
+  const file = join(antigravityHome(), 'settings.json');
+  const want = JSON.stringify(ANTIGRAVITY_SETTINGS, null, 2);
+  try { if (readFileSync(file, 'utf8') === want) return; } catch { /* not there yet */ }
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, want);
+}
+
 export const ACP_AGENTS: Record<string, AcpAgentConfig> = {
   // The v3 engine needs an interactive Kiro sign-in even when `kiro-cli chat` works.
   kiro: { label: 'Kiro CLI', command: 'kiro-cli', args: ['acp', '--agent-engine', 'v2'], modelFlag: '--model' },
+  antigravity: {
+    label: 'Antigravity CLI', command: 'agy', args: ['acp', '--app-data-dir', ANTIGRAVITY_DIR, '--disable-telemetry'],
+    prepare: prepareAntigravity, ownFiles: () => join(antigravityHome(), 'mcp'),
+  },
 };
+
+type ConfigOption = { id: string; category?: string; currentValue?: string; options?: { value: string }[] };
+type SessionInfo = { sessionId?: string; models?: { currentModelId?: string }; configOptions?: ConfigOption[] };
 
 type ToolCall = {
   toolCallId: string; title?: string | null; name?: string | null; kind?: string | null; status?: string | null;
@@ -93,6 +122,7 @@ class AcpTurn {
   constructor(private req: TurnRequest, private out: EventQueue<AgentEvent>, private cfg: AcpAgentConfig) {
     this.cwd = (req.editsAllowed && req.writableDirs.find(d => req.cwds.includes(d))) || req.cwds[0]!;
     const args = [...cfg.args, ...(cfg.modelFlag && req.model ? [cfg.modelFlag, req.model] : [])];
+    cfg.prepare?.();
     this.rpc = new StdioRpc(cfg.command, args, { cwd: this.cwd, env: agentEnv('acp') });
     this.rpc.onNotification((m, p) => this.onNotification(m, p));
     this.rpc.onRequest((m, p) => this.onRequest(m, p));
@@ -112,7 +142,7 @@ class AcpTurn {
     const extraDirs = req.cwds.filter(d => d !== this.cwd);
     const dirs = caps.sessionCapabilities?.additionalDirectories && extraDirs.length ? { additionalDirectories: extraDirs } : {};
 
-    let session: { models?: { currentModelId?: string } } = {};
+    let session: SessionInfo = {};
     let fresh = true;
     if (req.resumeId) {
       if (!caps.loadSession) { this.out.push({ type: 'error', message: `${this.cfg.label} 不支持继续之前的会话`, resumeFailed: true }); return; }
@@ -128,15 +158,12 @@ class AcpTurn {
       this.sessionId = req.resumeId;
       fresh = false;
     } else {
-      const s = await rpc.request<{ sessionId: string; models?: { currentModelId?: string } }>('session/new', { cwd: this.cwd, mcpServers, ...dirs }, 120000);
+      const s = await rpc.request<SessionInfo & { sessionId: string }>('session/new', { cwd: this.cwd, mcpServers, ...dirs }, 120000);
       this.sessionId = s.sessionId;
       session = s;
     }
     this.out.push({ type: 'session', id: this.sessionId });
-    const current = session.models?.currentModelId;
-    if (req.model && current && current !== req.model) {
-      await rpc.request('session/set_model', { sessionId: this.sessionId, modelId: req.model }, 30000).catch(() => {});
-    }
+    await this.chooseModel(session);
     if (req.signal.aborted) { this.out.push({ type: 'error', message: '已被停止' }); return; }
 
     // No system-prompt capability in ACP agents we know: the member's standing
@@ -146,11 +173,16 @@ class AcpTurn {
     const toolsReachable = mcpServers.length > 0 && !this.mcpBlocked;
     const guide = !toolsReachable && req.tools.length ? `\n\n${textToolGuide(req.tools)}` : '';
     const text = (fresh ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt) + guide;
-    const res = await rpc.request<{ stopReason: string }>('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 0);
+    const res = await rpc.request<{ stopReason: string; usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number } }>('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 0);
     for (const id of this.reported) if (!this.finishedTools.has(id)) this.out.push({ type: 'tool_result', id, ok: res.stopReason === 'end_turn' });
     const durationMs = Date.now() - this.t0;
     if (this.contextPct !== null) this.out.push({ type: 'context', used: Math.round(this.contextPct), window: 100 });
-    const usageText = this.credits ? `${this.credits.toFixed(this.credits < 1 ? 3 : 2)} credits` : '';
+    // Kiro reports credits; Antigravity reports the turn's tokens with the result.
+    const u = res.usage;
+    const usageText = this.credits ? `${this.credits.toFixed(this.credits < 1 ? 3 : 2)} credits`
+      : u?.inputTokens || u?.outputTokens
+        ? `${kTokens((u.inputTokens ?? 0) + (u.cachedReadTokens ?? 0))} 输入${u.cachedReadTokens ? `（缓存 ${kTokens(u.cachedReadTokens)}）` : ''} · ${kTokens(u.outputTokens ?? 0)} 输出 tokens`
+        : '';
     const body = this.segment.trim() ? this.segment : this.lastSegment;
     if (res.stopReason === 'cancelled' || req.signal.aborted) {
       this.out.push({ type: 'error', message: '已被停止' });
@@ -160,6 +192,26 @@ class AcpTurn {
       const note = res.stopReason === 'end_turn' ? '' : `（${res.stopReason === 'max_tokens' ? '回复达到长度上限' : '达到单轮请求上限'}）`;
       this.out.push({ type: 'result', text: body + (note && body ? `\n\n${note}` : note), isError: false, costUsd: 0, durationMs, ...(usageText ? { usageText } : {}) });
     }
+  }
+
+  // The member's model and effort. Agents with session config options
+  // (Antigravity: "model", "thought_level") take them there; others take the
+  // model through session/set_model (or on the command line).
+  private async chooseModel(session: SessionInfo): Promise<void> {
+    const { req, rpc } = this;
+    const opts = session.configOptions ?? [];
+    const set = async (category: string, value: string) => {
+      const o = opts.find(x => (x.category ?? x.id) === category);
+      if (!o || !value || o.currentValue === value || !(o.options ?? []).some(v => v.value === value)) return !!o && o.currentValue === value;
+      await rpc.request('session/set_config_option', { sessionId: this.sessionId, configId: o.id, value }, 30000).catch(() => {});
+      return true;
+    };
+    const modelSet = await set('model', req.model);
+    const current = session.models?.currentModelId;
+    if (!modelSet && req.model && current && current !== req.model) {
+      await rpc.request('session/set_model', { sessionId: this.sessionId, modelId: req.model }, 30000).catch(() => {});
+    }
+    await set('thought_level', req.effort);
   }
 
   failure(err: unknown): AgentEvent {
@@ -236,16 +288,30 @@ class AcpTurn {
   // a group tool name appear as words. A shell command or search that merely
   // mentions "update_task" must not pass as one (group tools skip approval).
   private groupTool(tc: ToolCall): string | undefined {
+    // Antigravity: one call_mcp_tool with the server and tool named in its input.
+    if (tc.name === 'call_mcp_tool') {
+      const raw = lowerKeys(tc.rawInput);
+      const tool = str(raw.toolname);
+      return str(raw.servername) === 'agentchat' && this.req.tools.some(t => t.name === tool) ? tool : undefined;
+    }
     if (tc.kind && tc.kind !== 'other') return undefined;
     const hay = `${tc.name ?? ''} ${tc.title ?? ''}`;
     if (!/(^|[^\w])agentchat([^\w]|$)/i.test(hay)) return undefined;
     return this.req.tools.map(t => t.name).find(n => new RegExp(`(^|[^\\w])${n}([^\\w]|$)`).test(hay));
   }
 
+  private ownFile(tc: ToolCall): boolean {
+    const dir = this.cfg.ownFiles?.();
+    const file = this.asApproval(tc)?.input.file_path;
+    if (!dir || typeof file !== 'string') return false;
+    const rel = relative(resolve(dir), resolve(file));
+    return !!rel && !rel.startsWith('..') && !/^[a-z]:/i.test(rel) && !rel.startsWith('/') && !rel.startsWith('\\');
+  }
+
   // How a call shows in the chat: as the matching Claude-style tool when there is one.
   private display(tc: ToolCall): { name: string; input: Record<string, unknown> } {
     const g = this.groupTool(tc);
-    if (g) return { name: GROUP_TOOL_PREFIX + g, input: obj(tc.rawInput) };
+    if (g) return { name: GROUP_TOOL_PREFIX + g, input: tc.name === 'call_mcp_tool' ? obj(lowerKeys(tc.rawInput).arguments) : obj(tc.rawInput) };
     const ask = this.asApproval(tc);
     if (ask) return { name: ask.tool, input: ask.input };
     return { name: tc.title || tc.name || '工具', input: {} };
@@ -253,16 +319,17 @@ class AcpTurn {
 
   // The same mapping the group's permission rules understand.
   private asApproval(tc: ToolCall): Omit<ApprovalRequest, 'signal'> | null {
-    const raw = obj(tc.rawInput);
-    const path = str(raw.path) || str(raw.file_path) || str(raw.filePath) || tc.locations?.[0]?.path || '';
+    const raw = lowerKeys(tc.rawInput);
+    const path = str(raw.path) || str(raw.filepath) || str(raw.absolutepath) || str(raw.targetfile)
+      || str(raw.searchpath) || str(raw.directorypath) || tc.locations?.[0]?.path || '';
     const abs = path ? resolve(this.cwd, path) : '';
     switch (tc.kind) {
       case 'execute': {
-        const command = str(raw.command) || str(raw.cmd) || tc.title || '';
+        const command = str(raw.command) || str(raw.cmd) || str(raw.commandline) || tc.title || '';
         return { tool: 'Bash', input: { command } };
       }
       case 'edit': case 'delete': case 'move':
-        return abs ? { tool: tc.kind === 'edit' && /creat|new/i.test(`${tc.title} ${str(raw.command)}`) ? 'Write' : 'Edit', input: { file_path: abs } } : null;
+        return abs ? { tool: tc.kind === 'edit' && (tc.name === 'write_file' || /creat|new/i.test(`${tc.title} ${str(raw.command)}`)) ? 'Write' : 'Edit', input: { file_path: abs } } : null;
       case 'read':
         return abs ? { tool: 'Read', input: { file_path: abs } } : null;
       case 'search':
@@ -289,6 +356,9 @@ class AcpTurn {
     if (this.req.signal.aborted) return { outcome: { outcome: 'cancelled' } };
     // The group's own tools never need a person.
     if (this.groupTool(tc)) return pick(true);
+    // Nor does the agent reading its own tool descriptions (Antigravity reads an
+    // MCP tool's schema from a file in its app folder before calling it).
+    if (tc.kind === 'read' && this.ownFile(tc)) return pick(true);
     const ask = this.asApproval(tc) ?? { tool: tc.name || tc.title || 'tool', input: obj(tc.rawInput) };
     const r = await this.req.approve({ ...ask, signal: this.req.signal });
     // ACP has no reason field on a refusal; the model sees the tool failed.
@@ -297,5 +367,8 @@ class AcpTurn {
 }
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {});
+// Antigravity spells its inputs Path / CommandLine / TargetFile: compare in lower case.
+const lowerKeys = (v: unknown): Record<string, unknown> => Object.fromEntries(Object.entries(obj(v)).map(([k, x]) => [k.toLowerCase().replace(/_/g, ''), x]));
+const kTokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n));
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const errText = (err: unknown) => String((err as Error)?.message ?? err);

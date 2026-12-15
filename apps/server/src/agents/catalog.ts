@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { ACP_AGENTS } from './acp.ts';
 import { AGENT_MODELS, type AgentModel, type Catalog, type Runtime, type RuntimeInfo } from '@agentchat/shared';
 import { StdioRpc } from './rpc.ts';
 import { agentEnv, registerSecret, type EnvKind } from './env.ts';
@@ -9,6 +11,7 @@ import { DEEPSEEK_PRICES, withTags, type TagOverrides } from './model-meta.ts';
 //   Claude Code — fixed list (the SDK ships its own Claude Code)
 //   Codex       — `codex app-server` model/list
 //   Kiro        — `kiro-cli chat --list-models`
+//   Antigravity — `agy acp`, the model and thinking-level options of a new session
 //   API models  — <dataDir>/api-models.json, available when their key env var is set
 
 export interface ApiModelConfig {
@@ -101,14 +104,14 @@ export class ModelCatalog {
 
   async refresh(): Promise<void> {
     this.lastRefresh = Date.now();
-    const [codex, kiro] = await Promise.all([this.detectCodex(), this.detectKiro()]);
+    const [codex, kiro, agy] = await Promise.all([this.detectCodex(), this.detectKiro(), this.detectAntigravity()]);
     const claudeNames = new Set(AGENT_MODELS.map(m => m.id));
     const kiroModels = kiro.models.map(m => ({
       ...m, id: m.id === 'auto' ? 'kiro' : claudeNames.has(m.id) || m.id.startsWith('codex-') ? `kiro-${m.id}` : m.id,
     }));
     const ds = deepseek();
-    this.models = [...AGENT_MODELS, ...ds.models, ...codex.models, ...kiroModels, ...(this.opts.extra ?? [])];
-    this.runtimes = [{ runtime: 'claude-code', label: 'Claude Code', available: true }, ...ds.runtimes.slice(0, 1), codex.info, kiro.info, ...ds.runtimes.slice(1)];
+    this.models = [...AGENT_MODELS, ...ds.models, ...codex.models, ...kiroModels, ...agy.models, ...(this.opts.extra ?? [])];
+    this.runtimes = [{ runtime: 'claude-code', label: 'Claude Code', available: true }, ...ds.runtimes.slice(0, 1), codex.info, kiro.info, agy.info, ...ds.runtimes.slice(1)];
     this.loadApiConfig(true);
   }
 
@@ -153,6 +156,40 @@ export class ModelCatalog {
       return { models, info: { ...info, available: models.length > 0, ...(models.length ? {} : { reason: 'Codex 没有返回可用模型' }) } };
     } catch (err) {
       return { models: [], info: { ...info, reason: `Codex 无法启动：${String((err as Error).message).slice(0, 120)}` } };
+    } finally {
+      rpc.close();
+    }
+  }
+
+  // Antigravity lists its models in a session's config options: one entry per
+  // model, its thinking levels as efforts. The probe session is closed again.
+  private async detectAntigravity(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
+    const info: RuntimeInfo = { runtime: 'acp:antigravity', label: 'Antigravity CLI', available: false };
+    const cfg = ACP_AGENTS.antigravity!;
+    if (!(await run(cfg.command, ['--version'], 15000, 'acp')).ok) return { models: [], info: { ...info, reason: '没有安装 Antigravity CLI（agy）' } };
+    const rpc = new StdioRpc(cfg.command, cfg.args, { cwd: tmpdir(), env: agentEnv('acp') });
+    try {
+      cfg.prepare?.();
+      const init = await rpc.request<{ authMethods?: unknown[] }>('initialize', {
+        protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: 'agentchat', title: 'AgentChat', version: '0.1' },
+      }, 60000);
+      void init;
+      type Opt = { id: string; category?: string; currentValue?: string; options?: { value: string; name?: string }[] };
+      const s = await rpc.request<{ sessionId: string; configOptions?: Opt[] }>('session/new', { cwd: tmpdir(), mcpServers: [] }, 90000);
+      rpc.request('session/close', { sessionId: s.sessionId }, 5000).catch(() => {});
+      const of = (c: string) => (s.configOptions ?? []).find(o => (o.category ?? o.id) === c);
+      const levels = of('thought_level');
+      const efforts = (levels?.options ?? []).map(o => o.value);
+      const def = efforts.includes('medium') ? 'medium' : levels?.currentValue ?? '';
+      const models: AgentModel[] = (of('model')?.options ?? []).map(o => ({
+        id: o.value.startsWith('gemini') ? o.value : `agy-${o.value}`, model: o.value, runtime: 'acp:antigravity', provider: 'Google',
+        client: 'Antigravity CLI', efforts, defaultEffort: def,
+      }));
+      return { models, info: { ...info, available: models.length > 0, ...(models.length ? {} : { reason: '没有读到 Antigravity 的模型列表' }) } };
+    } catch (err) {
+      const msg = String((err as Error).message);
+      return { models: [], info: { ...info, reason: /auth|login|sign/i.test(msg) ? 'Antigravity 没有登录：在终端运行 agy 登录一次' : `Antigravity 无法启动：${msg.slice(0, 120)}` } };
     } finally {
       rpc.close();
     }

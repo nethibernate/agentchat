@@ -32,7 +32,7 @@ interface State {
   toasts: Toast[];
   notifications: AppNotification[];
   unreadNotes: number;
-  catalog: Catalog & { loaded: boolean }; // which models can join; detecting Codex/Kiro takes a while
+  catalog: Catalog & { loaded: boolean }; // which models can join; detecting Codex/Kiro/Antigravity takes a while
   drafts: Record<string, string>;         // what is typed in each group's composer, not sent yet
   composerFocus: number;                  // bumped when something is put into the composer: it takes focus
   // Looks
@@ -327,7 +327,7 @@ function notified(n: AppNotification) {
 export const modelOf = (m: Pick<Member, 'name'> & { def?: Member['def'] }): AgentModel | undefined =>
   state.catalog.models.find(x => x.id === (m.def?.modelId ?? m.name));
 
-const RUNTIME_LABEL: Record<string, string> = { 'claude-code': 'Claude Code', codex: 'Codex CLI', 'acp:kiro': 'Kiro CLI' };
+const RUNTIME_LABEL: Record<string, string> = { 'claude-code': 'Claude Code', codex: 'Codex CLI', 'acp:kiro': 'Kiro CLI', 'acp:antigravity': 'Antigravity CLI' };
 // Which program runs an agent member, for the member list and the @ popup.
 // Members from a definition file show the model they run on instead.
 export function clientOf(m: Pick<Member, 'name' | 'runtime'> & { def?: Member['def'] }): string {

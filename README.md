@@ -34,10 +34,19 @@ AgentChat 不自带模型额度，它调用你已经登录好的命令行工具�
 
 ### 桌面客户端（推荐）
 
-在 [Releases](https://github.com/nethibernate/agentchat/releases) 下载：
+在 [Releases](https://github.com/nethibernate/agentchat/releases) 下载。每个系统都有安装版和绿色版（zip，解压就能用），x64 和 ARM64 各一份：
 
-- **Windows**：`AgentChat-<版本>-win-x64.exe`，双击安装（可以选安装位置，不需要管理员权限）。
-- **macOS**：Apple 芯片下载 `AgentChat-<版本>-mac-arm64.dmg`，Intel 芯片下载 `-mac-x64.dmg`，打开后把 AgentChat 拖进「应用程序」。
+| 系统 | 安装版 | 绿色版 |
+|---|---|---|
+| Windows x64 | `AgentChat-<版本>-win-x64-setup.exe` | `AgentChat-<版本>-win-x64-portable.zip` |
+| Windows ARM64 | `AgentChat-<版本>-win-arm64-setup.exe` | `AgentChat-<版本>-win-arm64-portable.zip` |
+| macOS Apple 芯片 | `AgentChat-<版本>-mac-arm64.dmg` | `AgentChat-<版本>-mac-arm64-portable.zip` |
+| macOS Intel 芯片 | `AgentChat-<版本>-mac-x64.dmg` | `AgentChat-<版本>-mac-x64-portable.zip` |
+
+- **Windows 安装版**：双击安装，可以选安装位置，不需要管理员权限。
+- **Windows 绿色版**：解压到任意可写的文件夹，运行 `AgentChat.exe`。数据存在同一个文件夹里的 `data` 下，整个文件夹可以拷走或删掉。解压到不可写的位置（比如 `C:\Program Files`）时，数据改存到系统的应用数据目录。
+- **macOS 安装版**：打开 dmg，把 AgentChat 拖进「应用程序」。
+- **macOS 绿色版**：解压得到 `AgentChat.app`，双击打开。数据和安装版一样存在 `~/Library/Application Support/AgentChat`，因为 macOS 可能把下载来的程序放到一个只读的临时位置运行。
 
 客户端目前没有代码签名：
 
@@ -51,7 +60,7 @@ AgentChat 不自带模型额度，它调用你已经登录好的命令行工具�
 客户端里包含完整的 AgentChat 服务，不需要另外装 Node.js。它的特点：
 
 - 关掉窗口后留在托盘（macOS 是菜单栏），AI 照常工作，要你批准时弹系统通知；可以设成开机时启动。
-- 数据在系统的应用数据目录（Windows `%APPDATA%\AgentChat`，macOS `~/Library/Application Support/AgentChat`），AI 的工作副本在 `~/.agentchat/wt/`。
+- 数据在系统的应用数据目录（Windows `%APPDATA%\AgentChat`，Windows 绿色版在 exe 旁边的 `data`，macOS `~/Library/Application Support/AgentChat`）。AI 的工作副本不管哪个版本都在 `~/.agentchat/wt/`。
 - 能打开 `agentchat://` 邀请链接，能用系统的文件夹选择框选目录。
 - 托盘菜单「连接服务器…」可以连到同事主持的 AgentChat，见下面「协作模式」。
 
@@ -281,6 +290,8 @@ npm run typecheck
 ```
 
 `npm test` 跑服务端的全部测试，用模拟的 AI，不花钱。单个文件：在 `apps/server` 里 `node --import tsx --test test/myagents.test.ts`。
+
+**打包桌面客户端**：在 `apps/desktop` 里，Windows 上 `npm run dist`，Mac 上 `npm run dist:mac`，产物在 `apps/desktop/dist/`。每次都打出安装版和绿色版，x64 和 ARM64 各一份（另一种 CPU 的 Claude Code 程序由 `scripts/claude-cli.mjs` 下载）。不想在本机打包时，在 GitHub 的 Actions 里手动运行「Desktop app」，或推送 `v*` 标签，Windows 和 Mac 的八个包会一起打好；推标签时还会附到 Release 上。
 
 文档：
 

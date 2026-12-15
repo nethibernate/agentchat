@@ -1,7 +1,8 @@
 name: Desktop app
 
-# Builds the Windows installer and the macOS disk images. Run it by hand from
-# the Actions tab, or push a tag like v0.1.0 to also attach them to a release.
+# Builds every desktop package: for Windows and macOS, on 64-bit x86 and ARM,
+# an installer and a portable zip (unpack and run). Run it by hand from the
+# Actions tab, or push a tag like v0.1.0 to also attach them to a release.
 
 on:
   workflow_dispatch:
@@ -19,10 +20,14 @@ jobs:
         include:
           - os: windows-latest
             script: dist
-            files: apps/desktop/dist/*.exe
+            files: |
+              apps/desktop/dist/*-setup.exe
+              apps/desktop/dist/*-portable.zip
           - os: macos-latest
             script: dist:mac
-            files: apps/desktop/dist/*.dmg
+            files: |
+              apps/desktop/dist/*.dmg
+              apps/desktop/dist/*-portable.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,24 +39,8 @@ jobs:
 
       - run: npm ci
 
-      # npm installs the Claude CLI only for this machine's CPU. The Mac job
-      # builds for both Apple Silicon and Intel, so fetch the other one too.
-      - name: Claude CLI for both Mac CPUs
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          v=$(node -p "require('./node_modules/@anthropic-ai/claude-agent-sdk/package.json').version")
-          for a in arm64 x64; do
-            d="node_modules/@anthropic-ai/claude-agent-sdk-darwin-$a"
-            if [ ! -f "$d/claude" ]; then
-              mkdir -p "$d"
-              t=$(npm pack "@anthropic-ai/claude-agent-sdk-darwin-$a@$v" --silent)
-              tar -xzf "$t" -C "$d" --strip-components=1
-              rm "$t"
-            fi
-            chmod +x "$d/claude"
-          done
-
+      # The build script fetches the Claude CLI for the CPU this runner is
+      # not (scripts/claude-cli.mjs), so one runner builds both.
       - name: Build
         working-directory: apps/desktop
         run: npm run ${{ matrix.script }}

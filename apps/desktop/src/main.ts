@@ -6,6 +6,10 @@ import { paths } from './paths.ts';
 import { startServer, type LocalServer } from './server.ts';
 import { badgeImage } from './badge.ts';
 import { useLoginShellPath } from './shell-path.ts';
+import { usePortableData } from './portable.ts';
+
+// First, before anything reads the user-data folder (the single-instance lock does).
+usePortableData();
 
 // AgentChat on the desktop: this computer's own server, a window onto it or
 // onto a colleague's Hub (a "space"), a tray icon that keeps it running, and

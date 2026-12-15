@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Approval, type Group, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type Group, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -13,7 +13,7 @@ import type { GroupToolServer } from './mcp-http.ts';
 import type { AgentHost, BranchQuery, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
 import { samePath } from '../git/worktree.ts';
 import { LocalHost } from './local-host.ts';
-import { ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
+import { catalogLookup, ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
 import { describeModel } from './model-meta.ts';
 import { larkCli } from './lark.ts';
 import type { Triage, TriageInput } from './triage.ts';
@@ -81,6 +81,7 @@ interface Limited { until: number; waiting: Set<string>; told: Set<string>; time
 export interface RunnerOptions {
   mcp?: GroupToolServer;                                      // group tools over MCP for ACP agents
   defs?: { library: DefinitionLibrary; models: ModelLookup }; // AI member definitions
+  nodeModels?: (nodeId: string) => Catalog | undefined;        // what a computer can run, as last reported
   triage?: () => Triage | null;                               // listening in: who decides (null = the owner itself)
   worktreeRoot?: string;                                      // AI members' git worktrees; default <dataDir>/wt
   protectedPaths?: string[];                                  // AgentChat's own data: file tools may not touch it
@@ -97,6 +98,7 @@ export class AgentRunner {
   private queued = new Set<string>();             // memberIds woken while busy
   private conflictTries = new Map<string, number>(); // memberId → turns that ended with conflicts left
   private host: AgentHost;
+  private nodeModels: (nodeId: string) => Catalog | undefined;
   private approvals = new Map<string, (ok: boolean, edits?: MemberEdits) => void>();
   private approvalAudit = new Map<string, number>(); // approval id → audit row
   private unclaimed = new Map<string, { timer: NodeJS.Timeout; names: Set<string> }>(); // groupId →
@@ -122,6 +124,7 @@ export class AgentRunner {
   constructor(private store: Store, private hub: Hub, adapters: Record<string, AgentAdapter>, dataDir: string,
     opts: RunnerOptions = {}) {
     this.defs = opts.defs;
+    this.nodeModels = opts.nodeModels ?? (() => undefined);
     this.triage = opts.triage ?? (() => null);
     this.host = opts.host ?? new LocalHost(store, adapters, dataDir, {
       mcp: opts.mcp, worktreeRoot: opts.worktreeRoot ?? join(dataDir, 'wt'), protectedPaths: opts.protectedPaths,
@@ -158,8 +161,13 @@ export class AgentRunner {
     const lib = this.defs;
     // A personal role is read from its owner's folder on every turn.
     const userId = (agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.userId : undefined) ?? prev.userId;
-    const info = lib?.library.resolve(agent.defId, workspace, lib.models, userId) ?? null;
-    const model = info?.model ? lib!.models.get(info.model) : undefined;
+    // An AI on someone's computer is judged by what that computer can run, not by the Hub's list.
+    const nodeId = this.store.nodeOfMember(memberId);
+    const nodeCatalog = nodeId ? this.nodeModels(nodeId) : undefined;
+    if (nodeId && !nodeCatalog) return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, workspace, userId) : [], instructionsChanged: false };
+    const lookup = nodeCatalog ? catalogLookup(() => nodeCatalog) : lib?.models;
+    const info = lib && lookup ? lib.library.resolve(agent.defId, workspace, lookup, userId) ?? null : null;
+    const model = info?.model ? lookup!.get(info.model) : undefined;
     if (!lib || !info || info.problems.length || !model) {
       const why = !info ? '定义文件找不到了' : `定义文件有问题：${info.problems.join('；')}`;
       if (this.defNoticed.get(memberId) !== why) {

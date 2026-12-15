@@ -23,7 +23,7 @@ import { ApiAdapter } from './agents/api.ts';
 import { GroupToolServer } from './agents/mcp-http.ts';
 import { LanShare } from './share.ts';
 import { Throttle } from './throttle.ts';
-import { composeDef, DefinitionLibrary, ID_RULE, type ModelLookup } from './agents/library.ts';
+import { catalogLookup, composeDef, DefinitionLibrary, ID_RULE, type ModelLookup } from './agents/library.ts';
 import type { TagOverrides } from './agents/model-meta.ts';
 import { apiTriage, claudeTriage, TRIAGE_DEFAULTS, type Triage } from './agents/triage.ts';
 import { registerDefRoutes } from './defs-routes.ts';
@@ -33,7 +33,7 @@ import { LocalHost } from './agents/local-host.ts';
 import { REQUIREMENT_DOC, starterDocs } from './agents/starter-docs.ts';
 import { larkCli, larkFetchDoc } from './agents/lark.ts';
 import { NodeRegistry, RemoteHost, RoutingHost } from './node/remote-host.ts';
-import { checkDirsOnNode, registerNodeRoutes } from './node/routes.ts';
+import { checkDirsOnNode, modelsOnNode, registerNodeRoutes } from './node/routes.ts';
 
 const COOKIE = 'ac_session';
 
@@ -131,6 +131,7 @@ export async function buildApp(opts: AppOptions) {
   });
   const runner = new AgentRunner(store, hub, adapters, dataDir, {
     mcp, defs: { library, models }, triage, host: new RoutingHost(store, localHost, new RemoteHost(store, nodes)),
+    nodeModels: id => nodes.models(id),
   });
   // A computer came online or went offline: groups with its AIs show it.
   nodes.onChange = nodeId => {
@@ -508,10 +509,13 @@ export async function buildApp(opts: AppOptions) {
     });
     // The role is looked up the way its turns will: the AI's own folders, then its owner's personal roles.
     const ownWs: Workspace = { id: `agent-${agent.id}`, name: group.name, createdAt: 0, dirs: agent.dirs.map(x => ({ path: x.path, isGitRepo: x.isGitRepo })) };
-    const d = library.resolve(agent.defId, ownWs, models, user.id);
+    // On one of the person's own computers, the model must be one that computer can run.
+    const nodeCatalog = agent.nodeId ? await modelsOnNode(nodes, store, user.id, agent.nodeId) : undefined;
+    const lookup = nodeCatalog ? catalogLookup(() => nodeCatalog) : models;
+    const d = library.resolve(agent.defId, ownWs, lookup, user.id);
     if (!d) throw new HttpError(400, `找不到 ${agent.name} 的 AI 成员定义：${agent.defId}`);
     if (d.problems.length || !d.model) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
-    const model = catalog.get(d.model)!;
+    const model = lookup.get(d.model)!;
     const snapshot = {
       scope: d.scope, name: agent.name, description: d.description, access: d.access, avatar: agent.avatar || d.avatar,
       instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort, ...(d.scope === 'personal' ? { userId: user.id } : {}),

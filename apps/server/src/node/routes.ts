@@ -1,7 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { User, UserInfo } from '@agentchat/shared';
+import type { Catalog, User, UserInfo } from '@agentchat/shared';
 import type { Throttle } from '../throttle.ts';
 import type { Hub } from '../hub.ts';
 import { HttpError, type Store } from '../store.ts';
@@ -23,6 +23,14 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
   const { store, nodes, hub, requireUser, userOf, throttle } = ctx;
 
   app.get('/api/nodes', async req => ({ nodes: store.listNodes(requireUser(req).id) }));
+
+  // What one of my computers can run, asked of it. Detected there and not kept
+  // here: the models belong to the computer that runs them.
+  app.get('/api/nodes/:id/models', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    return modelsOnNode(nodes, store, user.id, id);
+  });
 
   // A code for one computer, valid 10 minutes, shown once.
   app.post('/api/nodes/pairing', async req => {
@@ -80,6 +88,25 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
       return { nodeId: node.id, name: node.name, user: userOf(node.userId)?.name ?? '' };
     });
   });
+}
+
+// The models one of this person's computers can run. Asked of the computer
+// itself each time (like its folders); the Hub keeps no copy.
+export async function modelsOnNode(nodes: NodeRegistry, store: Store, userId: string, nodeId: string): Promise<Catalog> {
+  const node = store.getNode(userId, nodeId);
+  const c = nodes.get(nodeId);
+  if (!c) throw new HttpError(409, `「${node.name}」现在不在线。在那台电脑上启动 AgentChat 后再试`);
+  try {
+    return await new Promise<Catalog>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('20 秒内没有回答')), 20_000);
+      c.peer.request<Catalog>('models.list').then(
+        v => { clearTimeout(t); resolve(v); },
+        e => { clearTimeout(t); reject(e); },
+      );
+    });
+  } catch (e) {
+    throw new HttpError(400, `${node.name} 没有回答模型列表：${(e as Error).message}`);
+  }
 }
 
 // My AI on one of my computers: its folders are checked there.

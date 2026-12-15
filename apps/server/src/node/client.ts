@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { z } from 'zod';
 import type { BranchOp, Group, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter.ts';
+import { ModelCatalog } from '../agents/catalog.ts';
 import type { BranchQuery, PermitHooks, PreparedTurn, RunSpec, TurnDirSpec } from '../agents/host.ts';
 import { safeBranch } from '../git/worktree.ts';
 import { LocalHost } from '../agents/local-host.ts';
@@ -24,6 +26,7 @@ export interface NodeOptions {
   // node checks every turn against it: the Hub cannot point it elsewhere.
   allowedDirs: () => string[];
   mcp?: GroupToolServer;       // group tools for ACP agents, served on this computer
+  catalog?: ModelCatalog;      // tests pass one with fake detection
 }
 
 // Worktree records for the members this node runs: a copy sent with each
@@ -72,6 +75,7 @@ export class NodeAgent {
   private turns = new Map<string, Live>();
   private compacts = new Map<string, AbortController>();
   private peer: Peer | null = null;
+  private models: ModelCatalog | null = null;
 
   constructor(private opts: NodeOptions) {
     this.records = new NodeRecords(save => this.peer?.notify('worktree.save', { save }));
@@ -112,6 +116,17 @@ export class NodeAgent {
 
   private serve(peer: Peer) {
     peer
+      // The models this computer can run. Detected here, asked by the Hub only
+      // when someone picks a model for a role — the Hub does not keep the list.
+      .handle('models.list', async () => {
+        const c = (this.models ??= this.opts.catalog ?? new ModelCatalog({ detect: true, apiConfigFile: join(this.opts.dataDir, 'api-models.json') }));
+        // Detection can take a while; answer with what is known after 8 s rather than hang.
+        await new Promise<void>(resolve => {
+          const t = setTimeout(resolve, 8000);
+          void c.refreshIfStale().finally(() => { clearTimeout(t); resolve(); });
+        });
+        return c.snapshot();
+      })
       // The folders of a new "my AI" are checked where they are: on this computer.
       .handle('dirs.check', (p: { paths: string[] }) => (p.paths ?? []).map(x => {
         const d = checkDir(String(x));

@@ -4,7 +4,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Document, isMap, parseDocument } from 'yaml';
 import {
-  DEF_SCOPE_LABEL, isReservedName, NAME_RULE, normalizeAvatar, type Access, type AgentDefFields, type AgentDefInfo, type AgentModel, type DefLibrary,
+  DEF_SCOPE_LABEL, isReservedName, NAME_RULE, normalizeAvatar, type Access, type AgentDefFields, type AgentDefInfo, type AgentModel, type Catalog, type DefLibrary,
   type DefLocation, type DefScope, type SkillInfo, type Workspace,
 } from '@agentchat/shared';
 
@@ -23,6 +23,13 @@ export interface ModelLookup {
   available(m: AgentModel): boolean;
   all(): AgentModel[];
 }
+
+// A lookup over one computer's own list (a node's answer to models.list).
+export const catalogLookup = (catalog: () => Catalog | undefined): ModelLookup => ({
+  get: id => catalog()?.models.find(m => m.id === id),
+  all: () => catalog()?.models ?? [],
+  available: m => catalog()?.runtimes.find(r => r.runtime === m.runtime)?.available ?? true,
+});
 
 export const ID_RULE = /^[\p{L}\p{N}_.-]{1,64}$/u;
 const SCOPE_ORDER: DefScope[] = ['project', 'personal', 'workspace', 'global', 'builtin'];
@@ -72,13 +79,16 @@ export class DefinitionLibrary {
   }
 
   // Everything visible from a workspace (or only global), with shadowing marked.
-  library(ws: Workspace | null, models: ModelLookup, userId?: string): DefLibrary {
+  // `lenientModel`: personal roles run on their owner's computer, whose models
+  // the Hub does not have; their model is checked when the AI joins a group.
+  library(ws: Workspace | null, models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): DefLibrary {
     const skills = this.skills(ws, userId);
     const agents: AgentDefInfo[] = [];
     for (const loc of [...this.locations(ws, userId), { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
       const dir = join(loc.path, 'agents');
+      const lenient = !!opts.lenientModel && loc.scope === 'personal';
       for (const f of listFiles(dir, '.md')) {
-        agents.push(readDef(join(dir, f), loc, models, skills));
+        agents.push(readDef(join(dir, f), loc, models, skills, lenient));
       }
     }
     markShadowed(agents, a => a.id);
@@ -92,8 +102,8 @@ export class DefinitionLibrary {
   }
 
   // The definition that wins for an id in this workspace.
-  resolve(id: string, ws: Workspace | null, models: ModelLookup, userId?: string): AgentDefInfo | null {
-    return this.library(ws, models, userId).agents.find(a => a.id === id && !a.shadowedBy) ?? null;
+  resolve(id: string, ws: Workspace | null, models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): AgentDefInfo | null {
+    return this.library(ws, models, userId, opts).agents.find(a => a.id === id && !a.shadowedBy) ?? null;
   }
 
   skills(ws: Workspace | null, userId?: string): SkillInfo[] {
@@ -201,15 +211,17 @@ const list = (v: unknown): string[] =>
   Array.isArray(v) ? v.map(str).filter(Boolean) : typeof v === 'string' ? v.split(',').map(s => s.trim()).filter(Boolean) : [];
 export const scopeLabel = (s: DefScope) => DEF_SCOPE_LABEL[s];
 
-function readDef(file: string, loc: DefLocation, models: ModelLookup, skills: SkillInfo[]): AgentDefInfo {
+function readDef(file: string, loc: DefLocation, models: ModelLookup, skills: SkillInfo[], lenientModel = false): AgentDefInfo {
   const id = basename(file, '.md');
   let content = '';
   try { content = readFileSync(file, 'utf8'); } catch (err) { content = ''; }
-  return interpret(id, file, loc.scope, loc.dir, content, models, skills);
+  return interpret(id, file, loc.scope, loc.dir, content, models, skills, { lenientModel });
 }
 
 // Read a definition's text into what AgentChat uses, listing everything wrong with it.
-export function interpret(id: string, file: string, scope: DefScope, dir: string | null, content: string, models: ModelLookup, skills: SkillInfo[]): AgentDefInfo {
+// `lenientModel`: the Hub cannot know the owner's computer's models, so a model
+// missing here is a warning (it is checked against that computer when the AI joins a group).
+export function interpret(id: string, file: string, scope: DefScope, dir: string | null, content: string, models: ModelLookup, skills: SkillInfo[], opts: { lenientModel?: boolean } = {}): AgentDefInfo {
   const { meta, body, problems } = parseFrontmatter(content);
   const warnings: string[] = [];
   const name = str(meta.name) || id;
@@ -219,11 +231,13 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
   if (!description) warnings.push('没有 description，群主不知道它擅长什么');
 
   const wanted = list(meta.model);
+  const lenient = !!opts.lenientModel;
   const known = wanted.map(w => models.get(w) ?? models.all().find(m => m.model === w)).filter((m): m is AgentModel => !!m);
-  for (const w of wanted) if (!known.some(m => m.id === w || m.model === w)) warnings.push(`模型目录里没有 ${w}`);
+  if (!lenient) for (const w of wanted) if (!known.some(m => m.id === w || m.model === w)) warnings.push(`模型目录里没有 ${w}`);
   const chosen = known.find(m => models.available(m)) ?? null;
   if (!wanted.length) problems.push('没有写 model');
-  else if (!chosen) problems.push(known.length ? `${known.map(m => m.id).join('、')} 在这台电脑上不可用` : '写的模型都不认识');
+  else if (!chosen && lenient) warnings.push(`模型 ${wanted.join('、')} 要在这台电脑上确认`);
+  else if (!chosen) problems.push(known.length ? `${known.map(m => m.id).join('、')} 在这台电脑上不可用` : `写的模型都不认识：${wanted.join('、')}`);
 
   let effort = str(meta.effort);
   if (chosen) {
@@ -248,7 +262,7 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
   if (!body) warnings.push('没有写指令（正文为空）');
 
   return {
-    id, scope, dir, file, name, description, models: wanted, model: chosen?.id ?? null, effort, skills: skillNames, access,
+    id, scope, dir, file, name, description, models: wanted, model: chosen?.id ?? (lenient ? wanted[0] ?? null : null), effort, skills: skillNames, access,
     avatar: normalizeAvatar(str(meta.avatar)), instructions: body, problems, warnings, shadowedBy: null,
   };
 }

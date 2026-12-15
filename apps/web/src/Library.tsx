@@ -240,6 +240,30 @@ function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
   workspaceId?: string; lib: DefLibrary | null; target: EditTarget; onClose: () => void; onSaved: (l: DefLibrary) => void;
 }) {
   const catalog = useStore(s => s.catalog);
+  const isPersonal = target.where.scope === 'personal';
+  const nodes = useStore(s => s.nodes);
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
+  const isOwner = useStore(s => s.me?.role === 'owner');
+  // A personal role runs on its owner's own computer, so its models come from there.
+  // The Hub's own list is offered only to the creator, whose AI may run on the Hub.
+  useEffect(() => {
+    if (!isPersonal) return;
+    api<{ nodes: { id: string; online: boolean }[] }>('GET', '/api/nodes')
+      .then(({ nodes }) => { for (const n of nodes) if (n.online) void actions.loadNodeCatalog(n.id); })
+      .catch(() => {});
+  }, [isPersonal]);
+  const sources = useMemo(() => {
+    if (!isPersonal) return [{ name: '', models: catalog.models }];
+    const out = nodes.filter(n => n.online && nodeCatalogs[n.id]).map(n => ({ name: n.name, models: nodeCatalogs[n.id]!.models }));
+    if (isOwner) out.push({ name: '这台电脑（Hub）', models: catalog.models });
+    return out;
+  }, [isPersonal, isOwner, catalog.models, nodes, nodeCatalogs]);
+  const allModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: { m: (typeof sources)[number]['models'][number]; source: string }[] = [];
+    for (const s of sources) for (const m of s.models) if (!seen.has(m.id)) { seen.add(m.id); out.push({ m, source: s.name }); }
+    return out;
+  }, [sources]);
   const existing = lib?.agents.find(a => a.id === target.id && a.scope === target.where.scope && (a.scope !== 'project' || a.dir === target.where.dir));
   const [id, setId] = useState(target.id);
   const [f, setF] = useState<AgentDefFields>(target.fields ?? (existing
@@ -249,7 +273,7 @@ function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
   const [raw, setRaw] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const set = (p: Partial<AgentDefFields>) => setF({ ...f, ...p });
-  const primary = catalog.models.find(m => m.id === f.models[0]);
+  const primary = (isPersonal ? allModels.find(x => x.m.id === f.models[0])?.m : undefined) ?? catalog.models.find(m => m.id === f.models[0]);
   const fallback = f.models[1] ?? '';
   // Skills may have been added on disk since the library was opened.
   const [fresh, setFresh] = useState<DefLibrary | null>(lib);
@@ -286,14 +310,27 @@ function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
           </div>
           {picking && <div className="wide"><AvatarPicker value={f.avatar} name={f.name || id} onChange={v => set({ avatar: v })} /></div>}
           <label className="wide">说明（群主据此分派）<input value={f.description} onChange={e => set({ description: e.target.value })} placeholder="一句话专长" /></label>
-          <label>模型<select value={f.models[0] ?? ''} onChange={e => set({ models: [e.target.value, ...(fallback && fallback !== e.target.value ? [fallback] : [])], effort: '' })}>
-            {catalog.models.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
-            {f.models[0] && !catalog.models.some(m => m.id === f.models[0]) && <option value={f.models[0]}>{f.models[0]}（本机没有）</option>}
-          </select></label>
-          <label>备用模型（主模型不可用时）<select value={fallback} onChange={e => set({ models: [f.models[0] ?? '', ...(e.target.value ? [e.target.value] : [])] })}>
-            <option value="">无</option>
-            {catalog.models.filter(m => m.id !== f.models[0]).map(m => <option key={m.id} value={m.id}>{m.id}</option>)}
-          </select></label>
+          {isPersonal ? (
+            <>
+              <label>模型（来自你的电脑）<input list="role-node-models" value={f.models[0] ?? ''} placeholder="在你的电脑上有的模型"
+                onChange={e => set({ models: [e.target.value, ...(fallback && fallback !== e.target.value ? [fallback] : [])], effort: '' })} /></label>
+              <label>备用模型（主模型不可用时）<input list="role-node-models" value={fallback} placeholder="无"
+                onChange={e => set({ models: [f.models[0] ?? '', ...(e.target.value ? [e.target.value] : [])] })} /></label>
+              <datalist id="role-node-models">{allModels.map(x => <option key={x.m.id} value={x.m.id}>{`${x.m.id}（${x.source}）`}</option>)}</datalist>
+              {!allModels.length && <div className="wide muted small">先在自己的电脑上连上 AgentChat，这里会列出那台电脑能用的模型。也可以直接填模型名。</div>}
+            </>
+          ) : (
+            <>
+              <label>模型<select value={f.models[0] ?? ''} onChange={e => set({ models: [e.target.value, ...(fallback && fallback !== e.target.value ? [fallback] : [])], effort: '' })}>
+                {catalog.models.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+                {f.models[0] && !catalog.models.some(m => m.id === f.models[0]) && <option value={f.models[0]}>{f.models[0]}（本机没有）</option>}
+              </select></label>
+              <label>备用模型（主模型不可用时）<select value={fallback} onChange={e => set({ models: [f.models[0] ?? '', ...(e.target.value ? [e.target.value] : [])] })}>
+                <option value="">无</option>
+                {catalog.models.filter(m => m.id !== f.models[0]).map(m => <option key={m.id} value={m.id}>{m.id}</option>)}
+              </select></label>
+            </>
+          )}
           <label>effort<select value={f.effort} disabled={!primary?.efforts.length} onChange={e => set({ effort: e.target.value })}>
             <option value="">{primary?.efforts.length ? `默认（${primary.defaultEffort}）` : '这个模型不能设置'}</option>
             {primary?.efforts.map(e => <option key={e}>{e}</option>)}

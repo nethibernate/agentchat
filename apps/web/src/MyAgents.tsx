@@ -128,11 +128,15 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
   const [shareDiff, setShareDiff] = useState(agent?.shareDiff ?? false);
   const [budget, setBudget] = useState(String(agent?.groupBudgetUsd ?? 5));
   const nodes = useStore(s => s.nodes);
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
+  const hubCatalog = useStore(s => s.catalog);
   const here = useThisComputer();
   const [nodeId, setNodeId] = useState<string | null>(agent?.nodeId ?? null);
   const node = nodes.find(n => n.id === nodeId);
   // New AI in the desktop app, on a colleague's Hub: run it on this computer.
   useEffect(() => { if (!agent && here?.nodeId) setNodeId(id => id ?? here.nodeId!); }, [agent, here?.nodeId]);
+  // What the chosen computer can run: asked of that computer, not the Hub.
+  useEffect(() => { if (nodeId && nodes.find(n => n.id === nodeId)?.online) void actions.loadNodeCatalog(nodeId); }, [nodeId, nodes]);
   const onHere = !!nodeId && nodeId === here?.nodeId;
   const { busy, error, run } = useSubmit(async () => {
     const list = dirs.filter(d => d.path.trim()).map(d => {
@@ -144,6 +148,10 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
     onSaved();
   });
   const role = roles.find(r => r.id === defId);
+  // The role's model must be one the chosen computer has (the Hub checks again when it joins a group).
+  const runCatalog = nodeId ? nodeCatalogs[nodeId] : hubCatalog;
+  const roleUnusable = !!role && !!runCatalog?.models.length
+    && !role.models.some(w => runCatalog.models.some(m => m.id === w || m.model === w));
   return (
     <Modal title={agent ? `编辑 ${agent.name}` : '新建我的 AI'} onClose={onClose}
       sub="改动对之后拉进的群生效；已经在群里的会继续用拉进去时的目录。">
@@ -167,7 +175,8 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
           ? '就是你现在用的这台电脑。用「浏览…」选的目录会自动放行给它。'
           : nodeId
           ? `目录在 ${node?.name ?? '那台电脑'} 上检查，必须是它用 allow 放行过的目录；保存时那台电脑要在线。`
-          : '在下面「我的电脑」里连上自己的电脑后，AI 就能改你本机的代码、用你本机登录的 Claude/Codex。'}</small></div>
+          : '在下面「我的电脑」里连上自己的电脑后，AI 就能改你本机的代码、用你本机登录的 Claude/Codex。'}</small>
+        {roleUnusable && <small className="c-warn">这个角色的模型（{role!.models.join('、')}）在{nodeId ? `「${node?.name ?? '那台电脑'}」` : '这台电脑'}上找不到，拉进群时会被拒绝。换一个角色，或在那台电脑上装好对应的工具。</small>}</div>
       <div className="field"><label>工作目录（{nodeId ? '那台电脑' : '这台电脑'}上的绝对路径，至少一个）</label>
         {dirs.map((d, i) => (
           <div className="dir-entry" key={i}>

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { BranchOp, BranchOpResult, GroupBranch, Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { BranchOp, BranchOpResult, Catalog, GroupBranch, Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
 import { runtimeKind } from '../agents/catalog.ts';
 import type { AgentHost, BranchQuery, CompactSpec, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, TurnDirInfo } from '../agents/host.ts';
@@ -18,6 +18,7 @@ export interface NodeConn {
   name: string;
   kinds: string[];             // runtime kinds the node can run
   peer: Peer;
+  models?: Catalog;            // its last models.list answer; the node stays the source
 }
 
 // One turn running on a node, as the Hub tracks it.
@@ -50,12 +51,23 @@ export class NodeRegistry {
     return this.conns.get(nodeId);
   }
 
+  // What that computer can run, as it last said. Never stored: gone with the connection.
+  models(nodeId: string): Catalog | undefined {
+    return this.conns.get(nodeId)?.models;
+  }
+  setModels(nodeId: string, models: Catalog): void {
+    const c = this.conns.get(nodeId);
+    if (c) c.models = models;
+  }
+
   // A node connected and said hello. A second connection of the same node replaces the first.
   add(c: NodeConn): void {
     this.conns.get(c.nodeId)?.peer.close(4409, 'replaced');
     this.conns.set(c.nodeId, c);
     this.store.touchNode(c.nodeId);
     this.serve(c);
+    // Ask what it can run soon after hello; a role's model is checked against this.
+    void c.peer.request<Catalog>('models.list').then(m => this.setModels(c.nodeId, m)).catch(() => {});
     c.peer.onClose(() => {
       if (this.conns.get(c.nodeId) !== c) return;
       this.conns.delete(c.nodeId);

@@ -25,6 +25,7 @@ interface State {
   groups: Group[];
   users: UserInfo[];
   nodes: NodeInfo[];                      // my computers (M12c)
+  nodeCatalogs: Record<string, Catalog | null>; // what each of my computers can run, as it last said
   messages: Record<string, Message[]>; // by group id, ascending
   activeWs: string | null;
   activeGroup: string | null;
@@ -53,7 +54,7 @@ export const COLLAB = 'collab';
 export const spaceOf = (g: Group) => g.workspaceId ?? COLLAB;
 
 let state: State = {
-  me: null, workspaces: [], groups: [], users: [], nodes: [], messages: {},
+  me: null, workspaces: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {},
   activeWs: null, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
   catalog: { models: AGENT_MODELS, runtimes: [], loaded: false },
   drafts: {}, composerFocus: 0,
@@ -212,6 +213,13 @@ export const actions = {
 
   async loadNodes() {
     set({ nodes: (await api<{ nodes: NodeInfo[] }>('GET', '/api/nodes')).nodes });
+  },
+
+  // The models on one of my computers. Asked of that computer (the Hub only relays);
+  // null when it is offline or does not answer.
+  async loadNodeCatalog(id: string) {
+    const c = await api<Catalog>('GET', `/api/nodes/${id}/models`).catch(() => null);
+    set({ nodeCatalogs: { ...state.nodeCatalogs, [id]: c } });
   },
 
   selectWs(id: string) {

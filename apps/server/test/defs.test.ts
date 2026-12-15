@@ -226,5 +226,18 @@ test('import, export and copy; Claude Code subagents convert', async () => {
   const role = ['---', 'name: 我的角色', 'model: claude-opus-5.5', '---', 'hi'].join('\n');
   assert.equal((await m.req('PUT', '/api/defs/file', { where: { scope: 'global' }, id: 'x', content: role })).status, 403);
   assert.equal((await m.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'x', content: role })).status, 200);
+  // A model only the member's own computer has is not the Hub's to judge:
+  // it is a warning, and the role stays usable.
+  const mine = ['---', 'name: 本机角色', 'model: made-up-model', '---', 'hi'].join('\n');
+  assert.equal((await m.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'mine', content: mine })).status, 200);
+  const mineList = await m.req('GET', '/api/defs');
+  const def = mineList.data.agents.find((a: any) => a.id === 'mine' && a.scope === 'personal');
+  assert.deepEqual(def.problems, []);
+  assert.ok(def.warnings.some((w: string) => w.includes('made-up-model')), JSON.stringify(def.warnings));
+  // Shared definitions are still judged against the Hub's models.
+  const shared = ['---', 'name: 共享角色', 'model: made-up-model', '---', 'hi'].join('\n');
+  assert.equal((await h.owner.req('PUT', '/api/defs/file', { where: { scope: 'global' }, id: 'shared-bad', content: shared })).status, 200);
+  const ownerList = await h.owner.req('GET', '/api/defs');
+  assert.ok(ownerList.data.agents.find((a: any) => a.id === 'shared-bad').problems.length > 0);
   void strFromU8;
 });

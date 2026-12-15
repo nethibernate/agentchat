@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { FakeAdapter, callTool, reply, type Script } from '../src/agents/fake.ts';
 import { NodeAgent } from '../src/node/client.ts';
+import { ModelCatalog } from '../src/agents/catalog.ts';
 import { Peer, type Wire } from '../src/node/peer.ts';
 import { agentHarness } from './harness.ts';
 
@@ -43,14 +44,18 @@ async function claim(code: string) {
   }).then(async r => ({ status: r.status, data: await r.json() as any }));
 }
 
+// A model only this computer has (the Hub's own list does not include it).
+const nodeOnly = { id: 'node-only', model: 'node-only', runtime: 'claude-code' as const, provider: 'Anthropic', client: 'Claude Code', efforts: ['high'], defaultEffort: 'high' };
+
 // A paired computer, connected. Folders it allows are in `allowed`.
-async function connectNode(name = 'laptop' + ++n) {
+async function connectNode(name = 'laptop' + ++n, catalog?: ModelCatalog) {
   const c = await claim(await pairCode(name));
   assert.equal(c.status, 200, JSON.stringify(c.data));
   const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${c.data.token}` } });
   await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
   const agent = new NodeAgent({
     adapters: { 'claude-code': nodeFake }, dataDir: nodeHome, worktreeRoot: join(nodeHome, 'wt'), allowedDirs: () => allowed,
+    catalog: catalog ?? new ModelCatalog({ detect: false, extra: [nodeOnly] }),
   });
   const hello = await agent.attach(new Peer(ws as unknown as Wire), 'test-host');
   return { ws, nodeId: c.data.node.id as string, token: c.data.token as string, hello };
@@ -119,6 +124,51 @@ test('my AI on my computer: folders are checked there and its turns run there', 
   assert.equal(nodeFake.turns.length, 1);
   const sys = (await h.messages(g.id)).filter(m => m.kind === 'system').map(m => m.body as string);
   assert.ok(sys.some(b => b.includes('不在线')), sys.join('\n'));
+});
+
+test('a computer says which models it has, and only its owner may ask', async () => {
+  const node = await connectNode();
+  const r = await h.owner.req('GET', `/api/nodes/${node.nodeId}/models`);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.ok(r.data.models.some((m: any) => m.id === 'node-only'), 'the model only this computer has');
+
+  // Offline: there is nothing to ask.
+  node.ws.close();
+  await h.until(async () => !(await h.owner.req('GET', '/api/nodes')).data.nodes.find((x: any) => x.id === node.nodeId).online);
+  assert.equal((await h.owner.req('GET', `/api/nodes/${node.nodeId}/models`)).status, 409);
+  assert.equal((await h.owner.req('GET', '/api/nodes/nope/models')).status, 404);
+});
+
+test('a role on my computer may use a model only that computer has', async () => {
+  const node = await connectNode();
+  // The owner's personal role names a model the Hub's own catalog does not know.
+  const role = ['---', 'name: 本机模型', 'model: node-only', 'access: write', '---', '你在这台电脑上工作。'].join('\n');
+  assert.equal((await h.owner.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'local-model', content: role })).status, 200);
+  const defs = await h.owner.req('GET', '/api/defs');
+  const def = defs.data.agents.find((a: any) => a.id === 'local-model');
+  assert.deepEqual(def.problems, []);
+
+  const dir = folder();
+  allowed = [dir];
+  const saved = await h.owner.req('POST', '/api/my-agents', { name: '本机AI', defId: 'local-model', dirs: [dir], nodeId: node.nodeId });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'node-models' + ++n })).data.group;
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'follow' }] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const member = r.data.group.members.find((m: any) => m.name === '本机AI');
+  assert.equal(member.model, 'node-only');
+
+  // A model that computer does not have is refused, naming it.
+  const bad = ['---', 'name: 没有的模型', 'model: codex-ghost', '---', 'hi'].join('\n');
+  assert.equal((await h.owner.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'local-bad', content: bad })).status, 200);
+  const dir2 = folder();
+  allowed = [dir, dir2];
+  const saved2 = await h.owner.req('POST', '/api/my-agents', { name: '缺模型AI', defId: 'local-bad', dirs: [dir2], nodeId: node.nodeId });
+  assert.equal(saved2.status, 200, JSON.stringify(saved2.data));
+  const g2 = (await h.owner.req('POST', '/api/groups', { name: 'node-models-bad' + ++n })).data.group;
+  const r2 = await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: saved2.data.agent.id, dirs: [{ path: dir2, mode: 'follow' }] });
+  assert.equal(r2.status, 400);
+  assert.match(r2.data.error, /codex-ghost/);
 });
 
 test('worktrees on my computer: measured and cleaned there; offline, they stay', async () => {

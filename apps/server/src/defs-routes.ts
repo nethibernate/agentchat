@@ -51,7 +51,8 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
     try { return fn(); } catch (err) { if (err instanceof HttpError) throw err; throw new HttpError(400, String((err as Error).message)); }
   };
   const lib = (ws: Workspace | null, user: User): DefLibrary => {
-    const l = library.library(isOwner(user) ? ws : null, models, user.id);
+    // Personal roles run on their owner's computer: its models are checked when the AI joins a group.
+    const l = library.library(isOwner(user) ? ws : null, models, user.id, { lenientModel: true });
     return isOwner(user) ? l : { ...l, locations: l.locations.filter(x => x.scope === 'personal') };
   };
 

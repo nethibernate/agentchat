@@ -104,7 +104,9 @@ export async function buildApp(opts: AppOptions) {
     if (value === 'none') return null;
     const options = triageModels();
     return options.find(m => m.id === value)
-      ?? TRIAGE_DEFAULTS.map(id => options.find(m => m.id === id)).find(m => !!m) ?? null;
+      ?? TRIAGE_DEFAULTS.map(id => options.find(m => m.id === id)).find(m => !!m)
+      ?? options.find(m => m.runtime === 'claude-code' && /haiku/i.test(m.id))
+      ?? null;
   };
   const listenModelState = () => ({
     value: auth.getSetting('listen_model') ?? '',

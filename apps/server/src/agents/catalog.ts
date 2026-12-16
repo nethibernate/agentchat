@@ -2,13 +2,14 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { ACP_AGENTS } from './acp.ts';
+import { findClaude, listClaudeModels, probeClaude } from './claude-bin.ts';
 import { AGENT_MODELS, type AgentModel, type Catalog, type ModelPrice, type Runtime, type RuntimeInfo } from '@agentchat/shared';
 import { StdioRpc } from './rpc.ts';
 import { agentEnv, registerSecret, type EnvKind } from './env.ts';
 import { DEEPSEEK_PRICES, withTags, type TagOverrides } from './model-meta.ts';
 
 // Which models can join a group, discovered from what is installed:
-//   Claude Code — fixed list (the SDK ships its own Claude Code)
+//   Claude Code — local `claude` CLI or Claude Desktop built-in (`supportedModels`, fallback AGENT_MODELS)
 //   Codex       — `codex app-server` model/list
 //   Kiro        — `kiro-cli chat --list-models`
 //   Antigravity — `agy acp`, the model and thinking-level options of a new session
@@ -40,12 +41,18 @@ registerSecret(DEEPSEEK_KEY);
 // DeepSeek two ways: inside Claude Code (its full tool set, against DeepSeek's
 // Anthropic-compatible endpoint) and through AgentChat's own API adapter.
 // Listed without a key too, as unavailable, so you can see how to turn them on.
-function deepseek(): { models: AgentModel[]; runtimes: RuntimeInfo[] } {
+function deepseek(hasClaudeExe = true): { models: AgentModel[]; runtimes: RuntimeInfo[] } {
   const has = !!process.env[DEEPSEEK_KEY];
-  const why = has ? {} : { reason: `没有设置环境变量 ${DEEPSEEK_KEY}` };
+  const claudeOk = has && hasClaudeExe;
+  const claudeWhy = !has
+    ? { reason: `没有设置环境变量 ${DEEPSEEK_KEY}` }
+    : !hasClaudeExe
+      ? { reason: '没有安装 Claude Code（Claude Code · DeepSeek 需要本机安装 claude CLI 或 Claude 桌面版）' }
+      : {};
+  const apiWhy = has ? {} : { reason: `没有设置环境变量 ${DEEPSEEK_KEY}` };
   const runtimes: RuntimeInfo[] = [
-    { runtime: 'claude-code:deepseek', label: 'Claude Code · DeepSeek', available: has, ...why },
-    { runtime: 'api:deepseek', label: 'DeepSeek API', available: has, ...why },
+    { runtime: 'claude-code:deepseek', label: 'Claude Code · DeepSeek', available: claudeOk, ...claudeWhy },
+    { runtime: 'api:deepseek', label: 'DeepSeek API', available: has, ...apiWhy },
   ];
   const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
   const models: AgentModel[] = [];
@@ -66,19 +73,59 @@ const run = (cmd: string, args: string[], ms: number, kind: EnvKind) => new Prom
 });
 
 export class ModelCatalog {
-  private models: AgentModel[];
-  private runtimes: RuntimeInfo[];
+  private models: AgentModel[] = [];
+  private runtimes: RuntimeInfo[] = [];
   private apiConfigs = new Map<string, ApiModelConfig>();
+  private refreshSeq = 0;
+  private probed: {
+    claude: { exe: string | null; models: AgentModel[]; info: RuntimeInfo };
+    codex: { models: AgentModel[]; info: RuntimeInfo } | null;
+    kiro: { models: AgentModel[]; info: RuntimeInfo } | null;
+    agy: { models: AgentModel[]; info: RuntimeInfo } | null;
+  };
   ready: Promise<void>;
 
   constructor(private opts: CatalogOptions) {
-    const ds = deepseek();
-    this.models = [...AGENT_MODELS, ...ds.models, ...(opts.extra ?? [])];
-    this.runtimes = [{ runtime: 'claude-code', label: 'Claude Code', available: true }, ...ds.runtimes];
-    // Load api-models.json synchronously right away so api:* models are usable
-    // immediately without waiting for slow CLI probes (Codex / Kiro / Antigravity).
-    this.loadApiConfig(opts.detect);
+    if (!opts.detect) {
+      this.probed = {
+        claude: { exe: 'test', models: [...AGENT_MODELS], info: { runtime: 'claude-code', label: 'Claude Code', available: true } },
+        codex: null, kiro: null, agy: null,
+      };
+    } else {
+      const exe = findClaude();
+      this.probed = {
+        claude: exe
+          ? { exe, models: [], info: { runtime: 'claude-code', label: 'Claude Code', available: false, reason: '正在检测本机 Claude Code…' } }
+          : { exe: null, models: [], info: { runtime: 'claude-code', label: 'Claude Code', available: false, reason: '没有安装 Claude Code（请安装 claude CLI 或 Claude 桌面版）' } },
+        codex: null, kiro: null, agy: null,
+      };
+    }
+    // Build initial snapshot + load api-models.json synchronously right away so
+    // api:* models are usable immediately and missing Claude is never falsely advertised.
+    this.rebuild(opts.detect);
     this.ready = opts.detect ? this.refresh().catch(() => {}) : Promise.resolve();
+  }
+
+  private rebuild(checkApiKeys: boolean): void {
+    const { claude, codex, kiro, agy } = this.probed;
+    const claudeNames = new Set([...claude.models.map(m => m.id), ...AGENT_MODELS.map(m => m.id)]);
+    const kiroModels = (kiro?.models ?? []).map(m => ({
+      ...m, id: m.id === 'auto' ? 'kiro' : claudeNames.has(m.id) || m.id.startsWith('codex-') ? `kiro-${m.id}` : m.id,
+    }));
+    const ds = deepseek(!!claude.exe);
+    this.models = [
+      ...claude.models, ...ds.models,
+      ...(codex?.models ?? []), ...kiroModels, ...(agy?.models ?? []),
+      ...(this.opts.extra ?? []),
+    ];
+    this.runtimes = [
+      claude.info, ...ds.runtimes.slice(0, 1),
+      ...(codex ? [codex.info] : []),
+      ...(kiro ? [kiro.info] : []),
+      ...(agy ? [agy.info] : []),
+      ...ds.runtimes.slice(1),
+    ];
+    this.loadApiConfig(checkApiKeys);
   }
 
   // Models carry their tags (defaults + your edits) and whether the owner may use them.
@@ -107,15 +154,27 @@ export class ModelCatalog {
 
   async refresh(): Promise<void> {
     this.lastRefresh = Date.now();
-    const [codex, kiro, agy] = await Promise.all([this.detectCodex(), this.detectKiro(), this.detectAntigravity()]);
-    const claudeNames = new Set(AGENT_MODELS.map(m => m.id));
-    const kiroModels = kiro.models.map(m => ({
-      ...m, id: m.id === 'auto' ? 'kiro' : claudeNames.has(m.id) || m.id.startsWith('codex-') ? `kiro-${m.id}` : m.id,
-    }));
-    const ds = deepseek();
-    this.models = [...AGENT_MODELS, ...ds.models, ...codex.models, ...kiroModels, ...agy.models, ...(this.opts.extra ?? [])];
-    this.runtimes = [{ runtime: 'claude-code', label: 'Claude Code', available: true }, ...ds.runtimes.slice(0, 1), codex.info, kiro.info, agy.info, ...ds.runtimes.slice(1)];
-    this.loadApiConfig(true);
+    const seq = ++this.refreshSeq;
+    const apply = (fn: () => void) => { if (this.refreshSeq === seq) { fn(); this.rebuild(true); } };
+    // Publish each runtime as soon as its own probe finishes so a slow CLI
+    // (Kiro / Antigravity) never blocks faster runtimes like Claude or Codex.
+    await Promise.all([
+      this.detectClaude().then(r => apply(() => { this.probed.claude = r; })),
+      this.detectCodex().then(r => apply(() => { this.probed.codex = r; })),
+      this.detectKiro().then(r => apply(() => { this.probed.kiro = r; })),
+      this.detectAntigravity().then(r => apply(() => { this.probed.agy = r; })),
+    ]);
+  }
+
+  private async detectClaude(): Promise<{ exe: string | null; models: AgentModel[]; info: RuntimeInfo }> {
+    const info: RuntimeInfo = { runtime: 'claude-code', label: 'Claude Code', available: false };
+    const p = await probeClaude();
+    if (!p.installed || !p.exe) return { exe: null, models: [], info: { ...info, reason: p.reason ?? '没有安装 Claude Code' } };
+    if (p.login === 'none') return { exe: p.exe, models: [], info: { ...info, reason: p.reason } };
+    let models: AgentModel[] = [];
+    try { models = await listClaudeModels(p.exe); } catch { /* fall back to built-in list */ }
+    if (!models.length) models = [...AGENT_MODELS];
+    return { exe: p.exe, models, info: { ...info, available: true } };
   }
 
   private loadApiConfig(checkKeys: boolean): void {

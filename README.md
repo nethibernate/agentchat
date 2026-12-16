@@ -27,7 +27,7 @@ AgentChat 不自带模型额度，它调用你已经登录好的命令行工具�
 
 | 工具 | 是否必需 | 说明 |
 |---|---|---|
-| Claude Code | 必需 | AI 成员复用你运行 `claude` 时的登录和设置（`~/.claude/settings.json`）。桌面客户端自带 Claude Code 的程序，但你仍需要登录过一次 |
+| Claude Code | 可选 | 自动发现本机已安装的 `claude` CLI 或 Claude 桌面版自带程序，复用你的登录与 `~/.claude/settings.json` |
 | Codex CLI、Kiro CLI、Antigravity CLI | 可选 | 装了且登录过，就会出现在「添加成员」里 |
 | DeepSeek | 可选 | 设置环境变量 `DEEPSEEK_API_KEY` |
 | 其他 OpenAI 兼容 API | 可选 | 在 `data/api-models.json` 里配置，见下面「运行方式」 |
@@ -295,7 +295,7 @@ npm run typecheck
 
 `npm test` 跑服务端的全部测试，用模拟的 AI，不花钱。单个文件：在 `apps/server` 里 `node --import tsx --test test/myagents.test.ts`。
 
-**打包桌面客户端**：在 `apps/desktop` 里，Windows 上 `npm run dist`，Mac 上 `npm run dist:mac`，产物在 `apps/desktop/dist/`。每次都打出安装版和绿色版，x64 和 ARM64 各一份（另一种 CPU 的 Claude Code 程序由 `scripts/claude-cli.mjs` 下载）。不想在本机打包时，在 GitHub 的 Actions 里手动运行「Desktop app」，或推送 `v*` 标签，Windows 和 Mac 的八个包会一起打好；推标签时还会附到 Release 上。
+**打包桌面客户端**：在 `apps/desktop` 里，Windows 上 `npm run dist`，Mac 上 `npm run dist:mac`，产物在 `apps/desktop/dist/`。每次都打出安装版和绿色版，x64 和 ARM64 各一份（不内置 Claude Code 二进制，运行时自动使用本机已安装的 CLI 或 Claude 桌面版）。不想在本机打包时，在 GitHub 的 Actions 里手动运行「Desktop app」，或推送 `v*` 标签，Windows 和 Mac 的八个包会一起打好；推标签时还会附到 Release 上。
 
 文档：
 

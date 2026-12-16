@@ -39,8 +39,6 @@ jobs:
 
       - run: npm ci
 
-      # The build script fetches the Claude CLI for the CPU this runner is
-      # not (scripts/claude-cli.mjs), so one runner builds both.
       - name: Build
         working-directory: apps/desktop
         run: npm run ${{ matrix.script }}

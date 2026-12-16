@@ -9,8 +9,8 @@
     "bundle": "node scripts/bundle.mjs",
     "start": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron .",
     "dev": "node scripts/bundle.mjs && electron .",
-    "dist": "npm run build --prefix ../.. && node scripts/bundle.mjs && node scripts/claude-cli.mjs win32 x64 arm64 && electron-builder --win --x64 && electron-builder --win --arm64",
-    "dist:mac": "npm run build --prefix ../.. && node scripts/bundle.mjs && node scripts/claude-cli.mjs darwin arm64 x64 && electron-builder --mac --arm64 --x64",
+    "dist": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --win --x64 && electron-builder --win --arm64",
+    "dist:mac": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --mac --arm64 --x64",
     "typecheck": "tsc -p tsconfig.json"
   },
   "build": {
@@ -55,13 +55,7 @@
         "nsis",
         "zip"
       ],
-      "icon": "build/icon.ico",
-      "extraResources": [
-        {
-          "from": "../../node_modules/@anthropic-ai/claude-agent-sdk-win32-${arch}/claude.exe",
-          "to": "bin/claude.exe"
-        }
-      ]
+      "icon": "build/icon.ico"
     },
     "mac": {
       "target": [
@@ -71,13 +65,7 @@
       "icon": "build/icon-mac.png",
       "category": "public.app-category.developer-tools",
       "identity": "-",
-      "hardenedRuntime": false,
-      "extraResources": [
-        {
-          "from": "../../node_modules/@anthropic-ai/claude-agent-sdk-darwin-${arch}/claude",
-          "to": "bin/claude"
-        }
-      ]
+      "hardenedRuntime": false
     },
     "dmg": {
       "title": "AgentChat ${version}",

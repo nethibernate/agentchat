@@ -67,6 +67,11 @@ export function agentEnv(kind: EnvKind, base: NodeJS.ProcessEnv = process.env): 
   // UTF-8 would garble or crash.
   env.PYTHONUTF8 = '1';
   if (kind === 'claude-code') {
+    // Drop host-managed desktop/CLI markers so child Claude Code processes use
+    // the user's own login and ~/.claude/settings.json credentials consistently.
+    for (const drop of ['CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST']) {
+      delete env[envKey(env, drop)];
+    }
     env.CLAUDE_AGENT_SDK_CLIENT_APP = 'agentchat/0.1';
     // Claude Code removes its own credentials from the environment of the
     // commands it runs (Bash, hooks).

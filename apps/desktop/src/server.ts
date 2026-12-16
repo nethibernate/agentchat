@@ -9,7 +9,6 @@ export const resourceEnv = (): Record<string, string> => ({
   AGENTCHAT_WEB_DIST: paths.web,
   AGENTCHAT_THEMES_DIR: paths.themes,
   AGENTCHAT_BUILTIN_DIR: paths.builtin,
-  ...(paths.claudeExe ? { AGENTCHAT_CLAUDE_EXE: paths.claudeExe } : {}),
 });
 
 export interface LocalServer { origin: string; proc: UtilityProcess }

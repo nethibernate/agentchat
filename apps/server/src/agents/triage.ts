@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentModel } from '@agentchat/shared';
+import { findClaude } from './claude-bin.ts';
 import { providerCost, providerSetup } from './claude-code.ts';
 import type { ApiModelConfig } from './catalog.ts';
 import { costOf, priceFor } from './model-meta.ts';
@@ -67,7 +68,8 @@ export function parseTriage(text: string): { join: boolean; reason: string } {
 // this itself, the way Claude Code would: settings env over process env.
 function userClaudeEnv(): Record<string, string> {
   try {
-    const s = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8')) as { env?: Record<string, unknown> };
+    const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    const s = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { env?: Record<string, unknown> };
     return Object.fromEntries(Object.entries(s.env ?? {}).filter(([, v]) => typeof v === 'string')) as Record<string, string>;
   } catch {
     return {};
@@ -77,6 +79,8 @@ function userClaudeEnv(): Record<string, string> {
 // A model on Claude Code (haiku on your login, or deepseek-flash through DeepSeek).
 export function claudeTriage(m: AgentModel): Triage {
   return async (input, signal) => {
+    const exe = findClaude();
+    if (!exe) throw new Error('没有找到本机的 Claude Code');
     const setup = providerSetup(m.runtime, m.model);
     const provider = !!setup.settingSources;
     const abort = new AbortController();
@@ -85,6 +89,7 @@ export function claudeTriage(m: AgentModel): Triage {
     const q = query({
       prompt: triagePrompt(input),
       options: {
+        pathToClaudeCodeExecutable: exe,
         model: m.model, systemPrompt: TRIAGE_SYSTEM, tools: [], maxTurns: 1, persistSession: false,
         settingSources: [], strictMcpConfig: true, mcpServers: {}, thinking: { type: 'disabled' },
         env: provider ? setup.env : { ...setup.env, ...userClaudeEnv() },

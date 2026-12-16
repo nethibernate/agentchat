@@ -67,7 +67,7 @@ export function Shell() {
           <button className="rail-btn" title="我的 AI：用一个角色加上你的目录组成 AI，拉进协作群" onClick={() => actions.openModal('my-agents')}><Icon name="folder" /><span>我的 AI</span></button>
           {isOwner && <button className="rail-btn" title="模型标签：能力、价格、速度，群主可用哪些模型，旁听判断用哪个模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>}
           {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
-          <button className="rail-btn" title="设置：外观主题、账号" onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
+          <button className="rail-btn" title={isOwner ? '设置：外观主题、本机工具、账号' : '设置：外观主题、账号'} onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
           <MeButton />
         </div>
       </nav>
@@ -113,6 +113,7 @@ export function Shell() {
       {modal === 'team' && <TeamModal onClose={close} />}
       {modal === 'account' && <AccountModal onClose={close} />}
       {modal === 'settings' && <SettingsModal onClose={close} />}
+      {modal === 'env' && <SettingsModal initialTab="env" onClose={close} />}
       {modal === 'members' && activeGroup && <MembersModal groupId={activeGroup} onClose={close} onLibrary={() => actions.openModal('library')} />}
       {modal === 'library' && <LibraryModal workspaceId={isOwner ? ws?.id : undefined} onClose={close} />}
       {modal === 'my-agents' && <MyAgentsModal onClose={close} onLibrary={() => actions.openModal('library')} />}
@@ -197,6 +198,7 @@ function MeButton() {
             ))}
           </div>
           <button onClick={() => { setOpen(false); actions.openModal('settings'); }}><Icon name="palette" />外观与主题</button>
+          {me.role === 'owner' && <button onClick={() => { setOpen(false); actions.openModal('env'); }}><Icon name="terminal" />本机工具检测</button>}
           <button onClick={() => { setOpen(false); actions.openModal('account'); }}><Icon name="key" />账号与密码</button>
           {desktop?.openConnect && <button title={`现在连着 ${location.host}`} onClick={() => { setOpen(false); desktop!.openConnect!(); }}><Icon name="monitor" />连接服务器…</button>}
           <button onClick={async () => { await api('POST', '/api/logout'); location.reload(); }}><Icon name="logout" />退出登录</button>

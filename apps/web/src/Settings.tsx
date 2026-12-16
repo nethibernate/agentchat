@@ -1,12 +1,11 @@
-import { useState } from 'react';
-import type { ThemeChoice, ThemeInfo, ThemeList, ThemeManifest } from '@agentchat/shared';
+import { useEffect, useState } from 'react';
+import type { ColorMode, EnvStatus, Scheme, ThemeChoice, ThemeInfo, ThemeList, ThemeManifest, ToolCheck } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Modal } from './Modals.tsx';
 import { toBase64 } from './Library.tsx';
 import { Icon } from './Icon.tsx';
 import { resolveTheme, schemeFor, useSystemScheme } from './theme/ThemeProvider.tsx';
-import type { ColorMode, Scheme } from '@agentchat/shared';
 
 // Settings › 外观: pick a theme (and its options) for myself. The creator also
 // sets everyone's default and installs or removes themes.
@@ -39,12 +38,94 @@ function Swatch({ t, scheme }: { t: ThemeInfo; scheme: Scheme }) {
   );
 }
 
-export function SettingsModal({ onClose }: { onClose: () => void }) {
+const fmtClock = (ts: number) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+function ToolList({ items }: { items: ToolCheck[] }) {
+  return (
+    <div className="env-card">
+      {items.map(t => {
+        const cls = t.ok ? 'ok' : t.installed ? 'warn' : 'off';
+        return (
+          <div key={t.id} className="env-row">
+            <span className={`env-dot ${cls}`} title={t.ok ? '可用' : t.installed ? '已安装但未就绪' : '未安装'}>
+              {t.ok ? <Icon name="check" /> : t.installed ? <Icon name="alert" /> : <span className="ring" />}
+            </span>
+            <div className="env-body">
+              <div className="env-top">
+                <b>{t.label}</b>
+                {t.version && <span className="env-ver">v{t.version.replace(/^v/i, '')}</span>}
+                {t.optional && !t.ok && <span className="tag">可选</span>}
+              </div>
+              <div className="env-detail">{t.detail}</div>
+              {t.path && <div className="env-path" title={t.path}>{t.path}</div>}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function LocalEnvPane() {
+  const [env, setEnv] = useState<EnvStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const load = async (refresh = false) => {
+    setBusy(true); setError('');
+    try {
+      const r = await api<EnvStatus>('GET', refresh ? '/api/env?refresh=1' : '/api/env');
+      setEnv(r);
+      if (refresh) void actions.loadCatalog(false);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  useEffect(() => { void load(false); }, []);
+
+  return (
+    <>
+      <div className="env-head">
+        <small>
+          检测当前这台电脑上已安装的 AI 运行时与基础工具，复用你本机的登录状态。
+          {env && ` 上次检测：${fmtClock(env.checkedAt)}`}
+        </small>
+        <button className="btn ghost sm" disabled={busy} onClick={() => void load(true)}>
+          {busy ? '检测中…' : '重新检测'}
+        </button>
+      </div>
+      {error && <div className="error">{error}</div>}
+      {!env ? (
+        <div className="muted small">正在检测本机工具与 AI 运行时…</div>
+      ) : (
+        <>
+          <section className="env-group">
+            <h4>AI 运行时 <small>装好并登录后点「重新检测」即可在群聊和模型标签里使用</small></h4>
+            <ToolList items={env.agents} />
+          </section>
+          <section className="env-group">
+            <h4>基础工具 <small>隔离工作副本（git worktree）与可选集成工具</small></h4>
+            <ToolList items={env.tools} />
+          </section>
+          <div className="env-meta">
+            <span>系统：<code>{env.platform} / {env.arch}</code></span>
+            <span>数据目录：<code>{env.dataDir}</code></span>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+export function SettingsModal({ initialTab = 'appearance', onClose }: { initialTab?: 'appearance' | 'env'; onClose: () => void }) {
   const me = useStore(s => s.me)!;
   const themes = useStore(s => s.themes);
   const picked = useStore(s => s.myTheme);
   const def = useStore(s => s.defaultTheme);
   const isOwner = me.role === 'owner';
+  const [tab, setTab] = useState<'appearance' | 'env'>(initialTab === 'env' && isOwner ? 'env' : 'appearance');
+  useEffect(() => { setTab(initialTab === 'env' && isOwner ? 'env' : 'appearance'); }, [initialTab, isOwner]);
   const { choice } = resolveTheme(themes, picked, def);
   const mode = useStore(s => s.colorMode);
   const system = useSystemScheme();
@@ -92,9 +173,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const current = themes.find(t => t.id === choice.id);
   return (
     <Modal title="设置" sub={`${me.name} · ${isOwner ? '创建者' : '成员'}`} onClose={onClose} wide>
-      <nav className="settings-tabs"><span className="on"><Icon name="palette" />外观</span>
-        <button onClick={() => actions.openModal('account')}><Icon name="key" />账号与密码</button></nav>
+      <nav className="settings-tabs">
+        <button className={tab === 'appearance' ? 'on' : ''} onClick={() => setTab('appearance')}><Icon name="palette" />外观</button>
+        {isOwner && <button className={tab === 'env' ? 'on' : ''} onClick={() => setTab('env')}><Icon name="terminal" />本机工具</button>}
+        <button onClick={() => actions.openModal('account')}><Icon name="key" />账号与密码</button>
+      </nav>
 
+      {tab === 'env' ? <LocalEnvPane /> : <>
       <div className="mode-row">
         <h4>颜色模式</h4>
         <div className="seg mode-seg" role="radiogroup" aria-label="颜色模式">
@@ -162,6 +247,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       )}
       {note && <div className="ok-box">{note}</div>}
       {error && <div className="error">{error}</div>}
+      </>}
       <div className="modal-foot"><button className="btn primary" onClick={onClose}>完成</button></div>
     </Modal>
   );

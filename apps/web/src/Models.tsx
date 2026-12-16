@@ -26,11 +26,20 @@ export function ModelsModal({ onClose }: { onClose: () => void }) {
   const catalog = useStore(s => s.catalog);
   const [editing, setEditing] = useState<string | null>(null);
   const [listen, setListen] = useState<ListenModelState | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const loadListen = () => api<ListenModelState>('GET', '/api/listen-model').then(setListen).catch(() => {});
   useEffect(() => {
     void actions.loadCatalog();
-    api<ListenModelState>('GET', '/api/listen-model').then(setListen).catch(() => {});
+    void loadListen();
   }, []);
+  const refreshNow = async () => {
+    setRefreshing(true); setError('');
+    try {
+      await actions.loadCatalog(true);
+      await loadListen();
+    } catch (e) { setError((e as Error).message); } finally { setRefreshing(false); }
+  };
   const save = async (id: string, body: object) => {
     setError('');
     try { actions.setCatalog(await api<Catalog>('PUT', `/api/agent-models/${encodeURIComponent(id)}/tags`, body)); return true; }
@@ -40,9 +49,19 @@ export function ModelsModal({ onClose }: { onClose: () => void }) {
     setError('');
     try { setListen(await api<ListenModelState>('PUT', '/api/listen-model', { value })); } catch (e) { setError((e as Error).message); }
   };
+  const checkedText = catalog.checkedAt
+    ? `模型列表来自本机 CLI 实时探测（上次检测：${new Date(catalog.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}）`
+    : '模型列表来自本机已安装的 CLI 与 API 配置';
 
   return (
     <Modal title="模型标签" sub="群主新建 AI 成员时，按这些标签挑模型：能力、价格、速度、擅长什么。打开「群主可用」的模型才会给群主选。" onClose={onClose} wide>
+      <div className="models-bar">
+        <span className="muted small">{checkedText}</span>
+        <span className="models-bar-acts">
+          <button className="btn ghost sm" disabled={refreshing} onClick={() => void refreshNow()}>{refreshing ? '检测中…' : '重新检测模型'}</button>
+          <button className="btn ghost sm" onClick={() => actions.openModal('env')}>本机工具检测</button>
+        </span>
+      </div>
       <section className="lib-sec">
         <h4>旁听判断 <small>群里有两个及以上的人类时，没有 @ 任何人的消息先交给这个模型判断要不要叫群主</small></h4>
         {listen && (
@@ -60,14 +79,14 @@ export function ModelsModal({ onClose }: { onClose: () => void }) {
       {error && <div className="error">{error}</div>}
       {modelSections(catalog).map(s => (
         <section key={s.runtime} className="lib-sec">
-          <h4>{s.label}{!s.available && <small> · {s.reason ?? '不可用'}</small>}</h4>
+          <h4>{s.label}{s.version && <small>v{s.version.replace(/^v/i, '')}</small>}{!s.available && <small> · {s.reason ?? '不可用'}</small>}</h4>
           {s.models.map(m => editing === m.id
             ? <TagEditor key={m.id} m={m} onCancel={() => setEditing(null)} onSave={async body => { if (await save(m.id, body)) setEditing(null); }} />
             : <ModelRow key={m.id} m={m} available={s.available} onEdit={() => setEditing(m.id)}
                 onOwnerUse={v => save(m.id, { ownerUse: v })} onReset={() => save(m.id, { reset: true })} />)}
         </section>
       ))}
-      {!catalog.loaded && <div className="muted small">正在检测本机的 Codex、Kiro、Antigravity……</div>}
+      {!catalog.loaded && <div className="muted small">正在检测本机的 Claude Code、Codex、Kiro、Antigravity……</div>}
       <div className="modal-foot"><button className="btn primary" onClick={onClose}>完成</button></div>
     </Modal>
   );

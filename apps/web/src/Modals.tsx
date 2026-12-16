@@ -14,14 +14,14 @@ import { TagChips } from './Models.tsx';
 export function modelSections(c: Catalog) {
   const order: Runtime[] = [...c.runtimes.map(r => r.runtime), ...c.models.map(m => m.runtime)];
   const seen = new Set<string>();
-  const out: { runtime: Runtime; label: string; available: boolean; reason?: string; models: AgentModel[] }[] = [];
+  const out: { runtime: Runtime; label: string; available: boolean; reason?: string; version?: string; models: AgentModel[] }[] = [];
   for (const r of order) {
     if (seen.has(r)) continue;
     seen.add(r);
     const info = c.runtimes.find(x => x.runtime === r);
     const models = c.models.filter(m => m.runtime === r);
     if (!info && !models.length) continue;
-    out.push({ runtime: r, label: info?.label ?? models[0]?.client ?? r, available: info?.available ?? true, reason: info?.reason, models });
+    out.push({ runtime: r, label: info?.label ?? models[0]?.client ?? r, available: info?.available ?? true, reason: info?.reason, version: info?.version, models });
   }
   return out;
 }

@@ -233,3 +233,20 @@ test('SpaceMonitor aggregates badges across spaces and suppresses duplicate noti
   assert.equal(mon.unreadOf('http://local'), 0);
   mon.stop();
 });
+
+test('GET /api/env returns local tool diagnostics for owner only, and /api/agent-models accepts ?refresh=1', async () => {
+  const res = await owner.req('GET', '/api/env');
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  assert.ok(Array.isArray(res.data.agents) && res.data.agents.length > 0);
+  assert.ok(Array.isArray(res.data.tools) && res.data.tools.some((t: { id: string }) => t.id === 'git'));
+  assert.ok(res.data.tools.some((t: { id: string }) => t.id === 'node'));
+  assert.equal(typeof res.data.checkedAt, 'number');
+  assert.equal(typeof res.data.dataDir, 'string');
+
+  const inv = (await owner.req('POST', '/api/invites')).data.code as string;
+  const member = srv.client();
+  await member.req('POST', `/api/invites/${inv}/redeem`, { name: 'env-member', password: 'password123' });
+  assert.equal((await member.req('GET', '/api/env')).status, 403);
+  assert.equal((await member.req('GET', '/api/agent-models?refresh=1')).status, 200);
+  assert.equal((await owner.req('GET', '/api/agent-models?refresh=1')).status, 200);
+});

@@ -696,11 +696,36 @@ export interface RuntimeInfo {
   label: string;
   available: boolean;
   reason?: string;     // why not available
+  version?: string;    // detected CLI version when installed
+  detail?: string;     // extra status info (e.g. login method / source)
 }
 
 export interface Catalog {
   models: AgentModel[];
   runtimes: RuntimeInfo[];
+  checkedAt?: number;  // timestamp when the last detection finished
+}
+
+export interface ToolCheck {
+  id: string;
+  label: string;
+  installed: boolean;
+  ok: boolean;
+  version?: string;
+  path?: string;
+  detail: string;
+  models?: number;
+  optional?: boolean;
+}
+
+export interface EnvStatus {
+  checkedAt: number;
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  dataDir: string;
+  agents: ToolCheck[];
+  tools: ToolCheck[];
 }
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];

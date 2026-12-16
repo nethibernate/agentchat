@@ -16,6 +16,7 @@ import type { AgentAdapter } from './agents/adapter.ts';
 import { ClaudeCodeAdapter } from './agents/claude-code.ts';
 import { AgentRunner } from './agents/runner.ts';
 import { ModelCatalog, runtimeKind } from './agents/catalog.ts';
+import { checkLocalEnv } from './agents/env-check.ts';
 import { CodexAdapter } from './agents/codex.ts';
 import { AcpAdapter, ACP_AGENTS } from './agents/acp.ts';
 import { ApiAdapter } from './agents/api.ts';
@@ -690,10 +691,24 @@ export async function buildApp(opts: AppOptions) {
   });
 
   app.get('/api/agent-models', async req => {
-    requireUser(req);
-    // Wait a little for a re-detection; the picker reloads the list each time it opens.
-    await Promise.race([catalog.refreshIfStale(), new Promise(r => setTimeout(r, 8000))]);
+    const user = requireUser(req);
+    const q = z.object({ refresh: z.string().optional() }).parse(req.query);
+    const force = (q.refresh === '1' || q.refresh === 'true') && user.role === 'owner' && (opts.detectRuntimes ?? !opts.adapters);
+    // Wait a little for a re-detection; `?refresh=1` (owner) forces a fresh live probe.
+    await Promise.race([
+      force ? catalog.refresh().catch(() => {}) : catalog.refreshIfStale(),
+      new Promise(r => setTimeout(r, force ? 15_000 : 8_000)),
+    ]);
     return catalog.snapshot();
+  });
+
+  // Local machine tool & AI runtime diagnostics (creator only: exposes local paths and triggers probes).
+  app.get('/api/env', async req => {
+    requireOwner(req);
+    const q = z.object({ refresh: z.string().optional() }).parse(req.query);
+    const refresh = q.refresh === '1' || q.refresh === 'true';
+    const probe = opts.detectRuntimes ?? !opts.adapters;
+    return checkLocalEnv(catalog, dataDir, { refresh, probe });
   });
 
   // Change a model's tags, or whether the owner may create members on it (creator).

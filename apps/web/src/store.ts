@@ -7,7 +7,7 @@ import { desktop } from './desktop.ts';
 
 export type { UserInfo } from '@agentchat/shared';
 
-export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents' | 'collab';
+export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'env' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents' | 'collab';
 // The side panel next to the chat: a turn's steps, a member's turns, a merge's changes, or message search.
 export type SideView = ProcessView | DiffView | { kind: 'search' };
 
@@ -271,9 +271,10 @@ export const actions = {
     }
   },
 
-  async loadCatalog() {
-    const c = await api<Catalog>('GET', '/api/agent-models').catch(() => null);
+  async loadCatalog(refresh = false) {
+    const c = await api<Catalog>('GET', refresh ? '/api/agent-models?refresh=1' : '/api/agent-models').catch(() => null);
     if (c) set({ catalog: { ...c, loaded: true } });
+    return c;
   },
 
   // A group was deleted (here or by someone else): forget it and its notifications.

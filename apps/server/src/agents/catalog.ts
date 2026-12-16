@@ -77,6 +77,7 @@ export class ModelCatalog {
   private runtimes: RuntimeInfo[] = [];
   private apiConfigs = new Map<string, ApiModelConfig>();
   private refreshSeq = 0;
+  private checkedAt = 0;
   private probed: {
     claude: { exe: string | null; models: AgentModel[]; info: RuntimeInfo };
     codex: { models: AgentModel[]; info: RuntimeInfo } | null;
@@ -131,7 +132,7 @@ export class ModelCatalog {
   // Models carry their tags (defaults + your edits) and whether the owner may use them.
   snapshot(): Catalog {
     const o = this.opts.overrides?.() ?? {};
-    return { models: this.models.map(m => withTags(m, o)), runtimes: this.runtimes };
+    return { models: this.models.map(m => withTags(m, o)), runtimes: this.runtimes, ...(this.checkedAt ? { checkedAt: this.checkedAt } : {}) };
   }
   get(name: string): AgentModel | undefined {
     const m = this.models.find(x => x.id === name);
@@ -155,7 +156,12 @@ export class ModelCatalog {
   async refresh(): Promise<void> {
     this.lastRefresh = Date.now();
     const seq = ++this.refreshSeq;
-    const apply = (fn: () => void) => { if (this.refreshSeq === seq) { fn(); this.rebuild(true); } };
+    const apply = (fn: () => void) => {
+      if (this.refreshSeq !== seq) return;
+      fn();
+      this.checkedAt = Date.now();
+      this.rebuild(true);
+    };
     // Publish each runtime as soon as its own probe finishes so a slow CLI
     // (Kiro / Antigravity) never blocks faster runtimes like Claude or Codex.
     await Promise.all([
@@ -170,11 +176,12 @@ export class ModelCatalog {
     const info: RuntimeInfo = { runtime: 'claude-code', label: 'Claude Code', available: false };
     const p = await probeClaude();
     if (!p.installed || !p.exe) return { exe: null, models: [], info: { ...info, reason: p.reason ?? '没有安装 Claude Code' } };
-    if (p.login === 'none') return { exe: p.exe, models: [], info: { ...info, reason: p.reason } };
+    if (p.login === 'none') return { exe: p.exe, models: [], info: { ...info, ...(p.version ? { version: p.version } : {}), reason: p.reason } };
     let models: AgentModel[] = [];
     try { models = await listClaudeModels(p.exe); } catch { /* fall back to built-in list */ }
     if (!models.length) models = [...AGENT_MODELS];
-    return { exe: p.exe, models, info: { ...info, available: true } };
+    const loginLabel = p.login === 'subscription' ? '已登录（订阅）' : p.login === 'apiKey' ? 'API Key / 网关' : undefined;
+    return { exe: p.exe, models, info: { ...info, available: true, ...(p.version ? { version: p.version } : {}), ...(loginLabel ? { detail: loginLabel } : {}) } };
   }
 
   private loadApiConfig(checkKeys: boolean): void {
@@ -206,7 +213,9 @@ export class ModelCatalog {
 
   private async detectCodex(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
     const info: RuntimeInfo = { runtime: 'codex', label: 'Codex CLI', available: false };
-    if (!(await run('codex', ['--version'], 15000, 'codex')).ok) return { models: [], info: { ...info, reason: '没有安装 Codex CLI' } };
+    const ver = await run('codex', ['--version'], 15000, 'codex');
+    if (!ver.ok) return { models: [], info: { ...info, reason: '没有安装 Codex CLI' } };
+    const version = /(\d+(?:\.\d+)+)/.exec(ver.out)?.[1];
     const rpc = new StdioRpc('codex', ['app-server'], { env: agentEnv('codex') });
     try {
       await rpc.request('initialize', { clientInfo: { name: 'agentchat', title: 'AgentChat', version: '0.1' }, capabilities: { experimentalApi: true, requestAttestation: false } }, 30000);
@@ -220,9 +229,9 @@ export class ModelCatalog {
           client: 'Codex CLI', efforts, defaultEffort: def,
         };
       });
-      return { models, info: { ...info, available: models.length > 0, ...(models.length ? {} : { reason: 'Codex 没有返回可用模型' }) } };
+      return { models, info: { ...info, ...(version ? { version } : {}), available: models.length > 0, ...(models.length ? {} : { reason: 'Codex 没有返回可用模型' }) } };
     } catch (err) {
-      return { models: [], info: { ...info, reason: `Codex 无法启动：${String((err as Error).message).slice(0, 120)}` } };
+      return { models: [], info: { ...info, ...(version ? { version } : {}), reason: `Codex 无法启动：${String((err as Error).message).slice(0, 120)}` } };
     } finally {
       rpc.close();
     }
@@ -233,7 +242,9 @@ export class ModelCatalog {
   private async detectAntigravity(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
     const info: RuntimeInfo = { runtime: 'acp:antigravity', label: 'Antigravity CLI', available: false };
     const cfg = ACP_AGENTS.antigravity!;
-    if (!(await run(cfg.command, ['--version'], 15000, 'acp')).ok) return { models: [], info: { ...info, reason: '没有安装 Antigravity CLI（agy）' } };
+    const ver = await run(cfg.command, ['--version'], 15000, 'acp');
+    if (!ver.ok) return { models: [], info: { ...info, reason: '没有安装 Antigravity CLI（agy）' } };
+    const version = /(\d+(?:\.\d+)+)/.exec(ver.out)?.[1];
     const rpc = new StdioRpc(cfg.command, cfg.args, { cwd: tmpdir(), env: agentEnv('acp') });
     try {
       cfg.prepare?.();
@@ -253,10 +264,10 @@ export class ModelCatalog {
         id: o.value.startsWith('gemini') ? o.value : `agy-${o.value}`, model: o.value, runtime: 'acp:antigravity', provider: 'Google',
         client: 'Antigravity CLI', efforts, defaultEffort: def,
       }));
-      return { models, info: { ...info, available: models.length > 0, ...(models.length ? {} : { reason: '没有读到 Antigravity 的模型列表' }) } };
+      return { models, info: { ...info, ...(version ? { version } : {}), available: models.length > 0, ...(models.length ? {} : { reason: '没有读到 Antigravity 的模型列表' }) } };
     } catch (err) {
       const msg = String((err as Error).message);
-      return { models: [], info: { ...info, reason: /auth|login|sign/i.test(msg) ? 'Antigravity 没有登录：在终端运行 agy 登录一次' : `Antigravity 无法启动：${msg.slice(0, 120)}` } };
+      return { models: [], info: { ...info, ...(version ? { version } : {}), reason: /auth|login|sign/i.test(msg) ? 'Antigravity 没有登录：在终端运行 agy 登录一次' : `Antigravity 无法启动：${msg.slice(0, 120)}` } };
     } finally {
       rpc.close();
     }

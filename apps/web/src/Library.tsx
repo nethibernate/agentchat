@@ -160,15 +160,17 @@ function LocationSelect({ lib, value, onChange }: { lib: DefLibrary; value: numb
 }
 
 function NewPanel({ lib, workspaceId, onPick }: { lib: DefLibrary; workspaceId?: string; onPick: (t: EditTarget) => void }) {
+  const catalog = useStore(s => s.catalog);
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
   const where = whereOf(lib.locations[loc]!, workspaceId);
-  const blank: AgentDefFields = { name: '', description: '', models: ['claude-sonnet-5.5'], effort: '', skills: [], access: 'write', avatar: '' };
+  const defaultModel = catalog.models.find(m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false)?.id ?? 'claude-sonnet-5.5';
+  const blank: AgentDefFields = { name: '', description: '', models: [defaultModel], effort: '', skills: [], access: 'write', avatar: '' };
   return (
     <div className="lib-panel">
-      <label className="row">存放位置 <LocationSelect lib={lib} value={loc} onChange={setLoc} /></label>
+      <label className="row"><span>存放位置</span><LocationSelect lib={lib} value={loc} onChange={setLoc} /></label>
       <div className="tpl-list">
         <button className="btn ghost sm" onClick={() => onPick({ where, id: '', isNew: true, fields: blank, instructions: '' })}>空白</button>
-        {TEMPLATES.map(t => <button key={t.key} className="btn ghost sm" onClick={() => onPick({ where, id: t.id, isNew: true, fields: t.fields, instructions: t.instructions })}><Avatar m={{ name: t.key, avatar: t.fields.avatar }} size="xs" /> {t.key}</button>)}
+        {TEMPLATES.map(t => <button key={t.key} className="btn ghost sm" onClick={() => onPick({ where, id: t.id, isNew: true, fields: t.fields, instructions: t.instructions })}><Avatar m={{ name: t.key, avatar: t.fields.avatar }} size="xs" /><span>{t.key}</span></button>)}
       </div>
     </div>
   );
@@ -301,12 +303,14 @@ function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
         <textarea className="raw" rows={22} value={raw} onChange={e => setRaw(e.target.value)} spellCheck={false} />
       ) : (
         <div className="def-form">
-          <label>文件名{target.isNew ? <input value={id} onChange={e => setId(e.target.value)} placeholder="例如 backend（字母、数字、中文、- _ .）" /> : <input value={id} disabled />}</label>
-          <label>名字（群里显示的成员名）<input value={f.name} onChange={e => set({ name: e.target.value })} placeholder="例如 后端开发" /></label>
-          <div className="narrow av-field"><span>头像</span>
-            <button type="button" className="av-change" title={picking ? '收起头像库' : '从头像库里选，或写 emoji'} onClick={() => setPicking(!picking)}>
-              <Avatar m={{ name: f.name || id || '?', avatar: f.avatar }} />{picking ? '收起' : '更换'}
-            </button>
+          <div className="wide def-head">
+            <label>文件名{target.isNew ? <input value={id} onChange={e => setId(e.target.value)} placeholder="例如 backend（字母、数字、中文、- _ .）" /> : <input value={id} disabled />}</label>
+            <label>名字（群里显示的成员名）<input value={f.name} onChange={e => set({ name: e.target.value })} placeholder="例如 后端开发" /></label>
+            <div className="narrow av-field"><span>头像</span>
+              <button type="button" className="av-change" title={picking ? '收起头像库' : '从头像库里选，或写 emoji'} onClick={() => setPicking(!picking)}>
+                <Avatar m={{ name: f.name || id || '?', avatar: f.avatar }} />{picking ? '收起' : '更换'}
+              </button>
+            </div>
           </div>
           {picking && <div className="wide"><AvatarPicker value={f.avatar} name={f.name || id} onChange={v => set({ avatar: v })} /></div>}
           <label className="wide">说明（群主据此分派）<input value={f.description} onChange={e => set({ description: e.target.value })} placeholder="一句话专长" /></label>

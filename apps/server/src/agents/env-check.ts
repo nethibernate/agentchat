@@ -1,0 +1,145 @@
+import { execFile } from 'node:child_process';
+import type { EnvStatus, ToolCheck } from '@agentchat/shared';
+import type { ModelCatalog } from './catalog.ts';
+import { probeClaude } from './claude-bin.ts';
+import { agentEnv, type EnvKind } from './env.ts';
+import { larkCli } from './lark.ts';
+
+// Local environment & tool diagnostics for the Settings > 本机工具 panel.
+// Mirrors AMOTask's detected-agents / detected-tools view while reusing
+// ModelCatalog's live probe results to avoid spawning duplicate CLI sessions.
+
+const execVersion = (cmd: string, args: string[], kind: EnvKind, ms = 6000) =>
+  new Promise<{ ok: boolean; out: string }>(res => {
+    execFile(cmd, args, {
+      timeout: ms, windowsHide: true,
+      env: agentEnv(kind) as NodeJS.ProcessEnv, maxBuffer: 512 * 1024,
+    }, (err, stdout, stderr) => res({ ok: !err, out: (String(stdout) + '\n' + String(stderr)).trim() }));
+  });
+
+const firstLine = (s: string) => s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? '';
+
+async function checkGit(): Promise<ToolCheck> {
+  const r = await execVersion('git', ['--version'], 'git');
+  if (!r.ok) {
+    return { id: 'git', label: 'Git', installed: false, ok: false, detail: '未找到 git（AI 隔离工作副本与分支合并需要 Git 2.38+）' };
+  }
+  const m = /git version\s+(\d+(?:\.\d+)*)/i.exec(r.out);
+  const ver = m?.[1] ?? firstLine(r.out);
+  return { id: 'git', label: 'Git', installed: true, ok: true, version: ver, detail: firstLine(r.out) };
+}
+
+async function checkLark(): Promise<ToolCheck> {
+  const bin = larkCli();
+  if (!bin) {
+    return { id: 'lark-cli', label: '飞书 CLI（lark-cli）', installed: false, ok: false, optional: true, detail: '未安装（导入飞书文档、群内调飞书工具时才需要）' };
+  }
+  const r = await execVersion(bin.file, [...bin.prefix, '--version'], 'command');
+  const raw = r.ok ? firstLine(r.out) : '';
+  const ver = /(\d+(?:\.\d+)+)/.exec(raw)?.[1] ?? (raw || undefined);
+  const path = bin.prefix[0] ?? bin.file;
+  return { id: 'lark-cli', label: '飞书 CLI（lark-cli）', installed: true, ok: true, version: ver, path, optional: true, detail: '已安装，可供飞书文档导入与群工具使用' };
+}
+
+export async function checkLocalEnv(
+  catalog: ModelCatalog,
+  dataDir: string,
+  opts: { refresh?: boolean; probe?: boolean } = {},
+): Promise<EnvStatus> {
+  const doProbe = opts.probe !== false;
+  if (opts.refresh && doProbe) {
+    await Promise.race([catalog.refresh(), new Promise(r => setTimeout(r, 15_000))]);
+  } else {
+    await Promise.race([catalog.ready, new Promise(r => setTimeout(r, 8_000))]);
+  }
+
+  const [git, lark, claudeProbe] = doProbe
+    ? await Promise.all([checkGit(), checkLark(), probeClaude()])
+    : [
+      { id: 'git', label: 'Git', installed: true, ok: true, version: 'test', detail: 'git version test' } as ToolCheck,
+      { id: 'lark-cli', label: '飞书 CLI（lark-cli）', installed: false, ok: false, optional: true, detail: '未安装' } as ToolCheck,
+      null,
+    ];
+
+  const snap = catalog.snapshot();
+  const byRuntime = new Map(snap.runtimes.map(r => [r.runtime, r]));
+  const countModels = (rt: string) => snap.models.filter(m => m.runtime === rt).length;
+
+  const agents: ToolCheck[] = [];
+
+  // 1. Claude Code
+  const claudeRt = byRuntime.get('claude-code');
+  const claudeModels = countModels('claude-code');
+  if (claudeProbe) {
+    const loginText = claudeProbe.login === 'subscription' ? '已登录（订阅）'
+      : claudeProbe.login === 'apiKey' ? '已配置 API Key / 网关'
+      : claudeProbe.login === 'none' ? '未登录'
+      : '';
+    const sourceText = claudeProbe.desktop ? (claudeProbe.thirdParty ? 'Claude 桌面版（第三方网关）' : 'Claude 桌面版内置') : '本机 CLI';
+    const ok = !!claudeRt?.available;
+    const detail = !claudeProbe.installed
+      ? (claudeProbe.reason ?? '未安装 Claude Code（请安装 claude CLI 或 Claude 桌面版）')
+      : !ok
+        ? (claudeRt?.reason ?? claudeProbe.reason ?? '不可用')
+        : [sourceText, loginText, claudeModels ? `${claudeModels} 个模型` : ''].filter(Boolean).join(' · ');
+    agents.push({
+      id: 'claude-code', label: 'Claude Code', installed: claudeProbe.installed, ok,
+      version: claudeProbe.version ?? claudeRt?.version,
+      path: claudeProbe.exe ?? undefined,
+      models: claudeModels,
+      detail,
+    });
+  } else if (claudeRt) {
+    agents.push({
+      id: 'claude-code', label: claudeRt.label, installed: claudeRt.available, ok: claudeRt.available,
+      version: claudeRt.version, models: claudeModels,
+      detail: claudeRt.available ? `${claudeModels} 个模型` : (claudeRt.reason ?? '不可用'),
+    });
+  }
+
+  // 2. Codex / Kiro / Antigravity
+  const cliRuntimes: { rt: 'codex' | 'acp:kiro' | 'acp:antigravity'; label: string }[] = [
+    { rt: 'codex', label: 'Codex CLI' },
+    { rt: 'acp:kiro', label: 'Kiro CLI' },
+    { rt: 'acp:antigravity', label: 'Antigravity CLI' },
+  ];
+  for (const { rt, label } of cliRuntimes) {
+    const info = byRuntime.get(rt);
+    const n = countModels(rt);
+    if (!info) {
+      agents.push({ id: rt, label, installed: false, ok: false, optional: true, detail: doProbe ? '正在检测…' : '未启用探测' });
+      continue;
+    }
+    const missing = !info.available && /没有安装/.test(info.reason ?? '');
+    agents.push({
+      id: rt, label: info.label, installed: !missing, ok: info.available, version: info.version, models: n, optional: true,
+      detail: info.available ? [info.detail, n ? `${n} 个模型` : ''].filter(Boolean).join(' · ') || '可用' : (info.reason ?? '不可用'),
+    });
+  }
+
+  // 3. DeepSeek & custom OpenAI-compatible APIs
+  for (const info of snap.runtimes) {
+    if (info.runtime === 'claude-code' || info.runtime === 'codex' || info.runtime === 'acp:kiro' || info.runtime === 'acp:antigravity') continue;
+    const n = countModels(info.runtime);
+    agents.push({
+      id: info.runtime, label: info.label, installed: info.available, ok: info.available, models: n, optional: true,
+      detail: info.available ? `${n} 个模型` : (info.reason ?? '未配置'),
+    });
+  }
+
+  const tools: ToolCheck[] = [
+    git,
+    { id: 'node', label: 'Node.js 运行时', installed: true, ok: true, version: process.version.replace(/^v/, ''), detail: `内置服务端运行时（${process.platform} ${process.arch}）` },
+    lark,
+  ];
+
+  return {
+    checkedAt: snap.checkedAt ?? Date.now(),
+    platform: process.platform,
+    arch: process.arch,
+    nodeVersion: process.version,
+    dataDir,
+    agents,
+    tools,
+  };
+}

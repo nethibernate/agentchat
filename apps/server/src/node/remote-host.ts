@@ -302,7 +302,7 @@ export class RemoteHost implements AgentHost {
     const out: GroupBranch[] = [];
     for (const [id, qs] of this.byNode(list)) {
       const c = this.nodes.get(id);
-      const away = qs.map(q => ({ memberId: q.memberId, repo: q.repo, branch: q.branch, online: false, exists: true, current: null, dirty: 0, into: q.base, branches: [], ahead: 0, behind: 0 }));
+      const away = qs.map(q => ({ memberId: q.memberId, repo: q.repo, branch: q.branch, online: false, exists: true, current: null, dirty: 0, into: q.base, branches: [], remotes: [], ahead: 0, behind: 0 }));
       out.push(...(c ? await c.peer.request<GroupBranch[]>('branches.state', { list: qs }).catch(() => away) : away));
     }
     return out;

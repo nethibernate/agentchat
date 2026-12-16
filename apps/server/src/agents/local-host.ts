@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import type { BranchOp, BranchOpResult, GroupBranch, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
-import { branchState, checkoutBranch, fileDiff as gitFileDiff, mergeBranch } from '../git/worktree.ts';
+import { branchState, checkoutBranch, fileDiff as gitFileDiff, mergeBranch, pushBranch } from '../git/worktree.ts';
 import type { AgentAdapter, ApprovalRequest, CompactResult } from './adapter.ts';
 import { summarizeTool } from './adapter.ts';
 import { runtimeKind } from './catalog.ts';
@@ -186,13 +186,15 @@ export class LocalHost implements AgentHost {
     for (const q of list) {
       const s = await branchState(q.repo, q.branch, q.base).catch(() => null);
       out.push(s ? { memberId: q.memberId, repo: q.repo, branch: q.branch, online: true, ...s }
-        : { memberId: q.memberId, repo: q.repo, branch: q.branch, online: true, exists: false, current: null, dirty: 0, into: '', branches: [], ahead: 0, behind: 0 });
+        : { memberId: q.memberId, repo: q.repo, branch: q.branch, online: true, exists: false, current: null, dirty: 0, into: '', branches: [], remotes: [], ahead: 0, behind: 0 });
     }
     return out;
   }
 
   branchOp(q: BranchQuery, op: BranchOp, by: string, message: string): Promise<BranchOpResult> {
-    return op.op === 'checkout' ? checkoutBranch(q.repo, op.to) : mergeBranch(q.repo, q.branch, op.into, message, by);
+    if (op.op === 'checkout') return checkoutBranch(q.repo, op.to);
+    if (op.op === 'push') return pushBranch(q.repo, q.branch, op.remote || 'origin', op.base || q.base);
+    return mergeBranch(q.repo, q.branch, op.into, message, by);
   }
 
   fileDiff(q: DiffQuery): Promise<{ diff: string; truncated: boolean } | null> {

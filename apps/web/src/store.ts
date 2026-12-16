@@ -104,6 +104,7 @@ const TOAST_MS = 8000;
 
 export const actions = {
   setMe: (me: User | null) => {
+    clearTimeout(draftTimer);
     if (!me) {
       pendingOpenGroup = null;
       set({

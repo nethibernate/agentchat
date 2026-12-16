@@ -456,12 +456,16 @@ export interface GroupBranch {
   dirty: number;                 // files the main checkout has changed but not committed
   into: string;
   branches: string[];            // local branches, for choosing another target
+  remotes?: string[];            // configured git remotes (origin first when present)
   ahead: number; behind: number;
 }
 
-// The main checkout switched to a branch, or a group branch merged into another.
-export type BranchOp = { op: 'checkout'; to: string } | { op: 'merge'; into: string };
-export interface BranchOpResult { ok: boolean; note: string; conflictFiles?: string[]; sha?: string }
+// The main checkout switched to a branch, merged the group branch into another, or pushed it.
+export type BranchOp =
+  | { op: 'checkout'; to: string }
+  | { op: 'merge'; into: string }
+  | { op: 'push'; remote?: string; base?: string };
+export interface BranchOpResult { ok: boolean; note: string; conflictFiles?: string[]; sha?: string; prUrl?: string }
 
 export interface ToolCall {
   id: string;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { BranchOpResult, DefLibrary, Group, GroupBranch, Member, Message, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import { canManageGroup, DEF_SCOPE_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
@@ -303,37 +303,79 @@ function GroupBranches({ g }: { g: Group }) {
   const me = useStore(s => s.me)!;
   const [list, setList] = useState<GroupBranch[] | null>(null);
   const [into, setInto] = useState<Record<string, string>>({});
+  const [remotePick, setRemotePick] = useState<Record<string, string>>({});
+  const [prUrls, setPrUrls] = useState<Record<string, string>>({});
+  const [notes, setNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState('');
+  const curGroup = useRef(g.id);
+  curGroup.current = g.id;
   const key = g.worktrees.map(w => `${w.memberId}${w.lastMergeSha ?? ''}`).join('|');
-  const load = () => api<{ branches: GroupBranch[] }>('GET', `/api/groups/${g.id}/branches`).then(r => setList(r.branches)).catch(() => setList([]));
-  useEffect(() => { load(); }, [g.id, key]);
+  useEffect(() => {
+    setList(null); setBusy(''); setPrUrls({}); setNotes({}); setRemotePick({});
+  }, [g.id]);
+  useEffect(() => {
+    const gid = g.id;
+    api<{ branches: GroupBranch[] }>('GET', `/api/groups/${gid}/branches`)
+      .then(r => { if (curGroup.current === gid) setList(r.branches); })
+      .catch(() => { if (curGroup.current === gid) setList([]); });
+  }, [g.id, key]);
   if (!list?.length) return null;
   const allDone = g.tasks.length > 0 && g.tasks.every(t => t.status === 'done');
-  const act = async (b: GroupBranch, op: 'checkout' | 'merge') => {
-    const target = into[b.memberId + b.repo] ?? b.into;
+  const clearFeedback = (k: string) => {
+    setPrUrls(prev => { if (!(k in prev)) return prev; const { [k]: _x, ...rest } = prev; return rest; });
+    setNotes(prev => { if (!(k in prev)) return prev; const { [k]: _x, ...rest } = prev; return rest; });
+  };
+  const act = async (b: GroupBranch, op: 'checkout' | 'merge' | 'push') => {
+    const gid = g.id;
+    const k = b.memberId + b.repo;
+    const target = into[k] ?? b.into;
+    const remote = remotePick[k] && b.remotes?.includes(remotePick[k]!) ? remotePick[k]! : (b.remotes?.[0] ?? 'origin');
     const ask = op === 'checkout'
       ? `把 ${repoName(b.repo)} 的主目录从 ${b.current ?? '当前位置'} 切到 ${b.branch}？\n之后每轮合并会直接更新你主目录里的文件。`
-      : `把本群分支 ${b.branch} 合并到 ${repoName(b.repo)} 的 ${target}？\n有冲突就不合并，什么都不改。`;
+      : op === 'push'
+        ? `把本群分支 ${b.branch} 推送到 ${repoName(b.repo)} 的远程 ${remote}？`
+        : `把本群分支 ${b.branch} 合并到 ${repoName(b.repo)} 的 ${target}？\n有冲突就不合并，什么都不改。`;
     if (!confirm(ask)) return;
-    setBusy(b.memberId + b.repo);
+    setBusy(`${op}:${k}`);
     try {
-      const r = await api<{ result: BranchOpResult; branches: GroupBranch[] }>('POST', `/api/groups/${g.id}/branches/${op}`,
-        { memberId: b.memberId, repo: b.repo, ...(op === 'merge' ? { into: target } : {}) });
+      const r = await api<{ result: BranchOpResult; branches: GroupBranch[] }>('POST', `/api/groups/${gid}/branches/${op}`, {
+        memberId: b.memberId, repo: b.repo,
+        ...(op === 'merge' ? { into: target } : {}),
+        ...(op === 'push' ? { remote, ...(target ? { into: target } : {}) } : {}),
+      });
+      if (curGroup.current !== gid) return;
       setList(r.branches);
+      if (op === 'push' && r.result.ok) {
+        if (r.result.prUrl && /^https?:\/\/[^\s()<>[\]"'`\\]+$/.test(r.result.prUrl)) {
+          setPrUrls(prev => ({ ...prev, [k]: r.result.prUrl! }));
+          setNotes(prev => { const { [k]: _x, ...rest } = prev; return rest; });
+        } else {
+          setPrUrls(prev => { const { [k]: _x, ...rest } = prev; return rest; });
+          setNotes(prev => ({ ...prev, [k]: r.result.note }));
+        }
+      }
       if (!r.result.ok) alert(r.result.note + (r.result.conflictFiles?.length ? `\n${r.result.conflictFiles.join('\n')}` : ''));
-    } catch (e) { alert((e as Error).message); } finally { setBusy(''); }
+    } catch (e) {
+      if (curGroup.current === gid) alert((e as Error).message);
+    } finally {
+      if (curGroup.current === gid) setBusy('');
+    }
   };
   return (
     <section className="plan-copies group-branches">
-      <h4 className="plan-h">本群分支 <small>{allDone ? '任务都完成了，可以合并回主线' : '在各自电脑的主目录里'}</small></h4>
+      <h4 className="plan-h">本群分支 <small>{allDone ? '任务都完成了，可以合并或推送发起 PR' : '在各自电脑的主目录里'}</small></h4>
       <ul className="worktrees">
         {list.map(b => {
           const m = g.members.find(x => x.id === b.memberId);
           const mine = m?.agentOwnerId === me.id;
           const k = b.memberId + b.repo;
           const target = into[k] ?? b.into;
+          const remotes = b.remotes ?? [];
+          const remote = remotePick[k] && remotes.includes(remotePick[k]!) ? remotePick[k]! : remotes[0];
           const on = b.current === b.branch;
           const why = !b.online ? '那台电脑不在线' : !b.exists ? '还没有改动' : '';
+          const pr = prUrls[k];
+          const note = notes[k];
           return (
             <li key={k} className="wt gb" title={b.repo}>
               <div className="wt-top">{m && <Avatar m={m} size="sm" />}<b>{repoName(b.repo)}</b>
@@ -344,15 +386,27 @@ function GroupBranches({ g }: { g: Group }) {
               {mine ? (
                 <div className="gb-acts">
                   {!on && <button className="btn sm" disabled={!!why || !!busy || b.dirty > 0} title={why || `在主目录 git checkout ${b.branch}`} onClick={() => act(b, 'checkout')}>在主目录切到这个分支</button>}
+                  {remote && (remotes.length > 1 ? (
+                    <span className="gb-merge">
+                      <button className="btn sm" disabled={!!why || !!busy} title={why || `git push -u ${remote} ${b.branch}`} onClick={() => act(b, 'push')}>{busy === `push:${k}` ? '推送中…' : '推送到'}</button>
+                      <select aria-label="推送到哪个远程" value={remote} disabled={!b.online || !!busy} onChange={e => { setRemotePick({ ...remotePick, [k]: e.target.value }); clearFeedback(k); }}>
+                        {remotes.map(r => <option key={r}>{r}</option>)}
+                      </select>
+                    </span>
+                  ) : (
+                    <button className="btn sm" disabled={!!why || !!busy} title={why || `git push -u ${remote} ${b.branch}`} onClick={() => act(b, 'push')}>{busy === `push:${k}` ? '推送中…' : `推送到 ${remote}`}</button>
+                  ))}
                   <span className="gb-merge">
-                    <button className="btn sm" disabled={!!why || !!busy || !target || !b.ahead} title={why || (!b.ahead ? '没有要合并的' : '')} onClick={() => act(b, 'merge')}>{busy === k ? '合并中…' : '合并到'}</button>
-                    <select aria-label="合并到哪个分支" value={target} disabled={!b.online} onChange={e => setInto({ ...into, [k]: e.target.value })}>
+                    <button className="btn sm" disabled={!!why || !!busy || !target || !b.ahead} title={why || (!b.ahead ? '没有要合并的' : '')} onClick={() => act(b, 'merge')}>{busy === `merge:${k}` ? '合并中…' : '合并到'}</button>
+                    <select aria-label="合并到哪个分支" value={target} disabled={!b.online} onChange={e => { setInto({ ...into, [k]: e.target.value }); clearFeedback(k); }}>
                       {!target && <option value="">选择分支</option>}
                       {[...new Set([b.into, ...b.branches].filter(x => x && x !== b.branch))].map(x => <option key={x}>{x}</option>)}
                     </select>
                   </span>
                 </div>
-              ) : <div className="wt-br muted">{m?.name} 的主人可以合并</div>}
+              ) : <div className="wt-br muted">{m?.name} 的主人可以合并或推送</div>}
+              {pr && <div className="wt-br"><a href={pr} target="_blank" rel="noreferrer noopener">创建 PR / MR ↗</a></div>}
+              {!pr && note && <div className="wt-br muted">{note}</div>}
             </li>
           );
         })}

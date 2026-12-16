@@ -6,7 +6,7 @@ import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter
 import { ModelCatalog } from '../agents/catalog.ts';
 import type { BranchQuery, DiffQuery, PermitHooks, PreparedTurn, RunSpec, SkillBundle, TurnDirSpec } from '../agents/host.ts';
 import { ID_RULE, mirrorSkillBundle } from '../agents/library.ts';
-import { safeBranch } from '../git/worktree.ts';
+import { safeBranch, safeRemote } from '../git/worktree.ts';
 import { LocalHost } from '../agents/local-host.ts';
 import type { GroupToolServer } from '../agents/mcp-http.ts';
 import { clampTier } from '../agents/permissions.ts';
@@ -75,10 +75,12 @@ function releaseOnce(l: Live): void {
 }
 
 const branchName = z.string().max(200).refine(safeBranch, '分支名不对');
+const remoteName = z.string().max(64).refine(safeRemote, '远程名不对');
 const branchQueries = z.array(z.object({ memberId: z.string(), repo: z.string().min(1), branch: branchName, base: z.string().max(200) })).max(100);
 const branchOpSchema = z.union([
   z.object({ op: z.literal('checkout'), to: branchName }),
   z.object({ op: z.literal('merge'), into: branchName }),
+  z.object({ op: z.literal('push'), remote: remoteName.optional(), base: branchName.optional() }),
 ]);
 const shaSchema = z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/, '提交哈希不对');
 const diffQuerySchema = z.object({
@@ -297,6 +299,7 @@ export class NodeAgent {
         const q = branchQueries.element.parse(p.q);
         this.allowed(q.repo);
         const op = branchOpSchema.parse(p.op);
+        if (this.opts.ceiling?.() === 'readonly') return { ok: false, note: '这台电脑的节点上限是只读模式，不允许修改主目录或推送分支' };
         return this.host.branchOp(q, op, String(p.by ?? '').slice(0, 64), String(p.message ?? '').slice(0, 2000));
       })
       .handle('diff.get', (p: DiffQuery) => {

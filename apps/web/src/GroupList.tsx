@@ -20,7 +20,7 @@ export const sortGroups = (gs: Group[]) =>
 
 export function preview(g: Group, m: Message | null): string {
   if (!m) return '';
-  if (m.kind === 'system') return plainLine(m.body).replace(/^[⚠⏸⏳⏰✅🔀📌👑🎯]️?\s*/u, '');
+  if (m.kind === 'system') return plainLine(m.body).replace(/^[⚠⏸⏳⏰✅🔀🚀📌👑🎯]️?\s*/u, '');
   const who = g.members.find(x => x.id === m.senderId)?.name ?? '已退出';
   return `${who}：${m.status === 'error' ? '出错 · ' : ''}${plainLine(m.body)}`;
 }

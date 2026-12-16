@@ -15,7 +15,9 @@ import { samePath } from '../git/worktree.ts';
 import { LocalHost } from './local-host.ts';
 import { catalogLookup, ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
 import { describeModel } from './model-meta.ts';
-import type { Triage, TriageInput } from './triage.ts';
+import type { Triage } from './triage.ts';
+import { ListenScheduler } from './listen.ts';
+import { UsageLimitTracker } from './usage-limits.ts';
 
 // Mutable so tests can shorten the timings.
 export const LIMITS = {
@@ -73,10 +75,6 @@ const fmtClock = (t: number) => {
   return d.toDateString() === new Date().toDateString() ? hm : `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${hm}`;
 };
 
-// A runtime whose account is out of usage: until when its members are not
-// woken, who is waiting for it, which groups were told.
-interface Limited { until: number; waiting: Set<string>; told: Set<string>; timer: NodeJS.Timeout }
-
 export interface RunnerOptions {
   mcp?: GroupToolServer;                                      // group tools over MCP for ACP agents
   defs?: { library: DefinitionLibrary; models: ModelLookup }; // AI member definitions
@@ -109,22 +107,35 @@ export class AgentRunner {
 
   private unavailableNoticed = new Map<string, string>(); // memberId → why it was told it cannot run
   private defNoticed = new Map<string, string>();  // memberId → last definition problem reported
-  // Listening in on people's un-@ messages (groups with 2+ people).
-  private listenTimers = new Map<string, { timer: NodeJS.Timeout; fromId: number }>(); // groupId → debounce
-  private judging = new Map<string, AbortController>(); // groupId → triage call in flight
+  private listen: ListenScheduler;
   private listening = new Map<string, string>();        // owner memberId → why its next turn is a listen-in
   private cleaning = new Set<string>();                 // members whose worktrees are being removed: turns wait
   private closing = new Set<string>();                  // members of a group being deleted: start nothing new
-  private limited = new Map<string, Limited>();         // runtime → out of usage (an account limit, not a group budget)
+  private limits: UsageLimitTracker;                    // per-(computer, runtime) account cooldown tracker
   private compacting = new Map<string, AbortController>(); // memberId → compaction in progress
   private defs?: { library: DefinitionLibrary; models: ModelLookup };
-  private triage: () => Triage | null;
 
   constructor(private store: Store, private hub: Hub, adapters: Record<string, AgentAdapter>, dataDir: string,
     opts: RunnerOptions = {}) {
     this.defs = opts.defs;
     this.nodeModels = opts.nodeModels ?? (() => undefined);
-    this.triage = opts.triage ?? (() => null);
+    const triage = opts.triage ?? (() => null);
+    this.listen = new ListenScheduler({
+      store,
+      triage,
+      timings: () => ({ debounceMs: LIMITS.listenDebounceMs, timeoutMs: LIMITS.triageTimeoutMs }),
+      overBudget,
+      wakeListening: (ownerId, reason) => this.wakeListening(ownerId, reason),
+    });
+    this.limits = new UsageLimitTracker({
+      store,
+      timings: () => ({ retryMs: LIMITS.usageLimitRetryMs, marginMs: LIMITS.usageLimitMarginMs }),
+      fmtAge,
+      fmtClock,
+      tellCreators: (gid, text) => this.tellCreators(gid, text),
+      countRound: gid => this.countRound(gid),
+      wake: id => this.wake(id),
+    });
     this.host = opts.host ?? new LocalHost(store, adapters, dataDir, {
       mcp: opts.mcp, worktreeRoot: opts.worktreeRoot ?? join(dataDir, 'wt'), protectedPaths: opts.protectedPaths,
     });
@@ -197,12 +208,9 @@ export class AgentRunner {
     clearInterval(this.watchdog);
     for (const u of this.unclaimed.values()) clearTimeout(u.timer);
     this.unclaimed.clear();
-    for (const l of this.listenTimers.values()) clearTimeout(l.timer);
-    this.listenTimers.clear();
-    for (const a of this.judging.values()) a.abort();
+    this.listen.close();
     for (const r of this.running.values()) r.abort.abort();
-    for (const l of this.limited.values()) clearTimeout(l.timer);
-    this.limited.clear();
+    this.limits.close();
   }
 
   // ---- routing: who acts after a message ----
@@ -233,15 +241,15 @@ export class AgentRunner {
       // With two or more people, a message that @s nobody may be meant for the
       // other people: the owner listens in (or stays out, if switched off).
       if (!msg.mentions.length && owner && members.filter(m => m.kind === 'human').length >= 2) {
-        if (this.store.getGroup(gid, '').listen) this.listenIn(gid, msg.id);
+        if (this.store.getGroup(gid, '').listen) this.listen.schedule(gid, msg.id);
         if (changed) this.hub.groupChanged(gid);
         return;
       }
       const targets = agents.length ? agents : msg.mentions.length ? [] : owner ? [owner] : [];
       // The owner reads everything new on its turn, listened-in messages included.
-      if (owner && targets.some(t => t.id === owner.id)) this.cancelListen(gid);
+      if (owner && targets.some(t => t.id === owner.id)) this.listen.cancel(gid);
       // A person asking an AI whose account was out of usage: try again now.
-      for (const a of targets) this.liftLimit(this.limitKey(a.id), a.id);
+      for (const a of targets) this.limits.lift(this.limits.keyFor(a.id), a.id);
       for (const a of targets) this.wake(a.id);
       if (changed && !targets.length) this.hub.groupChanged(gid);
       return;
@@ -281,76 +289,6 @@ export class AgentRunner {
   private cancelUnclaimed(gid: string): void {
     const u = this.unclaimed.get(gid);
     if (u) { clearTimeout(u.timer); this.unclaimed.delete(gid); }
-  }
-
-  // ---- listening in ----
-
-  // People may still be typing: judge a burst of messages once it settles.
-  private listenIn(gid: string, msgId: number): void {
-    const prev = this.listenTimers.get(gid);
-    if (prev) clearTimeout(prev.timer);
-    const fromId = prev?.fromId ?? msgId;
-    const timer = setTimeout(() => {
-      this.listenTimers.delete(gid);
-      void this.judge(gid, fromId).catch(err => console.error('listening:', err));
-    }, LIMITS.listenDebounceMs);
-    timer.unref?.();
-    this.listenTimers.set(gid, { timer, fromId });
-  }
-
-  private cancelListen(gid: string): void {
-    const l = this.listenTimers.get(gid);
-    if (l) { clearTimeout(l.timer); this.listenTimers.delete(gid); }
-  }
-
-  // Ask the triage model whether the owner should look at people's un-@
-  // messages; without one, the owner looks and decides itself.
-  private async judge(gid: string, fromId: number): Promise<void> {
-    const owner = this.store.owner(gid);
-    if (!owner) return;
-    const members = this.store.members(gid);
-    const byId = new Map(members.map(m => [m.id, m]));
-    const fresh = this.store.messagesAfter(gid, fromId - 1, 200)
-      .filter(m => m.kind === 'text' && m.status === 'done' && byId.get(m.senderId ?? '')?.kind === 'human' && !m.mentions.length);
-    const last = fresh[fresh.length - 1];
-    if (!last) return;
-    const seen = () => this.store.getAgent(owner.id).lastSeenId >= this.store.messageSeq(last.id);
-    if (seen()) return;                              // woken for something else since: it read them
-    const group = this.store.getGroup(gid, '');
-    if (!group.listen || overBudget(group)) return;
-    const triage = this.triage();
-    if (!triage) { this.wakeListening(owner.id, ''); return; }
-
-    const name = (id: string | null) => byId.get(id ?? '')?.name ?? '（已离开的成员）';
-    const input: TriageInput = {
-      groupName: group.name,
-      ownerName: owner.name,
-      people: members.filter(m => m.kind === 'human').map(m => m.name),
-      agents: members.filter(m => m.kind === 'agent' && m.id !== owner.id).map(m => ({ name: m.name, about: m.def?.description ?? m.model ?? '' })),
-      tasks: group.tasks.filter(t => t.status !== 'done').map(t => `#${t.id} ${t.title}（${t.assigneeId ? name(t.assigneeId) : '未分配'}，${t.status}）`),
-      earlier: this.store.messagesBefore(gid, fromId, 12).filter(m => m.kind === 'text' && m.status === 'done')
-        .map(m => ({ sender: name(m.senderId), ai: byId.get(m.senderId ?? '')?.kind === 'agent', body: m.body })),
-      fresh: fresh.map(m => ({ sender: name(m.senderId), body: m.body })),
-    };
-    this.judging.get(gid)?.abort();
-    const abort = new AbortController();
-    this.judging.set(gid, abort);
-    const timer = setTimeout(() => abort.abort(), LIMITS.triageTimeoutMs);
-    let verdict: { join: boolean; reason: string };
-    try {
-      const r = await triage(input, abort.signal);
-      this.store.addUnlistedSpend(gid, r.costUsd);
-      verdict = r;
-    } catch (err) {
-      if (this.judging.get(gid) !== abort) return;   // a newer burst replaced this one
-      // Better a short owner turn than a missed request.
-      verdict = { join: true, reason: '' };
-      console.error('listening triage failed:', String((err as Error)?.message ?? err).slice(0, 200));
-    } finally {
-      clearTimeout(timer);
-      if (this.judging.get(gid) === abort) this.judging.delete(gid);
-    }
-    if (verdict.join && !seen()) this.wakeListening(owner.id, verdict.reason);
   }
 
   // The owner's next turn is a listen-in, unless it is already due for a
@@ -398,7 +336,7 @@ export class AgentRunner {
       }
       return;
     }
-    if (this.holdForLimit(memberId)) return;
+    if (this.limits.hold(memberId)) return;
     const token = Symbol(memberId);
     this.starting.set(memberId, token);
     const settle = () => { if (this.starting.get(memberId) === token) this.starting.delete(memberId); };
@@ -438,75 +376,13 @@ export class AgentRunner {
   stop(memberId: string, by: 'human' | 'owner' = 'human'): boolean {
     const r = this.running.get(memberId);
     this.queued.delete(memberId);
-    for (const l of this.limited.values()) l.waiting.delete(memberId);
+    this.limits.dropMember(memberId);
     const c = this.compacting.get(memberId);
     if (c) { c.abort(); return true; }
     if (!r) return false;
     r.stoppedBy = by;
     r.abort.abort();
     return true;
-  }
-
-  // ---- out of usage ----
-
-  private runtimeOf(memberId: string): string {
-    return this.store.getAgent(memberId).runtime ?? 'claude-code';
-  }
-
-  // Scope usage limits by (computer, runtime): one person's laptop hitting a
-  // Claude limit must not pause colleagues' computers or the Hub's own account.
-  private limitKey(memberId: string, runtime = this.runtimeOf(memberId)): string {
-    return `${this.store.nodeOfMember(memberId) ?? 'hub'}:${runtime}`;
-  }
-
-  // Its runtime is out of usage: wait for the reset instead of failing again.
-  private holdForLimit(memberId: string): boolean {
-    const l = this.limited.get(this.limitKey(memberId));
-    if (!l) return false;
-    l.waiting.add(memberId);
-    return true;
-  }
-
-  // A turn ended because the account behind its runtime is out of usage. Hold
-  // every member sharing that computer + runtime until the reset (keyed by
-  // `<node|hub>:<runtime>`), tell each group once.
-  private limitReached(agent: AgentRow, err: string, limit: UsageLimit): void {
-    const runtime = agent.runtime ?? 'claude-code';
-    const key = this.limitKey(agent.id, runtime);
-    const until = limit.resetsAt ? Math.max(limit.resetsAt, Date.now()) + LIMITS.usageLimitMarginMs : Date.now() + LIMITS.usageLimitRetryMs;
-    let l = this.limited.get(key);
-    if (!l || l.until < until) {
-      if (l) clearTimeout(l.timer);
-      const timer = setTimeout(() => this.liftLimit(key), until - Date.now());
-      timer.unref?.();
-      l = { until, waiting: l?.waiting ?? new Set(), told: l?.told ?? new Set(), timer };
-      this.limited.set(key, l);
-    }
-    l.waiting.add(agent.id);
-    const gid = agent.groupId;
-    if (l.told.has(gid)) return;
-    l.told.add(gid);
-    const when = limit.resetsAt
-      ? `预计 ${fmtClock(until)} 恢复，到时自动继续（这期间服务重启的话，发一条消息即可）`
-      : `${fmtAge(until - Date.now())}后自动再试`;
-    // The owner on another account (or another computer) can hand the work to someone else.
-    const owner = this.store.owner(gid);
-    const ownerElsewhere = owner && owner.id !== agent.id && this.limitKey(owner.id) !== key ? owner : null;
-    this.tellCreators(gid, `⏸ ${agent.name} 的账号额度用完了（${err.slice(0, 120)}），${when}。想马上再试就发一条消息 @ 它。${ownerElsewhere ? `已请群主 ${ownerElsewhere.name} 看要不要换人接手。` : ''}`);
-    if (ownerElsewhere && this.countRound(gid)) this.wake(ownerElsewhere.id);
-  }
-
-  // The reset time came, or a person asked again: wake whoever was held
-  // (except `wokenAnyway`, about to be woken by the caller).
-  private liftLimit(key: string, wokenAnyway?: string): void {
-    const l = this.limited.get(key);
-    if (!l) return;
-    clearTimeout(l.timer);
-    this.limited.delete(key);
-    for (const id of l.waiting) {
-      if (id === wokenAnyway) continue;
-      try { this.wake(id); } catch { /* left the group meanwhile */ }
-    }
   }
 
   // Disk each worktree of the group takes (null: its computer is offline).
@@ -527,7 +403,7 @@ export class AgentRunner {
 
   // `repo`: one of that member's folders that merges into the group branch.
   async branchOp(groupId: string, memberId: string, repo: string, op: BranchOp, by: string): Promise<BranchOpResult> {
-    const q = this.branchQueries(groupId).find(x => x.memberId === memberId && samePath(x.repo, repo));
+    const q = this.branchQueries(groupId).find(x => x.memberId === memberId && (x.repo === repo || samePath(x.repo, repo)));
     if (!q) return { ok: false, note: '这个目录不在本群分支上' };
     const group = this.store.getGroup(groupId, '');
     const message = op.op === 'merge' ? `合并 ${q.branch} 到 ${op.into}\n\nAgentChat · 群聊「${group.name}」· ${by}` : '';
@@ -612,7 +488,7 @@ export class AgentRunner {
       this.capNoticed.delete(memberId);
       this.unavailableNoticed.delete(memberId);
       this.conflictTries.delete(memberId);
-      for (const l of this.limited.values()) l.waiting.delete(memberId);
+      this.limits.dropMember(memberId);
     }
   }
 
@@ -630,9 +506,7 @@ export class AgentRunner {
         answer?.(false);
       }
       this.cancelUnclaimed(groupId);
-      this.cancelListen(groupId);
-      this.judging.get(groupId)?.abort();
-      this.judging.delete(groupId);
+      this.listen.cancel(groupId, true);
       // A turn writes its last state into the group when it ends: wait for that.
       const end = Date.now() + LIMITS.deleteWaitMs;
       while (agents.some(id => this.running.has(id) || this.starting.has(id))) {
@@ -646,7 +520,7 @@ export class AgentRunner {
       return { keptBranches };
     } finally {
       for (const id of agents) { this.closing.delete(id); this.queued.delete(id); this.failures.delete(id); }
-      for (const l of this.limited.values()) { for (const id of agents) l.waiting.delete(id); l.told.delete(groupId); }
+      this.limits.dropGroup(groupId, agents);
     }
   }
 
@@ -656,7 +530,7 @@ export class AgentRunner {
 
   isQuiet(): boolean {
     return this.running.size === 0 && this.starting.size === 0 && this.unclaimed.size === 0 && this.queued.size === 0
-      && this.listenTimers.size === 0 && this.judging.size === 0;
+      && this.listen.isQuiet();
   }
 
   budgetChanged(gid: string): void {
@@ -1285,7 +1159,7 @@ export class AgentRunner {
     this.store.resetLastSeen(agent.id, agent.lastSeenId);
     if (usageLimit) {
       this.failures.delete(agent.id);
-      this.limitReached(agent, err, usageLimit);
+      this.limits.record(agent, err, usageLimit);
       return;
     }
     const n = (this.failures.get(agent.id) ?? 0) + 1;

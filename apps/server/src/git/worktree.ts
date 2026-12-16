@@ -317,9 +317,15 @@ export function commitAndMerge(t: Tree, author: { name: string; email: string },
 
 // A branch name we pass to git: a real local branch, never an option.
 export const safeBranch = (b: string) => !!b && !b.startsWith('-') && !/[\s~^:?*[\\]|\.\.|@\{/.test(b) && b.length <= 200;
+export const safeRemote = (r: string) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(r);
 
 export async function localBranches(repo: string): Promise<string[]> {
   return lines((await git(repo, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', '--count=60', 'refs/heads/'])).stdout);
+}
+
+async function listRemotes(repo: string): Promise<string[]> {
+  const all = lines((await git(repo, ['remote'])).stdout).filter(safeRemote);
+  return all.sort((a, b) => (a === 'origin' ? -1 : b === 'origin' ? 1 : a.localeCompare(b)));
 }
 
 // Files changed in the main checkout and not committed (untracked ones do not count).
@@ -337,13 +343,15 @@ async function checkedOutAt(repo: string, branch: string): Promise<string | null
 }
 
 export interface BranchState {
-  exists: boolean; current: string | null; dirty: number; into: string; branches: string[]; ahead: number; behind: number;
+  exists: boolean; current: string | null; dirty: number; into: string; branches: string[]; remotes: string[]; ahead: number; behind: number;
 }
 
 // What the main checkout and the group branch look like. `base`: the starting
 // branch the folder plan names ('' = none given).
 export async function branchState(repo: string, branch: string, base: string): Promise<BranchState> {
-  const [tip, current, dirty, branches] = await Promise.all([branchTip(repo, branch), mainBranch(repo), trackedChanges(repo), localBranches(repo)]);
+  const [tip, current, dirty, branches, remotes] = await Promise.all([
+    branchTip(repo, branch), mainBranch(repo), trackedChanges(repo), localBranches(repo), listRemotes(repo),
+  ]);
   const has = (b: string) => branches.includes(b);
   const into = [base, current && current !== branch ? current : '', 'develop', 'main', 'master'].find(b => b && b !== branch && has(b)) ?? '';
   let ahead = 0, behind = 0;
@@ -351,7 +359,7 @@ export async function branchState(repo: string, branch: string, base: string): P
     const r = await git(repo, ['rev-list', '--left-right', '--count', `refs/heads/${into}...refs/heads/${branch}`]);
     [behind, ahead] = r.stdout.trim().split(/\s+/).map(Number) as [number, number];
   }
-  return { exists: !!tip, current, dirty, into, branches, ahead: ahead || 0, behind: behind || 0 };
+  return { exists: !!tip, current, dirty, into, branches, remotes, ahead: ahead || 0, behind: behind || 0 };
 }
 
 // Switch the main checkout to a branch. Refused while it has uncommitted
@@ -410,6 +418,83 @@ export function mergeBranch(repo: string, from: string, into: string, message: s
     const sha = c.stdout.trim();
     const u = await git(repo, ['update-ref', `refs/heads/${into}`, sha, intoTip]);
     return u.code === 0 ? { ok: true, note: `已把 ${from} 合并到 ${into}`, sha } : { ok: false, note: `${into} 刚刚变了，请再试一次` };
+  });
+}
+
+// Derive a ready-to-open PR/MR creation URL for well-known git hosts from a
+// remote URL (SSH or HTTPS). Strips credentials so tokens never leak into URLs.
+export function buildPrUrl(remoteUrl: string, branch: string, base?: string): string | undefined {
+  const raw = remoteUrl.trim();
+  if (!raw || !safeBranch(branch)) return undefined;
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch { return undefined; }
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(raw) || /(?:^|\/)\.\.(?:\/|$)/.test(decoded)) return undefined;
+  let proto = 'https:';
+  let host = '';
+  let repoPath = '';
+  const scp = /^(?:[^@\s/]+@)?([A-Za-z0-9.-]{2,}):\/?([^\\].*)$/.exec(raw);
+  if (scp && !/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    host = scp[1]!.toLowerCase();
+    repoPath = scp[2]!;
+  } else {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'http:' || u.protocol === 'https:') proto = u.protocol;
+      else if (u.protocol !== 'ssh:' && u.protocol !== 'git:') return undefined;
+      host = (u.port && (u.protocol === 'http:' || u.protocol === 'https:') ? u.host : u.hostname).toLowerCase();
+      repoPath = u.pathname.replace(/^\/+/, '');
+    } catch { return undefined; }
+  }
+  repoPath = repoPath.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+  let decodedPath = repoPath;
+  try { decodedPath = decodeURIComponent(repoPath); } catch { return undefined; }
+  if (!host || !repoPath || !repoPath.includes('/') || /[\s?#()[\]<>\\"'`]/.test(repoPath) || /[\s?#()[\]<>\\"'`]/.test(decodedPath) || decodedPath.split('/').some(p => !p || p === '.' || p === '..')) return undefined;
+  const encBranch = encodeURIComponent(branch);
+  const encBase = base && safeBranch(base) && base !== branch ? encodeURIComponent(base) : '';
+  if (host === 'github.com' || host.endsWith('.github.com')) {
+    return `${proto}//${host}/${repoPath}/compare/${encBase ? `${encBase}...${encBranch}` : encBranch}?expand=1`;
+  }
+  if (host === 'gitee.com') {
+    return `${proto}//${host}/${repoPath}/pull/new?source_branch=${encBranch}${encBase ? `&target_branch=${encBase}` : ''}`;
+  }
+  if (host === 'bitbucket.org') {
+    return `${proto}//${host}/${repoPath}/pull-requests/new?source=${encBranch}${encBase ? `&dest=${encBase}` : ''}`;
+  }
+  if (host === 'gitlab.com' || /gitlab/i.test(host)) {
+    return `${proto}//${host}/${repoPath}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${encBranch}${encBase ? `&merge_request%5Btarget_branch%5D=${encBase}` : ''}`;
+  }
+  return undefined;
+}
+
+// Push a group branch to a configured remote (non-force, bounded timeout,
+// non-interactive so credential prompts never stall the repository mutex).
+export function pushBranch(repo: string, branch: string, remote = 'origin', base?: string): Promise<{ ok: boolean; note: string; sha?: string; prUrl?: string }> {
+  return serial(repo, async () => {
+    if (!safeBranch(branch)) return { ok: false, note: '分支名不对' };
+    if (!safeRemote(remote)) return { ok: false, note: '远程仓库名不对' };
+    const tip = await branchTip(repo, branch);
+    if (!tip) return { ok: false, note: `没有分支 ${branch}` };
+    const remotes = await listRemotes(repo);
+    if (!remotes.includes(remote)) return { ok: false, note: `没有配置远程仓库 ${remote}` };
+    const r = await new Promise<GitResult>(res => {
+      execFile('git', ['-c', 'core.quotepath=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'protocol.ext.allow=never', 'push', '-u', remote, `refs/heads/${branch}:refs/heads/${branch}`], {
+        cwd: repo, windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 60_000,
+        env: { ...agentEnv('git'), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', SSH_ASKPASS_REQUIRE: 'never' } as NodeJS.ProcessEnv,
+      }, (err, stdout, stderr) => res({
+        code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+        stdout: String(stdout),
+        stderr: err && (err as NodeJS.ErrnoException & { killed?: boolean }).killed ? '推送超时（60s），请检查网络或 git 凭据' : String(stderr),
+      }));
+    });
+    if (r.code !== 0) {
+      const msg = (r.stderr || r.stdout).replace(/(https?:\/\/)[^@\s/]+@/gi, '$1***@').trim().split('\n').slice(0, 4).join(' ').slice(0, 300);
+      return { ok: false, note: msg || `推送到 ${remote} 失败` };
+    }
+    const urlRes = await git(repo, ['remote', 'get-url', '--push', remote]);
+    const url = (urlRes.code === 0 ? urlRes.stdout : (await git(repo, ['remote', 'get-url', remote])).stdout).trim();
+    const prUrl = buildPrUrl(url, branch, base);
+    const upToDate = /Everything up-to-date/i.test(`${r.stderr}\n${r.stdout}`);
+    return { ok: true, note: upToDate ? `${remote} 上的 ${branch} 已经是最新` : `已把 ${branch} 推送到 ${remote}`, sha: tip, ...(prUrl ? { prUrl } : {}) };
   });
 }
 

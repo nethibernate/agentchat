@@ -372,6 +372,11 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_messages_pending_question ON messages(group_id, id) WHERE json_extract(meta, '$.question.state') = 'pending';
   CREATE INDEX IF NOT EXISTS idx_messages_decision ON messages(group_id, id) WHERE json_extract(meta, '$.decision') IS NOT NULL;
   `,
+  // v26 → v27: group-level creator (admin) for self-organized collaboration groups.
+  `
+  ALTER TABLE groups ADD COLUMN created_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+  UPDATE groups SET created_by = (SELECT id FROM users WHERE role = 'owner' ORDER BY created_at LIMIT 1) WHERE created_by IS NULL;
+  `,
 ];
 
 export function openDb(file: string): DB {

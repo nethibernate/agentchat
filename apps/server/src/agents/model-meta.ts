@@ -22,8 +22,37 @@ export function costOf(p: ModelPrice, u: TokenUse, at = new Date()): number {
   return k * (u.input * p.inputPerM + u.cached * p.cachedPerM + u.output * p.outputPerM) / 1_000_000;
 }
 
+// Reference prices (USD per 1M tokens) for runtimes that report tokens instead
+// of dollars (Codex, Antigravity, custom OpenAI-compatible APIs), so group and
+// personal AI budgets still enforce a spend gate across all runtimes.
+const REFERENCE_PRICES: [RegExp, ModelPrice][] = [
+  [/^deepseek-chat/i, { inputPerM: 0.27, cachedPerM: 0.07, outputPerM: 1.1, offPeak: 'deepseek' }],
+  [/^deepseek-reasoner/i, { inputPerM: 0.55, cachedPerM: 0.14, outputPerM: 2.19, offPeak: 'deepseek' }],
+  [/claude.*opus/i, { inputPerM: 15, cachedPerM: 1.5, outputPerM: 75 }],
+  [/claude.*sonnet/i, { inputPerM: 3, cachedPerM: 0.3, outputPerM: 15 }],
+  [/claude.*haiku/i, { inputPerM: 0.8, cachedPerM: 0.08, outputPerM: 4 }],
+  [/gemini.*flash/i, { inputPerM: 0.3, cachedPerM: 0.075, outputPerM: 2.5 }],
+  [/gemini.*pro/i, { inputPerM: 1.25, cachedPerM: 0.31, outputPerM: 10 }],
+  [/(?:^|[-_])mini(?:$|[-_\d])/i, { inputPerM: 0.4, cachedPerM: 0.1, outputPerM: 1.6 }],
+  [/gpt-5|codex|^o[134](?:$|-)/i, { inputPerM: 2.5, cachedPerM: 0.625, outputPerM: 10 }],
+  [/gpt-4/i, { inputPerM: 2.5, cachedPerM: 1.25, outputPerM: 10 }],
+  [/grok/i, { inputPerM: 3, cachedPerM: 0.75, outputPerM: 15 }],
+  [/qwen/i, { inputPerM: 0.4, cachedPerM: 0.1, outputPerM: 1.2 }],
+];
+
+// Reference USD equivalent per Kiro credit (~$20 / 1,000 credits) for budget gating.
+export const CREDIT_USD = 0.02;
+export const creditCostUsd = (credits: number): number => (credits > 0 ? credits * CREDIT_USD : 0);
+
 // The price for a model name as an endpoint reports it ("deepseek-flash[1m]" → deepseek-flash).
-export const priceFor = (model: string): ModelPrice | undefined => DEEPSEEK_PRICES[model.replace(/\[[^\]]*\]$/, '')];
+export function priceFor(model: string): ModelPrice | undefined {
+  const clean = model.replace(/\[[^\]]*\]$/, '').trim();
+  if (!clean) return undefined;
+  const exact = DEEPSEEK_PRICES[clean];
+  if (exact) return exact;
+  for (const [re, price] of REFERENCE_PRICES) if (re.test(clean)) return price;
+  return undefined;
+}
 
 // ---- tags ----
 

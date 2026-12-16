@@ -1,10 +1,11 @@
 import { resolve } from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, shell, Tray, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, session, shell, Tray, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { hubUrl, settings } from './config.ts';
 import { nodes, onNodesChanged } from './nodes.ts';
 import { paths } from './paths.ts';
 import { startServer, type LocalServer } from './server.ts';
 import { badgeImage } from './badge.ts';
+import { SpaceMonitor, type SpaceTarget } from './space-monitor.ts';
 import { useLoginShellPath } from './shell-path.ts';
 import { usePortableData } from './portable.ts';
 
@@ -37,11 +38,25 @@ let tray: Tray | null = null;
 let quitting = false;
 let badge = 0;
 let wantShown = !HIDDEN;                            // started hidden: wait until asked
+let monitor: SpaceMonitor | null = null;
+let pendingOpenGroup: { origin: string; groupId: string } | null = null;
 
 const current = () => settings.get().last;                 // null = this computer
+const activeOrigin = () => current() ?? local?.origin ?? null;
 const originOf = (url: string) => { try { return new URL(url).origin; } catch { return ''; } };
 const knownHub = (origin: string) => settings.get().spaces.some(s => s.origin === origin);
 const ours = (origin: string) => origin === local?.origin || knownHub(origin);
+const allSpaces = (): SpaceTarget[] => [
+  ...(local ? [{ origin: local.origin, label: '本机', key: null }] : []),
+  ...settings.get().spaces.map(s => ({ origin: s.origin, label: s.name, key: s.origin })),
+];
+
+function applyBadge(total: number) {
+  badge = Math.max(0, Math.floor(Number(total) || 0));
+  if (process.platform === 'win32' && win) win.setOverlayIcon(badge ? badgeImage() : null, badge ? `${badge} 条待处理` : '');
+  else if (process.platform !== 'win32') app.setBadgeCount(badge);    // the red number on the Dock icon
+  refreshTray();
+}
 
 function show() {
   wantShown = true;
@@ -52,11 +67,28 @@ function show() {
 }
 
 // Open a space; `path` is where in it (an invite link's /join/xxx).
-function open(origin: string | null, path = '/') {
+function open(origin: string | null, path = '/', groupId?: string) {
+  const prevOrigin = activeOrigin();
   const s = settings.get();
   if (s.last !== origin) settings.save({ ...s, last: origin });
-  const url = (origin ?? local!.origin) + path;
-  if (win) { win.setTitle(titleFor(origin)); win.loadURL(url); } else createWindow(url);
+  const targetOrigin = origin ?? local!.origin;
+  const url = targetOrigin + path;
+  if (prevOrigin && prevOrigin !== targetOrigin) monitor?.onSwitch(prevOrigin);
+  if (win) {
+    const alreadyHere = originOf(win.webContents.getURL()) === targetOrigin && path === '/' && !win.webContents.isLoading();
+    win.setTitle(titleFor(origin));
+    if (alreadyHere) {
+      if (groupId) win.webContents.send('open-group', groupId);
+    } else if (originOf(win.webContents.getURL()) === targetOrigin && path === '/' && win.webContents.isLoading()) {
+      pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
+    } else {
+      pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
+      win.loadURL(url);
+    }
+  } else {
+    pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
+    createWindow(url);
+  }
   show();
   refreshTray();
 }
@@ -80,6 +112,15 @@ function createWindow(url = (current() ?? local!.origin) + '/') {
     openJoin({ error: `打不开 ${originOf(u) || u}：${desc}`, hub: originOf(u) });
   });
   win.on('page-title-updated', e => e.preventDefault());
+  win.webContents.on('did-finish-load', () => {
+    if (!win) return;
+    if (process.platform === 'win32') win.setOverlayIcon(badge ? badgeImage() : null, badge ? `${badge} 条待处理` : '');
+    if (pendingOpenGroup && originOf(win.webContents.getURL()) === pendingOpenGroup.origin) {
+      const gid = pendingOpenGroup.groupId;
+      pendingOpenGroup = null;
+      win.webContents.send('open-group', gid);
+    }
+  });
   win.on('close', e => {
     if (quitting) return;
     e.preventDefault();          // closing the window keeps AgentChat in the tray
@@ -129,6 +170,7 @@ async function join(raw: string): Promise<string | null> {
   const path = /^\/join\/[\w-]+$/.test(u.pathname) ? u.pathname : '/';
   settings.add(u.origin);
   nodes.startAll([u.origin]);
+  void monitor?.poll();
   joinWin?.close();
   open(u.origin, path);
   return null;
@@ -165,9 +207,14 @@ function openLink(link: string) {
 function refreshTray() {
   if (!tray) return;
   const s = settings.get();
-  const space = (origin: string | null, label: string) => ({
-    label, type: 'radio' as const, checked: s.last === origin, click: () => open(origin),
-  });
+  const space = (origin: string | null, label: string) => {
+    const o = origin ?? local?.origin;
+    const n = o ? monitor?.unreadOf(o) ?? 0 : 0;
+    return {
+      label: n ? `${label}  · ${n} 待处理` : label,
+      type: 'radio' as const, checked: s.last === origin, click: () => open(origin),
+    };
+  };
   const auto = app.getLoginItemSettings().openAtLogin;
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开 AgentChat', click: show },
@@ -191,6 +238,7 @@ async function leave(origin: string) {
   if (r.response !== 0) return;
   nodes.unpair(origin);
   settings.remove(origin);
+  monitor?.forget(origin);
   if (win && originOf(win.webContents.getURL()) === origin) open(null);
   refreshTray();
 }
@@ -225,19 +273,21 @@ ipcMain.handle('pick-folder', async (e, { start, allowFor }: { start?: string; a
 });
 
 ipcMain.on('notify', (e, n: { title?: string; body?: string; groupId?: string }) => {
-  if (!ours(senderOrigin(e)) || !Notification.isSupported()) return;
+  const from = senderOrigin(e);
+  if (!ours(from) || !Notification.isSupported()) return;
   if (win?.isVisible() && win.isFocused()) return;
+  const key = from === local?.origin ? null : from;
   const note = new Notification({ title: String(n.title ?? '').slice(0, 120), body: String(n.body ?? '').slice(0, 300), icon: paths.icon });
-  note.on('click', () => { show(); if (n.groupId) win?.webContents.send('open-group', String(n.groupId)); });
+  note.on('click', () => open(key, '/', n.groupId ? String(n.groupId) : undefined));
   note.show();
 });
 
 ipcMain.on('badge', (e, count: number) => {
   if (!win || e.sender !== win.webContents) return;
-  badge = Math.max(0, Math.floor(Number(count) || 0));
-  if (process.platform === 'win32') win.setOverlayIcon(badge ? badgeImage() : null, badge ? `${badge} 条待处理` : '');
-  else app.setBadgeCount(badge);    // the red number on the Dock icon
-  refreshTray();
+  const from = senderOrigin(e);
+  if (!ours(from)) return;
+  if (monitor) monitor.setLiveUnread(from, count);
+  else applyBadge(count);
 });
 
 ipcMain.handle('autostart', (e, on: boolean | null) => {
@@ -285,7 +335,7 @@ app.on('second-instance', (_e, argv) => { if (!deepLink(argv)) show(); });
 let earlyLink: string | null = null;
 app.on('open-url', (e, link) => { e.preventDefault(); if (local) openLink(link); else earlyLink = link; });
 app.on('activate', () => { if (local) show(); });   // macOS: clicking the Dock icon
-app.on('before-quit', () => { quitting = true; nodes.stopAll(); local?.proc.kill(); });
+app.on('before-quit', () => { quitting = true; monitor?.stop(); nodes.stopAll(); local?.proc.kill(); });
 app.on('window-all-closed', () => { /* stay in the tray */ });
 
 if (first) app.whenReady().then(async () => {
@@ -306,6 +356,23 @@ if (first) app.whenReady().then(async () => {
     return app.quit();
   }
   nodes.startAll(settings.get().spaces.map(s => s.origin));
+  monitor = new SpaceMonitor({
+    spaces: allSpaces,
+    activeOrigin,
+    fetch: (url, init) => session.defaultSession.fetch(url, init),
+    onBadge: total => applyBadge(total),
+    onNotify: (space, n) => {
+      if (!Notification.isSupported()) return;
+      const note = new Notification({
+        title: `「${space.label}」${String(n.title ?? '').slice(0, 100)}`,
+        body: String(n.body ?? '').slice(0, 300),
+        icon: paths.icon,
+      });
+      note.on('click', () => open(space.key, '/', n.groupId));
+      note.show();
+    },
+  });
+  monitor.start();
   createWindow();
   const linked = earlyLink ? openLink(earlyLink) : deepLink(process.argv);
   if (!linked && !HIDDEN) show();

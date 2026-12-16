@@ -54,9 +54,9 @@ export class ApiAdapter implements AgentAdapter {
 
     const tools = new Toolbox(req);
     const usage = { input: 0, cached: 0, output: 0, last: 0 };
-    const price = priceFor(req.model || cfg.model);
-    // Cost from tokens when the price is known (DeepSeek); input here includes cache hits.
-    const cost = () => (price ? costOf(price, { input: usage.input - usage.cached, cached: usage.cached, output: usage.output }) : 0);
+    const price = cfg.price ?? priceFor(req.model || cfg.model);
+    // Cost from tokens when a price is configured or known; input here includes cache hits.
+    const cost = () => (price ? costOf(price, { input: Math.max(0, usage.input - usage.cached), cached: usage.cached, output: usage.output }) : 0);
     let finalText = '';
     try {
       for (let step = 0; step < LIMITS.steps; step++) {
@@ -66,12 +66,25 @@ export class ApiAdapter implements AgentAdapter {
         for await (const ev of this.complete(cfg, key, messages, tools.specs(), req, usage, reply)) yield ev;
         // DeepSeek's thinking mode wants its reasoning sent back while a tool loop goes on.
         const keepReasoning = reply.reasoning && reply.calls.length && /deepseek/i.test(cfg.baseUrl);
-        messages.push({ role: 'assistant', content: reply.text || null, ...(reply.calls.length ? { tool_calls: reply.calls } : {}), ...(keepReasoning ? { reasoning_content: reply.reasoning } : {}) });
         if (reply.text.trim()) finalText = reply.text;
+        const spent = cost();
         if (!reply.calls.length) {
-          yield { type: 'result', text: finalText, isError: false, costUsd: cost(), durationMs: Date.now() - t0, usageText: usageText(usage) };
+          messages.push({ role: 'assistant', content: reply.text || null });
+          yield { type: 'result', text: finalText, isError: false, costUsd: spent, durationMs: Date.now() - t0, usageText: usageText(usage) };
           return;
         }
+        // Stop before executing more tools if the turn budget is exhausted;
+        // do NOT push dangling tool_calls into the persisted session history,
+        // and keep an assistant turn so strict alternating proxies accept resume.
+        if (Number.isFinite(req.budgetUsd) && req.budgetUsd > 0 && spent >= req.budgetUsd) {
+          messages.push({ role: 'assistant', content: reply.text.trim() || '（本轮因达到预算上限已停止）' });
+          yield {
+            type: 'result', text: '本轮花费达到上限，已停止',
+            isError: true, costUsd: spent, durationMs: Date.now() - t0, usageText: usageText(usage), budgetExceeded: true,
+          };
+          return;
+        }
+        messages.push({ role: 'assistant', content: reply.text || null, tool_calls: reply.calls, ...(keepReasoning ? { reasoning_content: reply.reasoning } : {}) });
         for (const c of reply.calls) {
           let args: Record<string, unknown> = {};
           try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* reported below */ }

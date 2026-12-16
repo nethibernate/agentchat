@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { ACP_AGENTS } from './acp.ts';
-import { AGENT_MODELS, type AgentModel, type Catalog, type Runtime, type RuntimeInfo } from '@agentchat/shared';
+import { AGENT_MODELS, type AgentModel, type Catalog, type ModelPrice, type Runtime, type RuntimeInfo } from '@agentchat/shared';
 import { StdioRpc } from './rpc.ts';
 import { agentEnv, registerSecret, type EnvKind } from './env.ts';
 import { DEEPSEEK_PRICES, withTags, type TagOverrides } from './model-meta.ts';
@@ -21,6 +21,7 @@ export interface ApiModelConfig {
   model: string;         // model id sent to the API
   provider?: string;
   efforts?: string[];    // sent as reasoning_effort when set
+  price?: ModelPrice;    // optional USD per 1M tokens for budget tracking
 }
 
 export interface CatalogOptions {
@@ -131,10 +132,15 @@ export class ModelCatalog {
       });
       this.models = this.models.filter(m => m.id !== c.name);
       if (!hasKey) continue;
-      this.apiConfigs.set(c.name, c);
+      const p = c.price;
+      const validPrice = p && [p.inputPerM, p.cachedPerM, p.outputPerM].every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+        ? { inputPerM: p.inputPerM, cachedPerM: p.cachedPerM, outputPerM: p.outputPerM, ...(p.offPeak === 'deepseek' ? { offPeak: 'deepseek' as const } : {}) } : undefined;
+      const cfg: ApiModelConfig = { ...c, ...(validPrice ? { price: validPrice } : { price: undefined }) };
+      this.apiConfigs.set(c.name, cfg);
       this.models.push({
         id: c.name, model: c.model, runtime, provider: c.provider ?? 'API', client: `API · ${c.model}`,
         efforts: c.efforts ?? [], defaultEffort: c.efforts?.[Math.floor((c.efforts.length - 1) / 2)] ?? '',
+        ...(validPrice ? { price: validPrice } : {}),
       });
     }
   }

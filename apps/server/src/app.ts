@@ -229,6 +229,13 @@ export async function buildApp(opts: AppOptions) {
     if (!m) throw new HttpError(403, '你不在这个群聊里');
     return m;
   };
+  const isGroupAdmin = (groupId: string, user: User) =>
+    user.role === 'owner' || (store.getGroupMode(groupId) === 'collab' && store.groupCreatedBy(groupId) === user.id);
+  const requireGroupAdmin = (groupId: string, user: User) => {
+    const m = requireMember(groupId, user);
+    if (!isGroupAdmin(groupId, user)) throw new HttpError(403, '只有群创建者或管理员可以执行此操作');
+    return m;
+  };
   const visibleWorkspaces = (user: User) => {
     const all = store.listWorkspaces();
     if (user.role === 'owner') return all;
@@ -545,7 +552,7 @@ export async function buildApp(opts: AppOptions) {
 
   // An AI member definition (by id) as visible from a workspace, ready for store.addAgents.
   // userId: also look in that person's personal roles.
-  const defPick = (defId: string, ws: Workspace | null, effort?: string, userId?: string) => {
+  const defPick = (defId: string, ws: Workspace | null, effort?: string, userId?: string, addedBy?: string) => {
     const d = library.resolve(defId, ws, models, userId);
     if (!d) throw new HttpError(400, `找不到 AI 成员定义：${defId}`);
     if (d.problems.length || !d.model) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
@@ -556,7 +563,9 @@ export async function buildApp(opts: AppOptions) {
         id: d.id,
         snapshot: {
           scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions,
-          skills: d.skills, model: model.id, effort: d.effort, ...(d.scope === 'personal' && userId ? { userId } : {}),
+          skills: d.skills, model: model.id, effort: d.effort,
+          ...(d.scope === 'personal' && userId ? { userId } : {}),
+          ...(addedBy ? { addedBy } : {}),
         },
       },
     };
@@ -578,7 +587,7 @@ export async function buildApp(opts: AppOptions) {
     const msgs: Message[] = [];
     let memberId = body.memberId;
     if (body.def) {
-      const pick = defPick(body.def, null, body.effort, user.id);
+      const pick = defPick(body.def, null, body.effort, user.id, user.id);
       if (store.members(id).some(m => m.kind === 'agent' && m.name === pick.def.snapshot.name)) {
         throw new HttpError(409, `群里已经有叫 ${pick.def.snapshot.name} 的成员`);
       }
@@ -601,16 +610,16 @@ export async function buildApp(opts: AppOptions) {
     const { id } = z.object({ id: z.string() }).parse(req.params);
     const actor = requireMember(id, user);
     const by = store.ownerBy(id);
-    if (user.role !== 'owner' && by !== user.id) throw new HttpError(403, '只有设置群主的人或创建者可以取消群主');
+    if (!isGroupAdmin(id, user) && by !== user.id) throw new HttpError(403, '只有设置群主的人或群管理员可以取消群主');
     const msg = store.clearOwner(id, actor);
     hub.groupChanged(id, [msg]);
     return { group: store.getGroup(id, user.id) };
   });
 
-  // A single-person group works in a workspace; a collaboration group has no
-  // workspace and names the branch its AIs' work collects on.
+  // A single-person group works in a workspace (Hub creator only); any signed-in
+  // member may start a collaboration group and becomes its group admin.
   app.post('/api/groups', async req => {
-    const user = requireOwner(req);
+    const user = requireUser(req);
     const body = z.object({
       workspaceId: z.string().nullable().default(null), name: groupName, permission: tier.optional(),
       featureBranch: z.string().trim().max(200).optional(),
@@ -620,7 +629,13 @@ export async function buildApp(opts: AppOptions) {
       starterDocs: z.boolean().default(true),
       requirement: z.string().max(DOC_LIMITS.body).default(''),
     }).parse(req.body);
-    const ownerPick = body.owner ? defPick(body.owner.def, body.workspaceId ? store.getWorkspace(body.workspaceId) : null, body.owner.effort) : null;
+    if (body.workspaceId && user.role !== 'owner') {
+      throw new HttpError(403, '只有创建者可以在工作区里新建群聊；你可以新建协作群');
+    }
+    if (body.permission === 'bypass' && user.role !== 'owner') {
+      throw new HttpError(403, '只有创建者可以开启「全部放行」');
+    }
+    const ownerPick = body.owner ? defPick(body.owner.def, body.workspaceId ? store.getWorkspace(body.workspaceId) : null, body.owner.effort, user.id, user.id) : null;
     const id = store.createGroup({ workspaceId: body.workspaceId, name: body.name, permission: body.permission, featureBranch: body.featureBranch }, user);
     const msgs = store.listMessages(id, null, 1);
     if (!body.workspaceId && (body.starterDocs || body.requirement.trim())) {
@@ -657,9 +672,19 @@ export async function buildApp(opts: AppOptions) {
       goal: z.string().trim().max(1000).optional(),   // any member may set it
       phase: z.number().int().min(0).max(COLLAB_PHASES.length).optional(),   // collaboration groups; any member, like the goal
     }).parse(req.body);
-    const creatorOnly = ['ownerId', 'budgetUsd', 'turnBudgetUsd', 'permission', 'ownerInvite', 'ownerCreate', 'listen'] as const;
-    if (creatorOnly.some(k => body[k] !== undefined) && user.role !== 'owner') {
-      throw new HttpError(403, '只有创建者可以修改群主、预算和权限');
+    const adminOnly = ['budgetUsd', 'turnBudgetUsd', 'permission', 'listen'] as const;
+    const hubOwnerOnly = ['ownerId', 'ownerInvite', 'ownerCreate'] as const;
+    if (hubOwnerOnly.some(k => body[k] !== undefined) && user.role !== 'owner') {
+      throw new HttpError(403, '只有创建者可以修改此项群设置');
+    }
+    if (adminOnly.some(k => body[k] !== undefined) && !isGroupAdmin(id, user)) {
+      throw new HttpError(403, '只有群创建者或管理员可以修改预算和权限');
+    }
+    if (user.role !== 'owner' && body.permission === 'bypass') {
+      throw new HttpError(403, '只有创建者可以开启「全部放行」');
+    }
+    if (user.role !== 'owner' && body.budgetUsd === 0) {
+      throw new HttpError(403, '只有创建者可以取消群预算上限');
     }
     const msgs = [];
     if (body.name !== undefined) msgs.push(store.renameGroup(id, body.name, actor));
@@ -679,15 +704,18 @@ export async function buildApp(opts: AppOptions) {
   });
 
   app.post('/api/groups/:id/members', async req => {
-    const user = requireOwner(req);
+    const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    const actor = requireMember(id, user);
+    const actor = requireGroupAdmin(id, user);
     const body = z.object({
       userIds: z.array(z.string()).default([]),
       // id: a model from the catalog; def: an AI member definition file (by id) in this group's workspace.
       agents: z.array(z.object({ id: z.string().optional(), def: z.string().optional(), effort: z.string().optional() })
         .refine(a => !!a.id !== !!a.def, '每个 AI 选模型或定义其中一个')).default([]),
     }).refine(b => b.userIds.length + b.agents.length > 0, '至少选择一个成员').parse(req.body);
+    if (body.agents.length > 0 && user.role !== 'owner') {
+      throw new HttpError(403, '只有创建者可以添加本机共享 AI；你可以邀请同事，每人从「我的 AI」拉入自己的 AI');
+    }
     const users = body.userIds.map(uid => {
       const u = auth.getUser(uid);
       if (!u) throw new HttpError(400, '用户不存在');
@@ -725,7 +753,8 @@ export async function buildApp(opts: AppOptions) {
     return { group: store.getGroup(id, user.id) };
   });
 
-  // Remove an AI member from a group: the creator, or (for a personal AI) its owner.
+  // Remove an AI member from a group: Hub creator, group admin, the personal AI's owner,
+  // or the member who set a def-based collab group owner.
   app.delete('/api/groups/:id/members/:memberId', async req => {
     const user = requireUser(req);
     const { id, memberId } = z.object({ id: z.string(), memberId: z.string() }).parse(req.params);
@@ -733,8 +762,10 @@ export async function buildApp(opts: AppOptions) {
     const target = store.members(id).find(m => m.id === memberId);
     if (!target) throw new HttpError(404, '成员不存在');
     if (target.kind !== 'agent') throw new HttpError(400, '只能移出 AI 成员');
-    if (user.role !== 'owner' && target.agentOwnerId !== user.id) {
-      throw new HttpError(403, '只有这个 AI 的主人或创建者可以把它移出群聊');
+    const setAsOwner = store.ownerBy(id) === user.id && store.owner(id)?.id === memberId;
+    const addedBySelf = target.def?.addedBy === user.id;
+    if (!isGroupAdmin(id, user) && target.agentOwnerId !== user.id && !setAsOwner && !addedBySelf) {
+      throw new HttpError(403, '只有这个 AI 的主人或群管理员可以把它移出群聊');
     }
     const { notices, keptBranches } = await runner.removeMember(id, memberId, actor);
     hub.groupChanged(id, notices);
@@ -986,8 +1017,8 @@ export async function buildApp(opts: AppOptions) {
     const { path, confirm } = z.object({ path: z.string().min(1).max(400), confirm: z.boolean() }).parse(req.body);
     const before = store.getDoc(id, path);
     if (!before) throw new HttpError(404, '没有这份资料');
-    if (!confirm && before.confirmedBy && before.confirmedBy !== me.name && user.role !== 'owner') {
-      throw new HttpError(403, `这份资料是 ${before.confirmedBy} 确认的，只有他们或创建者能取消`);
+    if (!confirm && before.confirmedBy && before.confirmedBy !== me.name && !isGroupAdmin(id, user)) {
+      throw new HttpError(403, `这份资料是 ${before.confirmedBy} 确认的，只有他们或群管理员能取消`);
     }
     const doc = store.confirmDoc(id, path, confirm ? me.name : null);
     const n = store.systemNotice(id, confirm ? `📌 ${me.name} 确认了资料 ${doc.path}（v${doc.rev}）。之后 AI 要改它，得先问过人` : `${me.name} 取消了资料 ${doc.path} 的确认`, []);
@@ -1002,7 +1033,7 @@ export async function buildApp(opts: AppOptions) {
     const { path } = docQuery.parse(req.query);
     const doc = store.getDoc(id, path);
     if (!doc) throw new HttpError(404, '没有这份资料');
-    if (doc.confirmedRev && user.role !== 'owner') throw new HttpError(403, '已确认的资料只有创建者能删除，可以先取消确认');
+    if (doc.confirmedRev && !isGroupAdmin(id, user)) throw new HttpError(403, '已确认的资料只有群管理员能删除，可以先取消确认');
     store.deleteDoc(id, path);
     const n = store.systemNotice(id, `${me.name} 删除了资料 ${doc.path}`, []);
     hub.groupChanged(id, [n]);
@@ -1069,11 +1100,11 @@ export async function buildApp(opts: AppOptions) {
   });
 
   // ---- messages ----
-  // Delete a group (creator): its chat, tasks, AI sessions and worktrees.
+  // Delete a group (Hub creator or collab group admin): its chat, tasks, AI sessions and worktrees.
   app.delete('/api/groups/:id', async req => {
-    const user = requireOwner(req);
+    const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    requireMember(id, user);
+    requireGroupAdmin(id, user);
     const users = (store.members(id).filter(m => m.userId).map(m => m.userId!));
     const { keptBranches } = await runner.deleteGroup(id);
     hub.groupDeleted(id, users);
@@ -1179,9 +1210,9 @@ export async function buildApp(opts: AppOptions) {
   });
 
   app.get('/api/groups/:id/audit', async req => {
-    const user = requireOwner(req);
+    const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    requireMember(id, user);
+    requireGroupAdmin(id, user);
     return { entries: store.listAudit(id, 200) };
   });
 

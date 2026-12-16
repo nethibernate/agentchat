@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { MAX_AGENT_ROUNDS, PERMISSION_TIERS, type Group, type Member, type Message } from '@agentchat/shared';
+import { canManageGroup, MAX_AGENT_ROUNDS, PERMISSION_TIERS, type Group, type Member, type Message } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { liveStep } from './Process.tsx';
@@ -67,7 +67,8 @@ export function PermissionButton({ g }: { g: Group }) {
 
 // Rounds and spend, with the budget button for the creator.
 export function Meters({ g, variant }: { g: Group; variant?: 'stats' }) {
-  const isOwner = useStore(s => s.me!.role === 'owner');
+  const me = useStore(s => s.me)!;
+  const canManage = canManageGroup(g, me);
   const roundsWarn = g.rounds >= MAX_AGENT_ROUNDS;
   const spentWarn = g.budgetUsd > 0 && g.spentUsd >= g.budgetUsd;
   const budget = g.budgetUsd > 0 ? `$${g.budgetUsd}` : '不限';
@@ -78,7 +79,7 @@ export function Meters({ g, variant }: { g: Group; variant?: 'stats' }) {
         <span className="stat-sep" />
         <div className={`stat ${spentWarn ? 'warn' : ''}`} title={g.budgetUsd > 0 ? '本群累计花费 / 预算，达到预算自动暂停' : '本群累计花费；没有预算上限'}>
           <b>${g.spentUsd.toFixed(2)}<small>/{budget}</small></b>
-          <span>花费{isOwner && <> · <button className="link-btn" onClick={() => actions.openModal('budget')}>调整</button></>}</span>
+          <span>花费{canManage && <> · <button className="link-btn" onClick={() => actions.openModal('budget')}>调整</button></>}</span>
         </div>
       </>
     );
@@ -87,7 +88,7 @@ export function Meters({ g, variant }: { g: Group; variant?: 'stats' }) {
     <span className="meters">
       <span className={roundsWarn ? 'c-warn' : ''} title="没有人类发言时 AI 连续的轮次，达到上限自动暂停"><Icon name="activity" />自主轮次 {Math.min(g.rounds, MAX_AGENT_ROUNDS)}/{MAX_AGENT_ROUNDS}</span>
       <span className={spentWarn ? 'c-warn' : ''} title={g.budgetUsd > 0 ? '本群累计花费 / 预算' : '本群累计花费；没有预算上限'}><Icon name="coins" />${g.spentUsd.toFixed(2)} / {budget}</span>
-      {isOwner && <button className="link-btn" onClick={() => actions.openModal('budget')}>调整</button>}
+      {canManage && <button className="link-btn" onClick={() => actions.openModal('budget')}>调整</button>}
     </span>
   );
 }
@@ -114,7 +115,9 @@ export function LiveChips({ g, messages }: { g: Group; messages: Message[] | und
 
 // Add member, delete group, … for the creator.
 export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode }) {
-  const isOwner = useStore(s => s.me!.role === 'owner');
+  const me = useStore(s => s.me)!;
+  const isOwner = me.role === 'owner';
+  const canManage = canManageGroup(g, me);
   const searching = useStore(s => s.side?.kind === 'search');
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
@@ -125,15 +128,15 @@ export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode 
       <button className={`icon-btn${searching ? ' on' : ''}`} title="搜索本群消息" onClick={() => actions.showSide(searching ? null : { kind: 'search' })}><Icon name="search" /></button>
       <button className="icon-btn narrow-only" title="任务、成员与目标" onClick={() => actions.toggleInspector()}><Icon name="sidebar" /></button>
       {g.mode === 'collab' && <button className="icon-btn" title="拉我的 AI 进群" onClick={() => actions.openModal('my-agents')}><Icon name="bot" /></button>}
-      {isOwner && <button className="icon-btn" title="添加成员" onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>}
+      {canManage && <button className="icon-btn" title={isOwner ? '添加成员' : '邀请同事进群'} onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>}
       <span className="more-wrap" ref={box}>
         <button className="icon-btn" title="更多" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="more" /></button>
         {open && (
           <div className="menu">
             <button onClick={() => { setOpen(false); actions.openModal('permissions'); }}><Icon name="shield" />群权限与操作记录</button>
-            {isOwner && <button onClick={() => { setOpen(false); actions.openModal('budget'); }}><Icon name="coins" />预算</button>}
+            {canManage && <button onClick={() => { setOpen(false); actions.openModal('budget'); }}><Icon name="coins" />预算</button>}
             {isOwner && g.mode !== 'collab' && <button onClick={() => { setOpen(false); actions.openModal('collab'); }}><Icon name="users" />转成协作群…</button>}
-            {isOwner && <button className="danger" onClick={() => { setOpen(false); deleteGroup(g); }}><Icon name="trash" />删除群聊</button>}
+            {canManage && <button className="danger" onClick={() => { setOpen(false); deleteGroup(g); }}><Icon name="trash" />删除群聊</button>}
           </div>
         )}
       </span>
@@ -206,7 +209,9 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
   const agents = g.members.filter(m => m.kind === 'agent').sort((a, b) => (a.id === g.ownerId ? -1 : b.id === g.ownerId ? 1 : 0));
   const humans = g.members.filter(m => m.kind === 'human');
   const users = useStore(s => s.users);
-  const isOwner = useStore(s => s.me!.role === 'owner');
+  const me = useStore(s => s.me)!;
+  const isOwner = me.role === 'owner';
+  const canManage = canManageGroup(g, me);
   const { attention } = useLayout();
   const asksHere = attention.includes('crew');
   return (
@@ -230,7 +235,7 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
             return <div key={h.id} className="human-row"><Avatar m={h} size="xs" /><span>{h.name}</span><i className={`presence ${u?.online ? 'on' : ''}`} /></div>;
           })}
           {g.mode === 'collab' && !!agents.length && <button className="crew-add" onClick={() => actions.openModal('my-agents')}><Icon name="bot" />拉我的 AI 进群</button>}
-          {isOwner && <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />拉人进群</button>}
+          {canManage && <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />拉人进群</button>}
         </div>
       </div>
     </header>

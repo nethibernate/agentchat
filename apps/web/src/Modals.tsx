@@ -92,6 +92,7 @@ const usableDef = (d: AgentDefInfo) => !d.problems.length && !!d.model;
 // workspaceId null: a collaboration group. It has no workspace, may name the
 // branch its AIs' work collects on, and starts without an owner unless one is picked.
 export function GroupModal({ workspaceId, onClose }: { workspaceId: string | null; onClose: () => void }) {
+  const isHubOwner = useStore(s => s.me!.role === 'owner');
   const collab = !workspaceId;
   const [name, setName] = useState('');
   const [branch, setBranch] = useState('');
@@ -169,7 +170,7 @@ export function GroupModal({ workspaceId, onClose }: { workspaceId: string | nul
           </div>
         )}</div>
       <div className="field"><label>权限（之后可在群顶部随时修改）</label>
-        <div className="seg">{(['readonly', 'default', 'full', 'bypass'] as PermissionTier[]).map(t => (
+        <div className="seg">{(['readonly', 'default', 'full', ...(isHubOwner ? ['bypass'] : [])] as PermissionTier[]).map(t => (
           <button key={t} className={permission === t ? 'on' : ''} onClick={() => setPermission(t)}>{PERMISSION_TIERS[t].label}</button>
         ))}</div>
         <div className="seg-desc">{(['readonly', 'default', 'full', 'bypass'] as PermissionTier[]).map(t => (
@@ -184,6 +185,7 @@ export function GroupModal({ workspaceId, onClose }: { workspaceId: string | nul
 
 export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string; onClose: () => void; onLibrary?: () => void }) {
   const g = useStore(s => s.groups.find(x => x.id === groupId))!;
+  const isOwner = useStore(s => s.me!.role === 'owner');
   const users = useStore(s => s.users);
   const inGroup = new Set(g.members.map(m => m.userId));
   const candidates = users.filter(u => !inGroup.has(u.id) && !u.disabled);
@@ -196,9 +198,11 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   const [pickedDefs, setPickedDefs] = useState<string[]>([]);
   // Reload each time: a runtime that failed to answer at startup may be back.
   useEffect(() => {
-    actions.loadUsers(); void actions.loadCatalog();
-    api<DefLibrary>('GET', `/api/defs?workspaceId=${g.workspaceId}`).then(l => setDefs(l.agents.filter(a => !a.shadowedBy))).catch(() => setDefs([]));
-  }, []);
+    actions.loadUsers();
+    if (!isOwner) { setDefs([]); return; }
+    void actions.loadCatalog();
+    api<DefLibrary>('GET', g.workspaceId ? `/api/defs?workspaceId=${g.workspaceId}` : '/api/defs').then(l => setDefs(l.agents.filter(a => !a.shadowedBy))).catch(() => setDefs([]));
+  }, [isOwner, g.workspaceId]);
   const toggleAgent = (id: string, effort: string) => setAgents(prev => {
     const next = { ...prev };
     if (id in next) delete next[id]; else next[id] = effort;
@@ -207,17 +211,20 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   const { busy, error, run } = useSubmit(async () => {
     await api('POST', `/api/groups/${groupId}/members`, {
       userIds: sel,
-      agents: [
+      agents: isOwner ? [
         ...pickedDefs.map(def => ({ def })),
         ...Object.entries(agents).map(([id, effort]) => (effort ? { id, effort } : { id })),
-      ],
+      ] : [],
     });
     onClose();
   });
-  const count = sel.length + Object.keys(agents).length + pickedDefs.length;
+  const count = sel.length + (isOwner ? Object.keys(agents).length + pickedDefs.length : 0);
   const freeDefs = (defs ?? []).filter(d => !agentNames.has(d.name));
   return (
-    <Modal title="添加成员" sub={`「${g.name}」· AI 加入后第一次被 @ 时会读到最近的聊天记录`} onClose={onClose}>
+    <Modal title={isOwner ? '添加成员' : '邀请同事进群'} sub={isOwner
+      ? `「${g.name}」· AI 加入后第一次被 @ 时会读到最近的聊天记录`
+      : `「${g.name}」· 邀请同事加入后，每位成员可以从「我的 AI」拉入自己电脑上的 AI`} onClose={onClose}>
+      {isOwner && <>
       <div className="provider">AI 成员 · 自定义{onLibrary && <button className="link-btn" onClick={onLibrary}>管理 AI 成员库…</button>}</div>
       {defs === null ? <div className="muted small">读取中…</div> : !defs.length ? (
         <div className="muted small">还没有自定义 AI 成员。在 AI 成员库里新建（例如策划、后端开发、代码审查），给它们设定指令、模型和 effort。</div>
@@ -264,6 +271,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
         );
       })}
       {!catalog.loaded && <div className="muted small field-gap">正在检测本机的 Codex、Kiro、Antigravity……</div>}
+      </>}
       <div className="provider">同事</div>
       <div className="agent-grid">
         {candidates.map(u => (

@@ -180,6 +180,7 @@ export class AgentRunner {
       scope: info.scope, name: agent.name, description: info.description, access: info.access, avatar: info.avatar,
       instructions: info.instructions, skills: info.skills, model: model.id, effort: info.effort,
       ...(info.scope === 'personal' && userId ? { userId } : {}),
+      ...(prev.addedBy ? { addedBy: prev.addedBy } : {}),
     };
     if (model.runtime !== agent.runtime && agent.sessionId) {
       // Another program now runs this member: its old conversation cannot be
@@ -703,10 +704,17 @@ export class AgentRunner {
 
   // The tier a member works at: the group's, but never looser than the
   // ceiling the owner of a personal AI gave it (readonly < default < full < bypass).
+  // Hub-hosted def roles without myAgentId brought in by a non-owner are clamped
+  // to 'readonly' so they coordinate via group tools without running shell/file writes on the Hub.
   tierFor(groupId: string, memberId: string, groupTier = this.store.permission(groupId)): PermissionTier {
-    const myAgentId = this.store.getAgent(memberId).myAgentId;
-    const ceiling = myAgentId ? this.store.myAgentOf(myAgentId)?.ceiling : undefined;
-    return ceiling && TIER_ORDER.indexOf(ceiling) < TIER_ORDER.indexOf(groupTier) ? ceiling : groupTier;
+    const agent = this.store.getAgent(memberId);
+    const ceiling = agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.ceiling : undefined;
+    let tier = ceiling && TIER_ORDER.indexOf(ceiling) < TIER_ORDER.indexOf(groupTier) ? ceiling : groupTier;
+    if (!agent.myAgentId && !this.store.nodeOfMember(memberId)) {
+      const addedBy = agent.snapshot?.addedBy ?? (this.store.owner(groupId)?.id === memberId ? this.store.ownerBy(groupId) : null);
+      if (addedBy && !this.store.isOwnerUser(addedBy)) tier = 'readonly';
+    }
+    return tier;
   }
 
   // What the host needs from the group to settle a member's permission

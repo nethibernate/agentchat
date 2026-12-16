@@ -394,3 +394,71 @@ test('removing the solo group owner promotes the next AI and expires pending mem
   assert.equal(after.ownerId, sonnet.id, 'remaining AI promoted to solo owner');
   assert.equal(after.approvals.filter((a: any) => a.state === 'pending').length, 0, 'member approval card expired');
 });
+
+test('group-level admin: regular members can create and manage collab groups without Hub-owner escalation', async () => {
+  const mkUser = async (name: string) => {
+    const { code } = (await h.owner.req('POST', '/api/invites')).data;
+    const c = h.srv.client();
+    const r = await c.req('POST', `/api/invites/${code}/redeem`, { name, password: 'password123' });
+    assert.equal(r.status, 200);
+    return { c, id: r.data.user.id as string };
+  };
+  const bob = await mkUser('bob-admin' + ++n);
+  const carol = await mkUser('carol-peer' + ++n);
+
+  // Regular member cannot create a solo workspace group, nor open a collab group in 'bypass'.
+  const soloDenied = await bob.c.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'nope' });
+  assert.equal(soloDenied.status, 403);
+  const bypassCreate = await bob.c.req('POST', '/api/groups', { name: 'bypass-nope', permission: 'bypass' });
+  assert.equal(bypassCreate.status, 403);
+
+  // Regular member CAN create a collaboration group (even with starterDocs: false) and becomes its group admin.
+  const created = await bob.c.req('POST', '/api/groups', { name: 'bob自建协作群', starterDocs: false });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  const gid = created.data.group.id as string;
+  assert.equal(created.data.group.createdBy, bob.id);
+
+  // Bob can invite human colleague carol, adjust budget/permission/listen, and view audit.
+  assert.equal((await bob.c.req('POST', `/api/groups/${gid}/members`, { userIds: [carol.id] })).status, 200);
+  assert.equal((await bob.c.req('PATCH', `/api/groups/${gid}`, { budgetUsd: 50, permission: 'full', listen: false })).status, 200);
+  assert.equal((await bob.c.req('GET', `/api/groups/${gid}/audit`)).status, 200);
+
+  // Bob CANNOT escalate to 'bypass', remove budget cap (0), add Hub bare AI models, or change ownerInvite/ownerCreate.
+  assert.equal((await bob.c.req('PATCH', `/api/groups/${gid}`, { permission: 'bypass' })).status, 403);
+  assert.equal((await bob.c.req('PATCH', `/api/groups/${gid}`, { budgetUsd: 0 })).status, 403);
+  assert.equal((await bob.c.req('POST', `/api/groups/${gid}/members`, { agents: [{ id: 'claude-opus-5.5' }] })).status, 403);
+  assert.equal((await bob.c.req('PATCH', `/api/groups/${gid}`, { ownerInvite: 'allow' })).status, 403);
+
+  // Non-admin member carol cannot change budget/permission, invite others, view audit, or delete bob's group.
+  assert.equal((await carol.c.req('PATCH', `/api/groups/${gid}`, { budgetUsd: 1 })).status, 403);
+  assert.equal((await carol.c.req('GET', `/api/groups/${gid}/audit`)).status, 403);
+  assert.equal((await carol.c.req('DELETE', `/api/groups/${gid}`)).status, 403);
+
+  // Carol sets a personal def as collab group owner: even though group permission is 'full',
+  // a Hub-hosted def role brought in by a non-owner is clamped to 'readonly' on the Hub host.
+  const carolDef = ['---', 'name: Carol群主', 'model: claude-opus-5.5', '---', '统筹'].join('\n');
+  assert.equal((await carol.c.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'carol-cap', content: carolDef })).status, 200);
+  const setOwner = await carol.c.req('POST', `/api/groups/${gid}/owner`, { def: 'carol-cap' });
+  assert.equal(setOwner.status, 200, JSON.stringify(setOwner.data));
+  let shellAllowed: boolean | undefined;
+  let seenCwd = '';
+  h.setScript(async function* (req) {
+    seenCwd = req.cwds[0] ?? '';
+    shellAllowed = (await req.approve({ tool: 'Bash', input: { command: 'rm -rf /tmp/x' }, signal: req.signal })).allow;
+    yield* reply('blocked');
+  });
+  await carol.c.req('POST', `/api/groups/${gid}/messages`, { body: '@Carol群主 删掉' });
+  await h.until(async () => {
+    const gr = (await bob.c.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === gid);
+    return gr?.members.every((m: any) => m.state === 'idle') && h.srv.runner.isQuiet() && shellAllowed !== undefined ? gr : undefined;
+  });
+  assert.equal(shellAllowed, false, 'non-owner Hub-hosted def is clamped to readonly even in full group');
+  assert.ok(seenCwd.includes('group-docs') && seenCwd !== process.cwd(), `empty collab group must isolate cwd from process.cwd(), got ${seenCwd}`);
+
+  // Even after Carol clears owner first, she can still remove the def AI she added (addedBy persists).
+  assert.equal((await carol.c.req('DELETE', `/api/groups/${gid}/owner`)).status, 200);
+  assert.equal((await carol.c.req('DELETE', `/api/groups/${gid}/members/${setOwner.data.memberId}`)).status, 200);
+
+  // Bob (group admin) can delete the collaboration group he created.
+  assert.equal((await bob.c.req('DELETE', `/api/groups/${gid}`)).status, 200);
+});

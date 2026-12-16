@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { BranchOpResult, DefLibrary, Group, GroupBranch, Member, Message, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
-import { DEF_SCOPE_LABEL } from '@agentchat/shared';
+import { canManageGroup, DEF_SCOPE_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
 import { GoalSection, PhaseSection, memberStatus } from './Collab.tsx';
@@ -164,7 +164,8 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
   const collab = g.mode === 'collab';
   const owner = g.members.find(m => m.id === g.ownerId);
   const ownerSetter = g.ownerBy ? users.find(u => u.id === g.ownerBy)?.name ?? '一位成员' : '创建者';
-  const canClear = isOwner || g.ownerBy === me.id;
+  const canManage = canManageGroup(g, me);
+  const canClear = canManage || g.ownerBy === me.id;
   const ownerApi = (method: 'POST' | 'DELETE', body?: object) =>
     api<{ group: Group }>(method, `/api/groups/${g.id}/owner`, body)
       .then(r => actions.onEvent({ type: 'group.upserted', group: r.group }))
@@ -190,7 +191,7 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
         {g.members.map(m => {
           const st = memberStatus(m, g);
           const live = m.kind === 'agent' && m.state === 'busy' ? liveStep(working(messages, m.id), (g.approvals ?? []).find(a => a.memberId === m.id)) : null;
-          const canRemove = m.kind === 'agent' && m.state !== 'busy' && (isOwner || m.agentOwnerId === me.id);
+          const canRemove = m.kind === 'agent' && m.state !== 'busy' && (canManage || m.agentOwnerId === me.id || (g.ownerBy === me.id && m.id === g.ownerId) || m.def?.addedBy === me.id);
           return (
             <li key={m.id} className={`member ${m.kind}`}>
               <Avatar m={m} owner={m.id === g.ownerId} online={m.kind === 'human' ? !!m.userId && online.has(m.userId) : undefined} />

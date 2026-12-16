@@ -72,18 +72,20 @@ export function Chat({ groupId }: { groupId: string }) {
 
 // Budget for the whole group, and how much one AI turn may spend.
 function BudgetModal({ g, onClose }: { g: Group; onClose: () => void }) {
+  const isOwner = useStore(s => s.me!.role === 'owner');
   const [budget, setBudget] = useState(String(g.budgetUsd));
   const [turn, setTurn] = useState(String(g.turnBudgetUsd));
   const { busy, error, run } = useSubmit(async () => {
     const b = Number(budget), t = Number(turn);
     if (!(b >= 0)) throw new Error('群预算不能小于 0');
+    if (!isOwner && b === 0) throw new Error('只有创建者可以取消群预算上限，请填大于 0 的数字');
     if (!(t >= 0)) throw new Error('单轮上限不能小于 0');
     await api('PATCH', `/api/groups/${g.id}`, { ...(b !== g.budgetUsd ? { budgetUsd: b } : {}), ...(t !== g.turnBudgetUsd ? { turnBudgetUsd: t } : {}) });
     onClose();
   });
   return (
-    <Modal title="预算" sub={`「${g.name}」已花费 $${g.spentUsd.toFixed(2)}。花完群预算后 AI 暂停，提高后发一条消息即可继续。填 0 表示不设上限。`} onClose={onClose}>
-      <div className="field"><label>群预算（美元，0 = 不限）</label>
+    <Modal title="预算" sub={`「${g.name}」已花费 $${g.spentUsd.toFixed(2)}。花完群预算后 AI 暂停，提高后发一条消息即可继续。${isOwner ? '填 0 表示不设上限。' : ''}`} onClose={onClose}>
+      <div className="field"><label>群预算（美元{isOwner ? '，0 = 不限' : ''}）</label>
         <input value={budget} inputMode="decimal" onChange={e => setBudget(e.target.value)} autoFocus /></div>
       <div className="field"><label>单轮上限（美元，0 = 不限，只受群预算限制）</label>
         <input value={turn} inputMode="decimal" onChange={e => setTurn(e.target.value)} />

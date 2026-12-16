@@ -167,8 +167,8 @@ const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender:
 
   const meta = (
     <>
-      {m.meta.costUsd !== undefined && (m.meta.costUsd > 0 || !m.meta.usageText) && <span className="cost" title="本轮花费">${m.meta.costUsd.toFixed(3)}</span>}
-      {m.meta.usageText && <span className="cost" title="本轮用量（这个运行方式不按美元计费）">{m.meta.usageText}</span>}
+      {m.meta.costUsd !== undefined && (m.meta.costUsd > 0 || !m.meta.usageText) && <span className="cost" title={m.meta.usageText ? '按参考单价估算的本轮花费（计入预算）' : '本轮花费'}>${m.meta.costUsd.toFixed(3)}</span>}
+      {m.meta.usageText && <span className="cost" title="本轮用量">{m.meta.usageText}</span>}
       {m.meta.durationMs !== undefined && <span className="cost">{Math.round(m.meta.durationMs / 1000)}s</span>}
     </>
   );

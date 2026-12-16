@@ -10,6 +10,7 @@ import { insideAny, isAbsLike, isTildePath } from './commands.ts';
 import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitResult, PrepareRequest, PreparedTurn, RunSpec } from './host.ts';
 import type { GroupToolServer } from './mcp-http.ts';
 import { larkCli, runLarkCommand } from './lark.ts';
+import { ID_RULE } from './library.ts';
 import { decide } from './permissions.ts';
 import { AgentWorkspaces, type TurnDirs, type WorktreeRecords } from './workspace.ts';
 
@@ -55,13 +56,15 @@ export class LocalHost implements AgentHost {
     // other runtimes get a list in the prompt and read SKILL.md themselves.
     const skillRoot = skills.length && (kind === 'claude-code' || kind === 'codex') ? this.skillRoot(skills) : undefined;
     dirs.readRoots = [...skills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
-    if (req.docs?.length) {
-      const m = this.mirrorDocs(group.id, req.docs);
+    if (req.docs?.length || !dirs.cwds.length) {
+      const m = this.mirrorDocs(group.id, req.docs ?? []);
       dirs.readRoots.push(m.dir);
       dirs.docsDir = m.dir;
       if (!dirs.cwds.includes(m.dir)) dirs.cwds.push(m.dir);
-      dirs.lines.push(`${m.dir}（本群共享资料的只读副本，${req.docs.length} 份，每轮开始时更新。要改资料用 write_doc，直接改这里的文件不会生效）`);
-      if (m.failed.length) dirs.warnings.push(`这些资料没能写到本机副本里（文件名在这台电脑上不可用），请用 read_doc 读：${m.failed.join('、')}`);
+      if (req.docs?.length) {
+        dirs.lines.push(`${m.dir}（本群共享资料的只读副本，${req.docs.length} 份，每轮开始时更新。要改资料用 write_doc，直接改这里的文件不会生效）`);
+        if (m.failed.length) dirs.warnings.push(`这些资料没能写到本机副本里（文件名在这台电脑上不可用），请用 read_doc 读：${m.failed.join('、')}`);
+      }
     }
     const approve = (r: ApprovalRequest) => this.permit(req, dirs, r);
     const mcp = this.opts.mcp;
@@ -164,7 +167,9 @@ export class LocalHost implements AgentHost {
   }
 
   removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
-    try { rmSync(join(this.dataDir, 'group-docs', groupId), { recursive: true, force: true }); } catch { /* in use: harmless leftovers */ }
+    if (safeSegment(groupId)) {
+      try { rmSync(join(this.dataDir, 'group-docs', groupId), { recursive: true, force: true }); } catch { /* in use: harmless leftovers */ }
+    }
     return this.workspaces.removeAll(groupId, trees);
   }
 
@@ -199,6 +204,7 @@ export class LocalHost implements AgentHost {
   // on write (no '..', no absolute paths); a name this computer cannot hold
   // (e.g. CON on Windows) is skipped and reported.
   private mirrorDocs(groupId: string, docs: GroupDoc[]): { dir: string; failed: string[] } {
+    if (!safeSegment(groupId)) throw new Error('群组标识无效');
     const dir = join(this.dataDir, 'group-docs', groupId);
     mkdirSync(dir, { recursive: true });
     const failed: string[] = [];
@@ -233,6 +239,7 @@ export class LocalHost implements AgentHost {
     mkdirSync(join(root, '.claude-plugin'), { recursive: true });
     mkdirSync(join(root, 'skills'), { recursive: true });
     for (const s of skills) {
+      if (!safeSegment(s.name)) continue;
       const link = join(root, 'skills', s.name);
       if (existsSync(link)) continue;
       try { symlinkSync(s.dir, link, 'junction'); } catch { cpSync(s.dir, link, { recursive: true }); }
@@ -243,3 +250,5 @@ export class LocalHost implements AgentHost {
     return root;
   }
 }
+
+const safeSegment = (v: string) => ID_RULE.test(v) && v !== '.' && v !== '..' && !v.includes('/') && !v.includes('\\');

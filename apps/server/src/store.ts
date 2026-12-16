@@ -60,6 +60,7 @@ export interface DefSnapshot {
   model: string;       // catalog id
   effort: string;
   userId?: string;     // scope 'personal': whose role it is, so later turns read the same file
+  addedBy?: string;    // user who brought this def-based member into the group
 }
 
 const snapshotOf = (r: Row): DefSnapshot | null => {
@@ -79,7 +80,7 @@ const toMember = (r: Row): Member => {
     runtime: (r.runtime as Member['runtime']) ?? null,
     effort: (r.effort as string | null) ?? null,
     state: (r.state as Member['state']) ?? 'idle',
-    def: snap ? { id: String(r.def_id), scope: snap.scope, modelId: snap.model, description: snap.description, access: snap.access, avatar: snap.avatar } : null,
+    def: snap ? { id: String(r.def_id), scope: snap.scope, modelId: snap.model, description: snap.description, access: snap.access, avatar: snap.avatar, ...(snap.addedBy ? { addedBy: snap.addedBy } : {}) } : null,
     context: r.context ? (JSON.parse(String(r.context)) as ContextUse) : null,
     duty: String(r.duty ?? ''),
     // The definition's own avatar wins; otherwise the face it was given on joining.
@@ -462,7 +463,7 @@ export class Store {
   // Viewer-independent snapshot of a group; Hub computes this once per
   // broadcast and only attaches each online viewer's own unread count.
   getGroupBase(id: string): Omit<Group, 'unread'> {
-    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, owner_by, budget_usd, spent_usd, unlisted_spent_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, phase, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
+    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, owner_by, created_by, budget_usd, spent_usd, unlisted_spent_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, phase, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
     if (!r) throw new HttpError(404, '群聊不存在');
     const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
     const members = this.members(id);
@@ -472,6 +473,7 @@ export class Store {
       name: String(r.name), goal: String(r.goal ?? ''), phase: Number(r.phase ?? 0), decisions: this.decisions(id),
       state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
       ownerId: (r.owner_member_id as string | null) ?? null, ownerBy: (r.owner_by as string | null) ?? null,
+      createdBy: (r.created_by as string | null) ?? null,
       members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id), docs: this.listDocs(id),
       permission: (r.permission as PermissionTier) ?? 'default', rules: this.listRules(id),
       budgetUsd: Number(r.budget_usd), spentUsd: Number(r.spent_usd ?? 0) + Number(r.unlisted_spent_usd ?? 0), turnBudgetUsd: Number(r.turn_budget_usd), rounds: Number(r.agent_rounds),
@@ -563,11 +565,16 @@ export class Store {
     return !!this.db.prepare(`SELECT 1 FROM users WHERE id = ? AND role = 'owner'`).get(userId);
   }
 
-  // People who created the app and belong to this group: they approve and accept.
+  groupCreatedBy(groupId: string): string | null {
+    const r = this.db.prepare('SELECT created_by FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    return (r?.created_by as string | null) ?? null;
+  }
+
+  // People who administer this group (instance owners, or the group's creator).
   creatorMembers(groupId: string): Member[] {
     return (this.db.prepare(
       `SELECT ${MEMBER_COLS.split(', ').map(c => 'm.' + c).join(', ')} FROM members m JOIN users u ON u.id = m.user_id
-       WHERE m.group_id = ? AND u.role = 'owner'`,
+       WHERE m.group_id = ? AND (u.role = 'owner' OR u.id = (SELECT created_by FROM groups WHERE id = m.group_id))`,
     ).all(groupId) as Row[]).map(toMember);
   }
 
@@ -869,8 +876,8 @@ export class Store {
     if (input.workspaceId) this.getWorkspace(input.workspaceId);
     const id = randomUUID();
     tx(this.db, () => {
-      this.db.prepare('INSERT INTO groups (id, workspace_id, name, permission, mode, feature_branch, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(id, input.workspaceId, input.name, input.permission ?? 'default', mode, input.featureBranch?.trim() ?? '', Date.now());
+      this.db.prepare('INSERT INTO groups (id, workspace_id, name, permission, mode, feature_branch, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, input.workspaceId, input.name, input.permission ?? 'default', mode, input.featureBranch?.trim() ?? '', creator.id, Date.now());
       const m = this.insertHuman(id, creator);
       this.systemMessage(id, m, `${creator.name} 创建了群聊`);
     });

@@ -2,6 +2,7 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { ACTIVITY_EVERY_MS, epochMs, GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type CompactRequest, type CompactResult, type TurnRequest } from './adapter.ts';
 import { agentEnv, secretNames } from './env.ts';
+import { costOf, priceFor } from './model-meta.ts';
 import { EventQueue, RpcError, StdioRpc } from './rpc.ts';
 
 // Codex CLI through `codex app-server` (JSON-RPC over stdio, one process per
@@ -184,15 +185,18 @@ class CodexTurn {
     const durationMs = Date.now() - this.t0;
     if (this.context) this.out.push({ type: 'context', ...this.context });
     const usageText = this.usageText();
-    if (req.signal.aborted || turn.status === 'interrupted') {
+    const costUsd = this.estimatedCost();
+    if (req.signal.aborted || (turn.status === 'interrupted' && !this.budgetHit)) {
       this.out.push({ type: 'error', message: '已被停止' });
+    } else if (this.budgetHit) {
+      this.out.push({ type: 'result', text: '本轮花费达到上限，已停止', isError: true, costUsd, durationMs, budgetExceeded: true, ...(usageText ? { usageText } : {}) });
     } else if (turn.status === 'completed') {
-      this.out.push({ type: 'result', text: this.finalText, isError: false, costUsd: 0, durationMs, ...(usageText ? { usageText } : {}) });
+      this.out.push({ type: 'result', text: this.finalText, isError: false, costUsd, durationMs, ...(usageText ? { usageText } : {}) });
     } else {
       const why = turn.error?.message || this.lastError || `Codex 回合结束：${turn.status}`;
       const limited = this.usageLimited || (turn.error as { codexErrorInfo?: unknown } | null | undefined)?.codexErrorInfo === 'usageLimitExceeded';
       this.out.push({
-        type: 'result', text: why.slice(0, 500), isError: true, costUsd: 0, durationMs, ...(usageText ? { usageText } : {}),
+        type: 'result', text: why.slice(0, 500), isError: true, costUsd, durationMs, ...(usageText ? { usageText } : {}),
         ...(limited ? { usageLimit: this.resetsAt ? { resetsAt: this.resetsAt } : {} } : {}),
       });
     }
@@ -224,11 +228,26 @@ class CodexTurn {
     this.out.push({ type: 'activity' });
   }
 
-  private usageText(): string {
-    if (!this.usageFirst || !this.usageTotal) return '';
+  private budgetHit = false;
+
+  private turnUsage(): { input: number; cached: number; output: number } | null {
+    if (!this.usageFirst || !this.usageTotal) return null;
     const base = this.usageFirst.total, first = this.usageFirst.last, now = this.usageTotal;
-    const d = (k: keyof Usage) => now[k] - base[k] + first[k];
-    return `${kTokens(d('inputTokens'))} 输入${d('cachedInputTokens') ? `（缓存 ${kTokens(d('cachedInputTokens'))}）` : ''} · ${kTokens(d('outputTokens'))} 输出 tokens`;
+    const d = (k: keyof Usage) => Math.max(0, now[k] - base[k] + first[k]);
+    return { input: d('inputTokens'), cached: d('cachedInputTokens'), output: d('outputTokens') };
+  }
+
+  private estimatedCost(): number {
+    const u = this.turnUsage();
+    const p = u ? priceFor(this.req.model) : undefined;
+    if (!u || !p) return 0;
+    return costOf(p, { input: Math.max(0, u.input - u.cached), cached: u.cached, output: u.output });
+  }
+
+  private usageText(): string {
+    const u = this.turnUsage();
+    if (!u) return '';
+    return `${kTokens(u.input)} 输入${u.cached ? `（缓存 ${kTokens(u.cached)}）` : ''} · ${kTokens(u.output)} 输出 tokens`;
   }
 
   // ---- what Codex reports ----
@@ -254,6 +273,10 @@ class CodexTurn {
         this.usageTotal = p.tokenUsage.total;
         // How full the context is: the last request's input against the model's window.
         if (p.tokenUsage.modelContextWindow) this.context = { used: p.tokenUsage.last.inputTokens + p.tokenUsage.last.outputTokens, window: p.tokenUsage.modelContextWindow };
+        if (!this.budgetHit && Number.isFinite(this.req.budgetUsd) && this.req.budgetUsd > 0 && this.estimatedCost() >= this.req.budgetUsd) {
+          this.budgetHit = true;
+          this.interrupt();
+        }
         break;
       case 'error':
         if (!p.willRetry) {

@@ -177,3 +177,59 @@ test('saveStreaming strips costUsd and finishMessage credits spent_usd accuratel
   s.addUnlistedSpend('g', 0.08);
   assert.ok(Math.abs(s.groupSpent('g') - 0.5) < 1e-9);
 });
+
+test('SpaceMonitor aggregates badges across spaces and suppresses duplicate notifications on space switch', async () => {
+  const { SpaceMonitor } = await import('../../desktop/src/space-monitor.ts');
+  let active = 'http://local';
+  const badges: number[] = [];
+  const popped: string[] = [];
+  const responses: Record<string, { status: number; body: any }> = {
+    'http://local': { status: 200, body: { unread: 1, notifications: [{ id: 10, groupId: 'g-local', title: 'L1', body: 'b', read: false }] } },
+    'http://hub': { status: 200, body: { unread: 2, notifications: [{ id: 5, groupId: 'g-hub', title: 'H1', body: 'b', read: false }] } },
+  };
+  const mon = new SpaceMonitor({
+    spaces: () => [
+      { origin: 'http://local', label: '本机', key: null },
+      { origin: 'http://hub', label: 'Hub', key: 'http://hub' },
+    ],
+    activeOrigin: () => active,
+    onBadge: total => badges.push(total),
+    onNotify: (sp, n) => popped.push(`${sp.label}:${n.id}`),
+    fetch: async url => {
+      const origin = new URL(url).origin;
+      const r = responses[origin]!;
+      return new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  // Live active space reports 1 unread; first background poll seeds Hub (2 unread, no popup flood).
+  mon.setLiveUnread('http://local', 1);
+  await mon.poll();
+  assert.equal(mon.totalUnread(), 3);
+  assert.deepEqual(popped, [], 'first poll seeds without firing OS notifications');
+
+  // New background notification on Hub pops once and updates aggregate badge to 4.
+  responses['http://hub'] = { status: 200, body: { unread: 3, notifications: [{ id: 5, groupId: 'g-hub', title: 'H1', body: 'b', read: false }, { id: 6, groupId: 'g-hub', title: 'H2', body: 'b', read: false }] } };
+  await mon.poll();
+  assert.equal(mon.totalUnread(), 4);
+  assert.deepEqual(popped, ['Hub:6']);
+
+  // Switching away from http://local to http://hub: even if local got a newer foreground item (#11),
+  // onSwitch marks local as seeding so a concurrent poll does not re-pop #11.
+  responses['http://local'] = { status: 200, body: { unread: 2, notifications: [{ id: 11, groupId: 'g-local', title: 'L2', body: 'b', read: false }] } };
+  active = 'http://hub';
+  mon.onSwitch('http://local');
+  await mon.poll();
+  assert.deepEqual(popped, ['Hub:6'], 'foreground items seen before switching do not re-pop');
+
+  // Subsequent brand-new item on backgrounded local DOES pop.
+  responses['http://local'] = { status: 200, body: { unread: 3, notifications: [{ id: 12, groupId: 'g-local', title: 'L3', body: 'b', read: false }] } };
+  await mon.poll();
+  assert.deepEqual(popped, ['Hub:6', '本机:12']);
+
+  // Signed-out background space (401) zeroes its unread count.
+  responses['http://local'] = { status: 401, body: { error: 'unauthorized' } };
+  await mon.poll();
+  assert.equal(mon.unreadOf('http://local'), 0);
+  mon.stop();
+});

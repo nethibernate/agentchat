@@ -25,11 +25,11 @@ export function App() {
         }
       }
       const { needsSetup } = await api<{ needsSetup: boolean }>('GET', '/api/setup');
-      if (needsSetup) return setMode({ kind: 'setup' });
+      if (needsSetup) { actions.setMe(null); return setMode({ kind: 'setup' }); }
       try {
         actions.setMe((await api<{ user: User }>('GET', '/api/me')).user);
       } catch (e) {
-        if (e instanceof ApiError && e.status === 401) setMode({ kind: 'login' });
+        if (e instanceof ApiError && e.status === 401) { actions.setMe(null); setMode({ kind: 'login' }); }
         else throw e;
       }
     })();

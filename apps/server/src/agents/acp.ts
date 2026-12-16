@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type ApprovalRequest, type TurnRequest } from './adapter.ts';
 import { agentEnv } from './env.ts';
 import { textToolGuide } from './group-tools.ts';
+import { costOf, creditCostUsd, priceFor } from './model-meta.ts';
 import { EventQueue, RpcError, StdioRpc } from './rpc.ts';
 
 // Agents that speak the Agent Client Protocol over stdio (Kiro CLI and
@@ -106,6 +107,7 @@ class AcpTurn {
   private lastSegment = '';
   private inText = false;
   private credits = 0;
+  private budgetHit = false;
   private contextPct: number | null = null;  // Kiro reports how full the context is, in percent
   private mcpBlocked = false;
   private t0 = Date.now();
@@ -183,14 +185,19 @@ class AcpTurn {
       : u?.inputTokens || u?.outputTokens
         ? `${kTokens((u.inputTokens ?? 0) + (u.cachedReadTokens ?? 0))} 输入${u.cachedReadTokens ? `（缓存 ${kTokens(u.cachedReadTokens)}）` : ''} · ${kTokens(u.outputTokens ?? 0)} 输出 tokens`
         : '';
+    const p = priceFor(req.model);
+    const costUsd = this.credits ? creditCostUsd(this.credits)
+      : p && u ? costOf(p, { input: u.inputTokens ?? 0, cached: u.cachedReadTokens ?? 0, output: u.outputTokens ?? 0 }) : 0;
     const body = this.segment.trim() ? this.segment : this.lastSegment;
-    if (res.stopReason === 'cancelled' || req.signal.aborted) {
+    if (req.signal.aborted || (res.stopReason === 'cancelled' && !this.budgetHit)) {
       this.out.push({ type: 'error', message: '已被停止' });
+    } else if (this.budgetHit) {
+      this.out.push({ type: 'result', text: '本轮花费达到上限，已停止', isError: true, costUsd, durationMs, budgetExceeded: true, ...(usageText ? { usageText } : {}) });
     } else if (res.stopReason === 'refusal') {
-      this.out.push({ type: 'result', text: `${this.cfg.label} 拒绝了这个请求`, isError: true, costUsd: 0, durationMs, ...(usageText ? { usageText } : {}) });
+      this.out.push({ type: 'result', text: `${this.cfg.label} 拒绝了这个请求`, isError: true, costUsd, durationMs, ...(usageText ? { usageText } : {}) });
     } else {
       const note = res.stopReason === 'end_turn' ? '' : `（${res.stopReason === 'max_tokens' ? '回复达到长度上限' : '达到单轮请求上限'}）`;
-      this.out.push({ type: 'result', text: body + (note && body ? `\n\n${note}` : note), isError: false, costUsd: 0, durationMs, ...(usageText ? { usageText } : {}) });
+      this.out.push({ type: 'result', text: body + (note && body ? `\n\n${note}` : note), isError: false, costUsd, durationMs, ...(usageText ? { usageText } : {}) });
     }
   }
 
@@ -216,6 +223,10 @@ class AcpTurn {
 
   failure(err: unknown): AgentEvent {
     if (this.req.signal.aborted) return { type: 'error', message: '已被停止' };
+    if (this.budgetHit) {
+      const usageText = this.credits ? `${this.credits.toFixed(this.credits < 1 ? 3 : 2)} credits` : '';
+      return { type: 'result', text: '本轮花费达到上限，已停止', isError: true, costUsd: creditCostUsd(this.credits), durationMs: Date.now() - this.t0, budgetExceeded: true, ...(usageText ? { usageText } : {}) };
+    }
     let message = errText(err);
     if (/ENOENT|not recognized|找不到/.test(message + this.rpc.stderrTail(200))) message = `找不到 ${this.cfg.command} 命令，请先安装 ${this.cfg.label} 并登录`;
     return { type: 'error', message: message.slice(0, 500) };
@@ -229,12 +240,19 @@ class AcpTurn {
 
   // ---- what the agent reports ----
 
+  private checkCreditBudget(): void {
+    if (!this.budgetHit && Number.isFinite(this.req.budgetUsd) && this.req.budgetUsd > 0 && creditCostUsd(this.credits) >= this.req.budgetUsd) {
+      this.budgetHit = true;
+      this.onAbort();
+    }
+  }
+
   private onNotification(method: string, p: any): void {
     if (method === '_kiro.dev/mcp/governance_disabled') { this.mcpBlocked = true; return; }
     if (method === '_kiro.dev/metadata') {
       const mu = Array.isArray(p?.meteringUsage) ? p.meteringUsage as { value?: number; unit?: string }[] : [];
       const c = mu.filter(x => /credit/i.test(String(x.unit ?? ''))).reduce((s, x) => s + (Number(x.value) || 0), 0);
-      if (c) this.credits = c;
+      if (c) { this.credits = c; this.checkCreditBudget(); }
       if (typeof p?.contextUsagePercentage === 'number' && !this.loading) this.contextPct = p.contextUsagePercentage;
       return;
     }
@@ -260,7 +278,10 @@ class AcpTurn {
         this.onTool(u as ToolCall);
         return;
       case 'usage_update':
-        if (u.cost?.currency && /credit/i.test(u.cost.currency) && Number(u.cost.amount)) this.credits = Number(u.cost.amount);
+        if (u.cost?.currency && /credit/i.test(u.cost.currency) && Number(u.cost.amount)) {
+          this.credits = Number(u.cost.amount);
+          this.checkCreditBudget();
+        }
         return;
     }
   }

@@ -104,11 +104,19 @@ const TOAST_MS = 8000;
 
 export const actions = {
   setMe: (me: User | null) => {
-    set({ me, myTheme: me?.theme ?? null, ...(me?.colorMode ? { colorMode: me.colorMode } : {}) });
-    if (me?.colorMode) rememberMode(me.colorMode);
-    set({ drafts: me ? loadDrafts() : {} });
+    if (!me) {
+      pendingOpenGroup = null;
+      set({
+        me: null, myTheme: null, drafts: {}, workspaces: [], groups: [], users: [], nodes: [],
+        messages: {}, hasMore: {}, loadingOlder: {}, notifications: [], unreadNotes: 0,
+        activeWs: null, activeGroup: null, side: null, inbox: false, tabs: [],
+      });
+      return;
+    }
+    set({ me, myTheme: me.theme ?? null, ...(me.colorMode ? { colorMode: me.colorMode } : {}), drafts: loadDrafts() });
+    if (me.colorMode) rememberMode(me.colorMode);
     // Logging in answers with the account only; ask which look it picked.
-    if (me && me.theme === undefined) {
+    if (me.theme === undefined) {
       api<{ picked: ThemeChoice | null; colorMode: ColorMode }>('GET', '/api/me/theme').then(r => { set({ myTheme: r.picked, colorMode: r.colorMode }); rememberMode(r.colorMode); }).catch(() => {});
     }
   },
@@ -188,7 +196,11 @@ export const actions = {
     const messages = keepId && state.messages[keepId] ? { [keepId]: state.messages[keepId]! } : {};
     const hasMore = keepId && state.hasMore[keepId] !== undefined ? { [keepId]: state.hasMore[keepId]! } : {};
     set({ workspaces: w.workspaces, groups: g.groups, users: u.users, activeWs, messages, hasMore, loadingOlder: {}, notifications: n.notifications, unreadNotes: n.unread });
-    if (keepId) await actions.syncGroup(keepId);
+    const targetOpen = pendingOpenGroup;
+    pendingOpenGroup = null;
+    if (targetOpen && g.groups.some(x => x.id === targetOpen)) {
+      await actions.openGroup(targetOpen);
+    } else if (keepId) await actions.syncGroup(keepId);
     else if (state.activeGroup) set({ activeGroup: null });
     if (!state.catalog.loaded) void actions.loadCatalog();
   },
@@ -376,12 +388,19 @@ export const actions = {
   },
 };
 
+// If a desktop notification switches spaces and asks to open a group before
+// loadAll() finishes populating state.groups, hold the id until loadAll() completes.
+let pendingOpenGroup: string | null = null;
+
 // The desktop app: the taskbar dot counts unread notifications (they are the
 // ones meant for me), and a clicked system notification opens its group.
 if (desktop) {
   let shown = -1;
   listeners.add(() => { if (state.unreadNotes !== shown) desktop!.setBadge(shown = state.unreadNotes); });
-  desktop.onOpen(id => void actions.openGroup(id));
+  desktop.onOpen(id => {
+    if (state.groups.some(g => g.id === id)) { pendingOpenGroup = null; void actions.openGroup(id); }
+    else pendingOpenGroup = id;
+  });
 }
 
 const watching = (groupId: string) => state.activeGroup === groupId && document.visibilityState === 'visible';

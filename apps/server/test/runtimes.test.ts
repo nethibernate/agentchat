@@ -423,3 +423,79 @@ test('API model: run_command forwards cwd and blockedPath to approve()', async (
     server.close();
   }
 });
+
+test('multi-dimensional cost estimation and per-turn budget gate on Codex, ACP and API adapters', async () => {
+  const { creditCostUsd, priceFor } = await import('../src/agents/model-meta.ts');
+  assert.equal(priceFor('gpt-5.2')?.inputPerM, 2.5, 'reference price for GPT-5/Codex');
+  assert.equal(priceFor('gemini-2.5-pro')?.inputPerM, 1.25, 'gemini-pro must not be shadowed by mini');
+  assert.equal(priceFor('gemini-2.5-flash')?.inputPerM, 0.3, 'gemini-flash must not be shadowed by mini');
+  assert.equal(priceFor('gpt-4o-mini')?.inputPerM, 0.4, 'gpt-4o-mini matches mini tier');
+  assert.equal(priceFor('minimax-m1'), undefined, 'minimax must not falsely match mini');
+  assert.equal(priceFor('claude-sonnet-4.5')?.inputPerM, 3, 'reference price for Claude Sonnet');
+  assert.equal(creditCostUsd(10), 0.2);
+
+  // Codex estimates USD from tokens and reports costUsd > 0 for known model families.
+  const codexEvs = await collect(codex().run(turnReq({ model: 'gpt-5-codex', budgetUsd: 10 })));
+  const codexRes = resultOf(codexEvs)!;
+  assert.ok(codexRes.costUsd > 0, `expected Codex estimated costUsd > 0, got ${codexRes.costUsd}`);
+
+  // ACP Kiro converts credits to estimated USD for budget accounting.
+  const kiroEvs = await collect(acp().run(turnReq({ runtime: 'acp:fake', model: 'm-x', toolsUrl: 'http://127.0.0.1:1/mcp/t' })));
+  const kiroRes = resultOf(kiroEvs)!;
+  assert.ok(Math.abs(kiroRes.costUsd - 0.001) < 1e-9, `expected 0.05 credits = $0.001, got ${kiroRes.costUsd}`);
+
+  // API adapter uses configured custom price, emits isError:true + budgetExceeded:true when
+  // stopped mid-tool-loop, and does NOT persist dangling tool_calls into the session file.
+  let calls = 0;
+  let finalReplyMode = false;
+  const sse = (chunks: unknown[]) => chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n';
+  const server: Server = createServer((_rq, rs) => {
+    calls++;
+    rs.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (finalReplyMode) {
+      rs.end(sse([
+        { choices: [{ delta: { content: 'done cleanly' } }] },
+        { choices: [], usage: { prompt_tokens: 100_000, completion_tokens: 50_000 } },
+      ]));
+      return;
+    }
+    rs.end(sse([
+      { choices: [{ delta: { content: `step ${calls}` } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: `c${calls}`, type: 'function', function: { name: 'list_files', arguments: '{}' } }] } }] },
+      { choices: [], usage: { prompt_tokens: 100_000, completion_tokens: 50_000 } },
+    ]));
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as AddressInfo).port;
+  process.env.AGENTCHAT_BUDGET_KEY = 'k';
+  try {
+    const sessions = mkdtempSync(join(tmpdir(), 'agentchat-api-budget-'));
+    const api = new ApiAdapter({
+      apiConfig: () => ({
+        name: 'priced', baseUrl: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'AGENTCHAT_BUDGET_KEY', model: 'custom-m',
+        price: { inputPerM: 2, cachedPerM: 0.5, outputPerM: 10 }, // 100k in ($0.20) + 50k out ($0.50) = $0.70/step
+      }),
+    }, sessions);
+    const evs = await collect(api.run(turnReq({ runtime: 'api:priced', model: 'custom-m', budgetUsd: 0.5 })));
+    const sid = (evs[0] as any).id as string;
+    const r = resultOf(evs)!;
+    assert.equal(calls, 1, 'stopped after first step exceeded budgetUsd');
+    assert.equal(r.isError, true, 'truncated turn must be isError:true so half-baked edits are not auto-merged');
+    assert.equal(r.budgetExceeded, true);
+    assert.ok(Math.abs(r.costUsd - 0.7) < 1e-9, `expected $0.70, got ${r.costUsd}`);
+    // Persisted session must not contain unmatched tool_calls (which would cause HTTP 400 on resume).
+    const savedMsgs = JSON.parse(readFileSync(join(sessions, `${sid}.json`), 'utf8')) as any[];
+    assert.equal(savedMsgs.some(m => Array.isArray(m.tool_calls) && m.tool_calls.length > 0), false, 'no dangling tool_calls persisted');
+
+    // A normal completion without tool_calls that happens to exceed budgetUsd finishes cleanly (not flagged error).
+    finalReplyMode = true;
+    const evs2 = await collect(api.run(turnReq({ runtime: 'api:priced', model: 'custom-m', budgetUsd: 0.5, resumeId: sid })));
+    const r2 = resultOf(evs2)!;
+    assert.equal(r2.isError, false);
+    assert.equal(r2.budgetExceeded, undefined);
+    assert.equal(r2.text, 'done cleanly');
+  } finally {
+    delete process.env.AGENTCHAT_BUDGET_KEY;
+    server.close();
+  }
+});

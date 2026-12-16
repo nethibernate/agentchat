@@ -89,10 +89,10 @@ export function Shell() {
           )}
           <NotificationBell />
         </header>
-        {isOwner && (ws || collab) && <button className="new-group" onClick={() => actions.openModal('group')}><Icon name="plus" />{collab ? '新建协作群' : '新建群聊'}</button>}
+        {(collab || (isOwner && ws)) && <button className="new-group" onClick={() => actions.openModal('group')}><Icon name="plus" />{collab ? '新建协作群' : '新建群聊'}</button>}
         {(ws || collab) && <GroupList groups={wsGroups} />}
         {(ws || collab) && !wsGroups.length && <div className="empty-note">{collab
-          ? isOwner ? '还没有协作群，点上面「新建协作群」开始' : '还没有协作群。等创建者把你拉进来，先在「我的 AI」里准备好你的 AI'
+          ? '还没有协作群，点上面「新建协作群」开始，或等同事拉你加入'
           : `还没有群聊${isOwner ? '，点上面「新建群聊」开始' : ''}`}</div>}
         <ListResizer width={listW} onChange={setListW} />
       </aside>

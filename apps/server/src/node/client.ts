@@ -5,7 +5,7 @@ import type { BranchOp, Group, GroupDoc, Member, PermissionTier, Runtime, SkillI
 import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter.ts';
 import { ModelCatalog } from '../agents/catalog.ts';
 import type { BranchQuery, DiffQuery, PermitHooks, PreparedTurn, RunSpec, SkillBundle, TurnDirSpec } from '../agents/host.ts';
-import { mirrorSkillBundle } from '../agents/library.ts';
+import { ID_RULE, mirrorSkillBundle } from '../agents/library.ts';
 import { safeBranch } from '../git/worktree.ts';
 import { LocalHost } from '../agents/local-host.ts';
 import type { GroupToolServer } from '../agents/mcp-http.ts';
@@ -134,6 +134,21 @@ export class NodeAgent {
     }
   }
 
+  private safeId(v: unknown): v is string {
+    return typeof v === 'string' && ID_RULE.test(v) && v !== '.' && v !== '..' && !v.includes('/') && !v.includes('\\');
+  }
+
+  private checkTrees(trees: WorktreeInfo[] | undefined): WorktreeInfo[] {
+    const list = Array.isArray(trees) ? trees : [];
+    for (const t of list) {
+      this.allowed(t.repo);
+      if (!insideAny(t.path, [this.opts.worktreeRoot])) {
+        throw new Error(`工作副本路径不在本机 worktree 目录内：${t.path}`);
+      }
+    }
+    return list;
+  }
+
   private live(p: { turnId?: unknown }): Live {
     const l = typeof p.turnId === 'string' ? this.turns.get(p.turnId) : undefined;
     if (!l) throw new Error('没有这一轮');
@@ -164,6 +179,7 @@ export class NodeAgent {
         skills: SkillInfo[]; skillBundles?: SkillBundle[]; trees: SavedWorktree[]; docs?: GroupDoc[];
       }) => {
         if (this.turns.has(p.turnId)) throw new Error('这一轮已经开始了');
+        if (!this.safeId(p.group?.id)) throw new Error('群组标识无效');
         for (const d of p.dirs ?? []) this.allowed(d.path);
         this.records.seed(p.group.id, p.trees ?? []);
         const turnId = p.turnId;
@@ -194,6 +210,7 @@ export class NodeAgent {
         const requestedSkills = Array.isArray(p.skills) ? p.skills.slice(0, 32) : [];
         const skills: SkillInfo[] = [];
         for (const s of requestedSkills) {
+          if (!this.safeId(s?.name)) continue;
           if (typeof s?.dir === 'string' && insideAny(s.dir, allowedDirs) && existsSync(s.dir)) { skills.push(s); continue; }
           const bundle = bundles.get(s.name);
           const mirrored = bundle ? mirrorSkillBundle(cacheRoot, s.name, bundle.files) : null;
@@ -203,6 +220,10 @@ export class NodeAgent {
           group: p.group, me: p.me, workspace: null, dirs: p.dirs, runtime: p.runtime, readOnly: !!p.readOnly, skills, permits,
           docs: Array.isArray(p.docs) ? p.docs : [],
         });
+        if (peer.closed) {
+          turn.release();
+          throw new Error('连接已断开');
+        }
         this.turns.set(turnId, { turn, abort: new AbortController(), memberId: p.me.id, running: false, released: false });
         const missing = requestedSkills.length - skills.length;
         return { ...turn.dirs, skills, warnings: [...turn.dirs.warnings, ...(missing ? [`${missing} 个技能的文件夹不在这台电脑上，这一轮没有加载`] : [])] };
@@ -245,6 +266,7 @@ export class NodeAgent {
         if (!l.running) releaseOnce(l);
       })
       .handle('compact', async (p: { memberId: string; runtime: Runtime; model: string; sessionId: string; cwd: string }) => {
+        if (p.cwd) this.allowed(p.cwd);
         const abort = new AbortController();
         this.compacts.set(p.memberId, abort);
         try {
@@ -256,9 +278,15 @@ export class NodeAgent {
         }
       })
       .handle('compact.abort', (p: { memberId: string }) => { this.compacts.get(p.memberId)?.abort(); })
-      .handle('group.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => this.host.removeGroup(p.groupId, p.trees ?? []))
-      .handle('trees.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => this.host.removeTrees(p.groupId, p.trees ?? []))
-      .handle('trees.measure', (p: { trees: WorktreeInfo[] }) => this.host.measure(p.trees ?? []))
+      .handle('group.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => {
+        if (!this.safeId(p.groupId)) throw new Error('群组标识无效');
+        return this.host.removeGroup(p.groupId, this.checkTrees(p.trees));
+      })
+      .handle('trees.remove', (p: { groupId: string; trees: WorktreeInfo[] }) => {
+        if (!this.safeId(p.groupId)) throw new Error('群组标识无效');
+        return this.host.removeTrees(p.groupId, this.checkTrees(p.trees));
+      })
+      .handle('trees.measure', (p: { trees: WorktreeInfo[] }) => this.host.measure(this.checkTrees(p.trees)))
       // The person's main checkout: only folders this computer allowed, and only real branch names.
       .handle('branches.state', (p: { list: BranchQuery[] }) => {
         const list = branchQueries.parse(p.list ?? []);

@@ -272,6 +272,7 @@ export interface MemberDef {
   description: string;
   access: Access;
   avatar: string;
+  addedBy?: string;           // user who brought this def-based member into the group
 }
 
 export interface AgentDefInfo {
@@ -389,6 +390,7 @@ export interface Group {
   state: GroupState;
   ownerId: string | null; // the agent member acting as group owner
   ownerBy: string | null; // collab groups: the user who set the owner (they may remove it; its approvals go to them)
+  createdBy?: string | null; // user id who created this group (group admin for collab groups)
   members: Member[];
   tasks: Task[];
   worktrees: WorktreeInfo[];
@@ -623,6 +625,10 @@ export type ServerEvent =
   | { type: 'group.deleted'; groupId: string };
 
 export const NAME_RULE = /^[^\s@]{1,32}$/;
+
+// Instance owners manage every group; collaboration group creators manage the groups they created.
+export const canManageGroup = (g: Pick<Group, 'mode' | 'createdBy'>, me: Pick<User, 'id' | 'role'>): boolean =>
+  me.role === 'owner' || (g.mode === 'collab' && !!g.createdBy && g.createdBy === me.id);
 
 // `@all` / `@所有人` addresses everyone in the group, so nobody may be named that.
 export const ALL_NAMES = ['all', '所有人'];

@@ -648,7 +648,8 @@ test('non-creator def-based collab group owner does not inherit Hub creator grou
   assert.deepEqual((await h.group(g.id)).rules, ['git push']);
   assert.equal((await h.owner.req('DELETE', `/api/groups/${g.id}/owner`)).status, 200);
 
-  // Now bob sets a def-based group owner (no myAgentId; approvals go to bob via owner_by).
+  // Now bob sets a def-based group owner (no myAgentId; runs on Hub host):
+  // it must neither inherit Hub creator's `git push` rule nor execute non-readonly commands on the Hub.
   const bobPersonal = ['---', 'name: Bob群主', 'model: claude-opus-5.5', '---', '统筹'].join('\n');
   assert.equal((await bob.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'bob-cap', content: bobPersonal })).status, 200);
   assert.equal((await bob.req('POST', `/api/groups/${g.id}/owner`, { def: 'bob-cap' })).status, 200);
@@ -659,11 +660,8 @@ test('non-creator def-based collab group owner does not inherit Hub creator grou
     yield* reply('done');
   });
   await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@Bob群主 推一下' });
-  const bobAp = await h.until(async () => (await h.group(g.id)).approvals.find((a: any) => a.state === 'pending'));
-  assert.deepEqual(bobAp.approvers, [bobId], 'approval goes to bob, not auto-allowed by Hub creator rule');
-  assert.equal((await bob.req('POST', `/api/approvals/${bobAp.id}`, { allow: false })).status, 200);
   await h.idle(g.id);
-  assert.equal(allowed, false);
+  assert.equal(allowed, false, 'non-owner Hub def is clamped to readonly and ignores Hub group_rules');
 });
 
 test('NodeAgent refuses skills[].dir outside allowedDirs and releases writer lock on abrupt disconnect', async () => {
@@ -744,8 +742,45 @@ test('NodeAgent refuses skills[].dir outside allowedDirs and releases writer loc
     assert.equal(prep2.lines.some((l: string) => l.includes('只读')), false, 'writer lock was released on disconnect');
   } finally {
     hub2.notify('turn.release', { turnId: 't-sec-2' });
-    hub2.close();
   }
+
+  // 3. Invalid group.id is refused; invalid skill name inside allowedDirs is skipped on fast path.
+  await assert.rejects(() => hub2.request('turn.prepare', {
+    turnId: 't-bad-gid',
+    group: { ...g, id: '../escape' },
+    me: fakeMemberA,
+    dirs: [{ path: allowedDir, isGitRepo: false, mode: 'follow', base: '', branch: '' }],
+    runtime: 'claude-code',
+    readOnly: false,
+    skills: [],
+    trees: [],
+    docs: [],
+  }), /群组标识无效/);
+
+  const badSkDir = join(allowedDir, 'ok-folder');
+  mkdirSync(badSkDir, { recursive: true });
+  const prep3 = await hub2.request<any>('turn.prepare', {
+    turnId: 't-bad-skname',
+    group: g,
+    me: fakeMemberA,
+    dirs: [{ path: allowedDir, isGitRepo: false, mode: 'follow', base: '', branch: '' }],
+    runtime: 'claude-code',
+    readOnly: false,
+    skills: [{ name: '../evil-link', scope: 'global', dir: badSkDir, description: 'bad', shadowedBy: null }],
+    trees: [],
+    docs: [],
+  });
+  assert.deepEqual(prep3.skills, [], 'invalid skill name rejected even inside allowedDirs');
+  hub2.notify('turn.release', { turnId: 't-bad-skname' });
+
+  // 4. compact & trees.* enforce allowedDirs and worktreeRoot bounds.
+  await assert.rejects(() => hub2.request('compact', {
+    memberId: 'm1', runtime: 'claude-code', model: 'claude-opus-5.5', sessionId: 's1', cwd: secretDir,
+  }), /没有允许使用/);
+  await assert.rejects(() => hub2.request('trees.measure', {
+    trees: [{ memberId: 'm1', repo: allowedDir, path: secretDir, branch: 'b', mergeTarget: 'main', state: 'clean', note: '', lastMergeSha: null, lastMergeAt: null, lastMergeFiles: 0 }],
+  }), /worktree 目录内/);
+  hub2.close();
 });
 
 test('two different nodes may both follow the same directory path in different groups', async () => {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { PERMISSION_TIERS, type AuditEntry, type Group, type OwnerPolicy, type PermissionTier } from '@agentchat/shared';
+import { canManageGroup, PERMISSION_TIERS, type AuditEntry, type Group, type OwnerPolicy, type PermissionTier } from '@agentchat/shared';
 import type { ListenModelState } from './Models.tsx';
 import { api } from './api.ts';
 import { useStore } from './store.ts';
@@ -24,7 +24,8 @@ function PolicySelect({ value, disabled, onChange }: { value: OwnerPolicy; disab
 export function PermissionModal({ groupId, onClose }: { groupId: string; onClose: () => void }) {
   const g = useStore(s => s.groups.find(x => x.id === groupId))!;
   const me = useStore(s => s.me)!;
-  const canEdit = me.role === 'owner';
+  const isOwner = me.role === 'owner';
+  const canEdit = canManageGroup(g, me);
   const [entries, setEntries] = useState<AuditEntry[] | null>(null);
   const [error, setError] = useState('');
   const [listenModel, setListenModel] = useState<ListenModelState | null>(null);
@@ -60,28 +61,33 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
     <div className="modal-mask" onMouseDown={e => e.target === e.currentTarget && onClose()}>
       <div className="modal wide">
         <h3>群权限</h3>
-        <div className="sub">「{g.name}」· {canEdit ? '只有你（创建者）可以修改，立即生效' : '只有创建者可以修改'}</div>
-        {TIERS.map(t => (
-          <label key={t} className={`perm-opt ${g.permission === t ? 'on' : ''} ${canEdit ? '' : 'disabled'}`} onClick={() => setTier(t)}>
-            <input type="radio" checked={g.permission === t} readOnly disabled={!canEdit} />
-            <div><b>{PERMISSION_TIERS[t].label}</b><small>{PERMISSION_TIERS[t].desc}</small></div>
-          </label>
-        ))}
+        <div className="sub">「{g.name}」· {canEdit ? '你可以修改本群权限，立即生效' : '只有群管理员或创建者可以修改'}</div>
+        {TIERS.map(t => {
+          const allowed = canEdit && (t !== 'bypass' || isOwner);
+          return (
+            <label key={t} className={`perm-opt ${g.permission === t ? 'on' : ''} ${allowed ? '' : 'disabled'}`}
+              title={t === 'bypass' && !isOwner ? '只有创建者可以开启「全部放行」' : undefined}
+              onClick={() => allowed && setTier(t)}>
+              <input type="radio" checked={g.permission === t} readOnly disabled={!allowed} />
+              <div><b>{PERMISSION_TIERS[t].label}</b><small>{PERMISSION_TIERS[t].desc}</small></div>
+            </label>
+          );
+        })}
         <div className="perm-warn">危险操作：删除文件、git push / 强制推送、改写 git 历史、安装依赖、联网下载、系统级命令。不认识的命令在「默认」下也会询问。「全部放行」下所有操作都不再询问，只在信任这些 AI 和任务时使用。</div>
 
         <h4 className="modal-h">始终允许 <small>在审批卡片上点「本群始终允许」添加</small></h4>
         {g.rules.length
           ? <div className="rules">{g.rules.map(r => (
-              <span key={r} className="rule">{r}{canEdit && <button title="取消" aria-label={`取消「${r}」`} onClick={() => removeRule(r)}><Icon name="x" /></button>}</span>
+              <span key={r} className="rule">{r}{isOwner && <button title="取消" aria-label={`取消「${r}」`} onClick={() => removeRule(r)}><Icon name="x" /></button>}</span>
             ))}</div>
           : <div className="muted small">暂无</div>}
 
         <h4 className="modal-h">群主 <small>{owner ? `${owner.name} 不用问人就能做的事` : '还没有群主'}</small></h4>
         <div className="owner-pol">
           <span>拉入已有 AI 成员</span>
-          <div><PolicySelect value={g.ownerInvite} disabled={!canEdit} onChange={v => patch({ ownerInvite: v })} /> <small>从 AI 成员库里挑合适的拉进群</small></div>
+          <div><PolicySelect value={g.ownerInvite} disabled={!isOwner} onChange={v => patch({ ownerInvite: v })} /> <small>从 AI 成员库里挑合适的拉进群</small></div>
           <span>创建新的 AI 成员</span>
-          <div><PolicySelect value={g.ownerCreate} disabled={!canEdit} onChange={v => patch({ ownerCreate: v })} /> <small>没有合适的成员时自己写一个（只在本群，可以保存）</small></div>
+          <div><PolicySelect value={g.ownerCreate} disabled={!isOwner} onChange={v => patch({ ownerCreate: v })} /> <small>没有合适的成员时自己写一个（只在本群，可以保存）</small></div>
           <span>旁听人类对话</span>
           <label className="owner-use">
             <button className={`switch ${g.listen ? 'on' : ''}`} disabled={!canEdit} onClick={() => patch({ listen: !g.listen })}><i /></button>

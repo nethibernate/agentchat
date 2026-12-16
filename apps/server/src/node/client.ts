@@ -1,13 +1,15 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import type { BranchOp, Group, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
+import type { BranchOp, Group, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter.ts';
 import { ModelCatalog } from '../agents/catalog.ts';
-import type { BranchQuery, PermitHooks, PreparedTurn, RunSpec, TurnDirSpec } from '../agents/host.ts';
+import type { BranchQuery, DiffQuery, PermitHooks, PreparedTurn, RunSpec, SkillBundle, TurnDirSpec } from '../agents/host.ts';
+import { mirrorSkillBundle } from '../agents/library.ts';
 import { safeBranch } from '../git/worktree.ts';
 import { LocalHost } from '../agents/local-host.ts';
 import type { GroupToolServer } from '../agents/mcp-http.ts';
+import { clampTier } from '../agents/permissions.ts';
 import type { SavedWorktree, WorktreeRecords, WorktreeSave } from '../agents/workspace.ts';
 import { insideAny } from '../agents/commands.ts';
 import { checkDir } from '../store.ts';
@@ -25,6 +27,10 @@ export interface NodeOptions {
   // The folders this computer's owner let AIs use (kept in node.json). The
   // node checks every turn against it: the Hub cannot point it elsewhere.
   allowedDirs: () => string[];
+  // Local permission ceiling enforced on this computer (default 'full'):
+  // a compromised Hub cannot escalate past this tier, and outside-allowedDirs
+  // access is always denied regardless of tier.
+  ceiling?: () => PermissionTier;
   mcp?: GroupToolServer;       // group tools for ACP agents, served on this computer
   catalog?: ModelCatalog;      // tests pass one with fake detection
 }
@@ -60,7 +66,13 @@ class NodeRecords implements WorktreeRecords {
   }
 }
 
-interface Live { turn: PreparedTurn; abort: AbortController; memberId: string }
+interface Live { turn: PreparedTurn; abort: AbortController; memberId: string; running: boolean; released: boolean }
+
+function releaseOnce(l: Live): void {
+  if (l.released) return;
+  l.released = true;
+  l.turn.release();
+}
 
 const branchName = z.string().max(200).refine(safeBranch, '分支名不对');
 const branchQueries = z.array(z.object({ memberId: z.string(), repo: z.string().min(1), branch: branchName, base: z.string().max(200) })).max(100);
@@ -68,6 +80,15 @@ const branchOpSchema = z.union([
   z.object({ op: z.literal('checkout'), to: branchName }),
   z.object({ op: z.literal('merge'), into: branchName }),
 ]);
+const shaSchema = z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/, '提交哈希不对');
+const diffQuerySchema = z.object({
+  memberId: z.string().min(1),
+  repo: z.string().min(1).max(4096),
+  base: shaSchema,
+  tip: shaSchema,
+  path: z.string().min(1).max(4096),
+  maxChars: z.number().int().min(1).max(1_000_000),
+});
 
 export class NodeAgent {
   private host: LocalHost;
@@ -79,7 +100,7 @@ export class NodeAgent {
 
   constructor(private opts: NodeOptions) {
     this.records = new NodeRecords(save => this.peer?.notify('worktree.save', { save }));
-    this.host = new LocalHost(this.records, opts.adapters, opts.dataDir, { worktreeRoot: opts.worktreeRoot, mcp: opts.mcp });
+    this.host = new LocalHost(this.records, opts.adapters, opts.dataDir, { worktreeRoot: opts.worktreeRoot, mcp: opts.mcp, restrictOutside: true });
   }
 
   kinds(): string[] {
@@ -90,7 +111,12 @@ export class NodeAgent {
   async attach(peer: Peer, name?: string): Promise<{ nodeId: string; name: string; user: string }> {
     this.peer = peer;
     peer.onClose(() => {
-      for (const l of this.turns.values()) l.abort.abort();
+      for (const l of this.turns.values()) {
+        l.abort.abort();
+        // If turn.run is not active, release now; otherwise turn.run's finally
+        // releases once the aborted stream exits so worktree/MCP locks never leak.
+        if (!l.running) releaseOnce(l);
+      }
       for (const a of this.compacts.values()) a.abort();
       this.turns.clear();
       this.compacts.clear();
@@ -134,7 +160,8 @@ export class NodeAgent {
         return d;
       }))
       .handle('turn.prepare', async (p: {
-        turnId: string; group: Group; me: Member; dirs: TurnDirSpec[]; runtime: Runtime; readOnly: boolean; skills: SkillInfo[]; trees: SavedWorktree[]; docs?: GroupDoc[];
+        turnId: string; group: Group; me: Member; dirs: TurnDirSpec[]; runtime: Runtime; readOnly: boolean;
+        skills: SkillInfo[]; skillBundles?: SkillBundle[]; trees: SavedWorktree[]; docs?: GroupDoc[];
       }) => {
         if (this.turns.has(p.turnId)) throw new Error('这一轮已经开始了');
         for (const d of p.dirs ?? []) this.allowed(d.path);
@@ -142,7 +169,11 @@ export class NodeAgent {
         const turnId = p.turnId;
         let ask = 0;
         const permits: PermitHooks = {
-          policy: () => peer.request('turn.policy', { turnId }),
+          policy: async () => {
+            const p = await peer.request<{ tier: PermissionTier; rules: string[] }>('turn.policy', { turnId });
+            const localCeiling = this.opts.ceiling?.() ?? 'full';
+            return { tier: clampTier(p.tier, localCeiling), rules: Array.isArray(p.rules) ? p.rules : [] };
+          },
           audit: entry => peer.request('turn.audit', { turnId, entry }),
           ask: (req, detail, reason, kind, rule, auditId) => {
             const askId = String(++ask);
@@ -154,20 +185,39 @@ export class NodeAgent {
               .finally(() => req.signal.removeEventListener('abort', onAbort));
           },
         };
-        // Skills live in folders on the Hub's computer; use those this computer has too.
-        const skills = (p.skills ?? []).filter(s => existsSync(s.dir));
+        // Skills: only trust a local Hub path when it sits inside this node's
+        // allowedDirs (otherwise a compromised Hub could sneak ~/.ssh into readRoots).
+        // Everything else is mirrored safely into this node's skill-cache.
+        const allowedDirs = this.opts.allowedDirs();
+        const bundles = new Map((p.skillBundles ?? []).map(b => [b.name, b]));
+        const cacheRoot = join(this.opts.dataDir, 'skill-cache');
+        const requestedSkills = Array.isArray(p.skills) ? p.skills.slice(0, 32) : [];
+        const skills: SkillInfo[] = [];
+        for (const s of requestedSkills) {
+          if (typeof s?.dir === 'string' && insideAny(s.dir, allowedDirs) && existsSync(s.dir)) { skills.push(s); continue; }
+          const bundle = bundles.get(s.name);
+          const mirrored = bundle ? mirrorSkillBundle(cacheRoot, s.name, bundle.files) : null;
+          if (mirrored) skills.push({ ...s, dir: mirrored });
+        }
         const turn = await this.host.prepare({
           group: p.group, me: p.me, workspace: null, dirs: p.dirs, runtime: p.runtime, readOnly: !!p.readOnly, skills, permits,
           docs: Array.isArray(p.docs) ? p.docs : [],
         });
-        this.turns.set(turnId, { turn, abort: new AbortController(), memberId: p.me.id });
-        const missing = (p.skills ?? []).length - skills.length;
-        return { ...turn.dirs, warnings: [...turn.dirs.warnings, ...(missing ? [`${missing} 个技能的文件夹不在这台电脑上，这一轮没有加载`] : [])] };
+        this.turns.set(turnId, { turn, abort: new AbortController(), memberId: p.me.id, running: false, released: false });
+        const missing = requestedSkills.length - skills.length;
+        return { ...turn.dirs, skills, warnings: [...turn.dirs.warnings, ...(missing ? [`${missing} 个技能的文件夹不在这台电脑上，这一轮没有加载`] : [])] };
       })
       .handle('turn.approve', (p: { turnId: string; req: Omit<ApprovalRequest, 'signal'> }) =>
         this.live(p).turn.approve({ ...p.req, signal: this.live(p).abort.signal }))
+      .handle('turn.lark', (p: { turnId: string; args: string[] }) => {
+        const l = this.live(p);
+        if (!l.turn.runLark) throw new Error('这台电脑上没有 lark-cli');
+        const args = z.array(z.string().max(4000)).min(1).max(80).parse(p.args);
+        return l.turn.runLark(args, l.abort.signal);
+      })
       .handle('turn.run', async (p: { turnId: string; spec: Omit<RunSpec, 'signal' | 'tools'>; tools: ToolSpec[] }) => {
         const l = this.live(p);
+        l.running = true;
         const tools: GroupTool[] = (p.tools ?? []).map(t => ({
           name: t.name, description: t.description,
           shape: (z.fromJSONSchema(t.schema as Parameters<typeof z.fromJSONSchema>[0]) as z.ZodObject).shape,
@@ -179,6 +229,9 @@ export class NodeAgent {
           }
         } catch (e) {
           peer.notify('turn.event', { turnId: p.turnId, event: { type: 'error', message: String((e as Error).message) } });
+        } finally {
+          l.running = false;
+          if (!this.turns.has(p.turnId)) releaseOnce(l);
         }
         return null;
       })
@@ -188,8 +241,8 @@ export class NodeAgent {
       .handle('turn.release', (p: { turnId: string }) => {
         const l = this.turns.get(p.turnId);
         if (!l) return;
-        l.turn.release();
         this.turns.delete(p.turnId);
+        if (!l.running) releaseOnce(l);
       })
       .handle('compact', async (p: { memberId: string; runtime: Runtime; model: string; sessionId: string; cwd: string }) => {
         const abort = new AbortController();
@@ -217,6 +270,11 @@ export class NodeAgent {
         this.allowed(q.repo);
         const op = branchOpSchema.parse(p.op);
         return this.host.branchOp(q, op, String(p.by ?? '').slice(0, 64), String(p.message ?? '').slice(0, 2000));
+      })
+      .handle('diff.get', (p: DiffQuery) => {
+        const q = diffQuerySchema.parse(p);
+        this.allowed(q.repo);
+        return this.host.fileDiff(q);
       });
   }
 }

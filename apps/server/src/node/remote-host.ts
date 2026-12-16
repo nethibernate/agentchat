@@ -3,10 +3,11 @@ import { z } from 'zod';
 import type { BranchOp, BranchOpResult, Catalog, GroupBranch, Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
 import { runtimeKind } from '../agents/catalog.ts';
-import type { AgentHost, BranchQuery, CompactSpec, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, TurnDirInfo } from '../agents/host.ts';
+import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, SkillBundle, TurnDirInfo } from '../agents/host.ts';
+import { packSkill } from '../agents/library.ts';
 import type { TreeOutcome, WorktreeSave } from '../agents/workspace.ts';
-import type { Store } from '../store.ts';
-import { Peer } from './peer.ts';
+import { HttpError, type Store } from '../store.ts';
+import { Peer, PeerError } from './peer.ts';
 
 // The Hub's side of people's computers. A connected node is a Peer; turns of
 // an AI that runs there are forwarded to it, and the node calls back for the
@@ -182,10 +183,17 @@ export class RemoteHost implements AgentHost {
     const peer = c.peer;
     let dirs: TurnDirInfo;
     try {
+      const skillBundles: SkillBundle[] = [];
+      for (const s of req.skills) {
+        const files = packSkill(s.dir);
+        if (files) skillBundles.push({ name: s.name, files });
+      }
       dirs = await peer.request<TurnDirInfo>('turn.prepare', {
         turnId, group: req.group, me: req.me, dirs: req.dirs, runtime: req.runtime, readOnly: req.readOnly, docs: req.docs ?? [],
-        // The skills' folders are on the Hub; a node uses only those it has too.
+        // Send both Hub paths (fast hit on same machine) and packed bundles
+        // so remote computers mirror skills into their local cache.
         skills: req.skills,
+        skillBundles,
         trees: this.store.listWorktrees(req.group.id).filter(w => w.memberId === req.me.id)
           .map(w => this.store.getWorktree(w.memberId, w.repo)!),
       });
@@ -197,6 +205,7 @@ export class RemoteHost implements AgentHost {
     return {
       dirs,
       approve: r => peer.request('turn.approve', { turnId, req: { tool: r.tool, input: r.input, blockedPath: r.blockedPath } }),
+      runLark: dirs.lark ? (args, _signal) => peer.request<string>('turn.lark', { turnId, args }) : undefined,
       run: async function* (this: void, spec: RunSpec) {
         turn.tools = spec.tools;
         const onAbort = () => peer.notify('turn.abort', { turnId });
@@ -305,6 +314,23 @@ export class RemoteHost implements AgentHost {
     if (!c) return { ok: false, note: `${(id && this.store.nodeById(id)?.name) || '那台电脑'}不在线` };
     return c.peer.request<BranchOpResult>('branches.op', { q, op, by, message }).catch(e => ({ ok: false, note: String((e as Error).message) }));
   }
+
+  async fileDiff(q: DiffQuery): Promise<{ diff: string; truncated: boolean } | null> {
+    const id = this.store.nodeOfMember(q.memberId);
+    const c = id ? this.nodes.get(id) : undefined;
+    if (!c) throw new HttpError(409, `${(id && this.store.nodeById(id)?.name) || '那台电脑'}现在不在线，暂时无法查看具体代码改动`);
+    try {
+      return await c.peer.request<{ diff: string; truncated: boolean } | null>('diff.get', q);
+    } catch (e) {
+      if (e instanceof PeerError) {
+        if (/没有允许使用/.test(e.message)) throw new HttpError(403, e.message);
+        if (/不支持的请求/.test(e.message)) throw new HttpError(501, '对方电脑的 AgentChat 版本较旧，暂不支持远程查看代码改动，请升级后重试');
+        if (/连接已断开/.test(e.message)) throw new HttpError(409, `${c.name}已断开连接，暂时无法查看具体代码改动`);
+        throw new HttpError(502, `无法从「${c.name}」读取代码改动：${e.message}`);
+      }
+      throw e;
+    }
+  }
 }
 
 // Each member to where it runs: this computer, or its owner's.
@@ -347,6 +373,7 @@ export class RoutingHost implements AgentHost {
   }
 
   branchOp(q: BranchQuery, op: BranchOp, by: string, message: string) { return (this.store.nodeOfMember(q.memberId) ? this.remote : this.local).branchOp(q, op, by, message); }
+  fileDiff(q: DiffQuery) { return (this.store.nodeOfMember(q.memberId) ? this.remote : this.local).fileDiff(q); }
 }
 
 // An async queue: push from callbacks, read with for await.

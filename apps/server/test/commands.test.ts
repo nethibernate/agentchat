@@ -86,3 +86,32 @@ test('control flow around commands: only the commands inside count', () => {
   assert.equal(level('node math.test.js; echo "EXIT=$?"; git -C . diff HEAD~1 --stat; git -C . show --stat HEAD'), 'safe');
   assert.equal(level('git -C . push'), 'danger');
 });
+
+test('security hardening: awk/perl, outside reads, parent traversal, and git -c/-C are caught', () => {
+  // awk and perl can invoke arbitrary commands and must never be classified as read.
+  assert.equal(level(`awk 'BEGIN { system("rm -rf /") }'`), 'unknown');
+  assert.equal(level(`perl -e 'system("whoami")'`), 'unknown');
+  // Reading files outside the workspace (absolute, ~/, or ../ traversal) is marked outside.
+  for (const c of [
+    'cat C:\\Users\\alice\\.ssh\\id_rsa',
+    'cat ~/.ssh/id_rsa',
+    'cat ../../.env',
+    'cat $HOME/.ssh/id_rsa',
+    'cat ${HOME}/.ssh/id_rsa',
+    'Get-Content $env:USERPROFILE\\.ssh\\id_rsa',
+    'type %USERPROFILE%\\.ssh\\id_rsa',
+    'Get-Content C:\\Windows\\win.ini',
+    'Get-Content -Path:C:\\Users\\alice\\.ssh\\id_rsa',
+    'grep -f/etc/passwd foo',
+    'git -C C:\\other\\repo status',
+    'git -C/etc status',
+    'git diff --output=C:\\Windows\\out.txt',
+  ]) {
+    const r = classifyCommand(c, ROOTS);
+    assert.equal(r.level, 'unknown', c);
+    assert.ok(r.parts.some(p => p.outside), `expected outside flag for: ${c}`);
+  }
+  // git -c overrides runtime config (e.g. core.pager / alias) and must ask.
+  assert.equal(level('git -c core.pager="rm -rf ." log'), 'unknown');
+  assert.deepEqual(rules('git -c core.pager=x status'), ['git -c']);
+});

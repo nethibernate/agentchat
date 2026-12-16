@@ -2,9 +2,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { homedir } from 'node:os';
 import { dirname, extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { strFromU8, unzipSync } from 'fflate';
+import { strFromU8 } from 'fflate';
 import { z } from 'zod';
 import { THEME_LAYOUT_VALUES, type ThemeChoice, type ThemeInfo, type ThemeManifest } from '@agentchat/shared';
+import { unzipBounded, ZipError } from './zip.ts';
 
 // Themes: folders with theme.json + theme.css (+ fonts and images). No code.
 //   builtin    apps/web/themes/<id>/          ship with AgentChat, read-only
@@ -19,6 +20,7 @@ export const BUILTIN_THEMES_DIR = process.env.AGENTCHAT_THEMES_DIR ?? fileURLToP
 
 export const THEME_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MAX_ZIP = 4 * 1024 * 1024;
+const MAX_UNZIPPED = 16 * 1024 * 1024;
 const MAX_FILES = 64;
 const MAX_CSS = 512 * 1024;
 const ALLOWED_EXT = new Set(['.json', '.css', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.woff2', '.woff', '.ttf', '.otf', '.md', '.txt']);
@@ -200,7 +202,11 @@ export class ThemeLibrary {
   inspectZip(bytes: Uint8Array): { manifest: ThemeManifest; files: Record<string, Uint8Array> } {
     if (bytes.length > MAX_ZIP) throw new ThemeError(`主题包太大（最多 ${MAX_ZIP / 1024 / 1024} MB）`);
     let entries: Record<string, Uint8Array>;
-    try { entries = unzipSync(bytes); } catch { throw new ThemeError('不是有效的 zip 文件'); }
+    try {
+      entries = unzipBounded(bytes, { maxEntries: MAX_FILES * 4, maxBytes: MAX_UNZIPPED, label: '主题' });
+    } catch (e) {
+      throw new ThemeError(e instanceof ZipError ? e.message : '不是有效的 zip 文件');
+    }
     const paths = Object.keys(entries).map(p => p.replace(/\\/g, '/')).filter(p => !p.endsWith('/') && !/(^|\/)(__MACOSX|\.DS_Store)/.test(p));
     // Everything inside one folder (how most people zip a folder): strip it.
     const tops = new Set(paths.map(p => p.split('/')[0]));

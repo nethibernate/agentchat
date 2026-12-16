@@ -195,3 +195,31 @@ test('themes say which color modes they have; the built-in ones have both', asyn
   assert.equal((await install(owner, { 'theme.json': JSON.stringify(manifest({ id: 'badmode', modes: ['sepia'] })), 'theme.css': '' })).status, 400);
   await owner.req('DELETE', '/api/themes/onlydark');
 });
+
+test('a zip bomb (small compressed size, huge uncompressed payload) is refused', async () => {
+  // 18 MB of zeroes compresses to ~18 KB but exceeds the 16 MB decompressed cap.
+  const bomb = new Uint8Array(18 * 1024 * 1024);
+  const bytes = zipSync({
+    'theme.json': strToU8(JSON.stringify(manifest({ id: 'bomb' }))),
+    'theme.css': strToU8(':root {}'),
+    'huge.txt': bomb,
+  });
+  assert.ok(bytes.length < 100 * 1024, 'compressed payload fits well under the 4 MB zip limit');
+  const r = await owner.req('POST', '/api/themes/install', { name: 'bomb.zip', data: Buffer.from(bytes).toString('base64') });
+  assert.equal(r.status, 400);
+  assert.match(r.data.error, /解压后太大/);
+
+  // Forged zip headers (uncompressedSize overwritten to 0) are still caught during streaming inflate.
+  const forged = new Uint8Array(bytes);
+  for (let i = 0; i + 30 < forged.length; i++) {
+    // Local file header PK\x03\x04 (uncompressed size at +22..+25) and Central Directory PK\x01\x02 (at +24..+27).
+    if (forged[i] === 0x50 && forged[i + 1] === 0x4b && forged[i + 2] === 0x03 && forged[i + 3] === 0x04) {
+      forged.fill(0, i + 22, i + 26);
+    } else if (forged[i] === 0x50 && forged[i + 1] === 0x4b && forged[i + 2] === 0x01 && forged[i + 3] === 0x02) {
+      forged.fill(0, i + 24, i + 28);
+    }
+  }
+  const r2 = await owner.req('POST', '/api/themes/install', { name: 'forged.zip', data: Buffer.from(forged).toString('base64') });
+  assert.equal(r2.status, 400);
+  assert.match(r2.data.error, /解压后太大/);
+});

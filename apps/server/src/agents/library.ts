@@ -1,6 +1,8 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import type { SkillFile } from './host.ts';
 import { fileURLToPath } from 'node:url';
 import { Document, isMap, parseDocument } from 'yaml';
 import {
@@ -337,4 +339,113 @@ export function fromClaudeSubagent(content: string, fallbackName: string): { con
     content: composeDef(null, { name, description: str(meta.description), models: [model], effort: '', skills: [], access, avatar: '' }, body),
     notes,
   };
+}
+
+// ---- packing & mirroring skills for remote nodes ----
+
+const SKILL_BUNDLE_MAX_BYTES = 2 * 1024 * 1024;
+const SKILL_BUNDLE_MAX_FILES = 100;
+const SKILL_SKIP_DIRS = new Set(['.git', 'node_modules']);
+
+// Pack a skill folder on the Hub into a bounded array of base64 files so a
+// remote node that does not share the Hub's filesystem can mirror it locally.
+export function packSkill(dir: string, maxBytes = SKILL_BUNDLE_MAX_BYTES, maxFiles = SKILL_BUNDLE_MAX_FILES): SkillFile[] | null {
+  if (!existsSync(dir)) return null;
+  const files: SkillFile[] = [];
+  let total = 0;
+  let exceeded = false;
+  const walk = (cur: string, rel: string) => {
+    if (exceeded) return;
+    let entries;
+    try { entries = readdirSync(cur, { withFileTypes: true }); } catch { return; }
+    for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (exceeded) return;
+      const full = join(cur, e.name);
+      let st;
+      try { st = lstatSync(full); } catch { continue; }
+      if (st.isSymbolicLink()) continue;
+      const nextRel = rel ? `${rel}/${e.name}` : e.name;
+      if (st.isDirectory()) {
+        if (SKILL_SKIP_DIRS.has(e.name)) continue;
+        walk(full, nextRel);
+      } else if (st.isFile()) {
+        if (files.length >= maxFiles || total + st.size > maxBytes) { exceeded = true; return; }
+        const buf = readFileSync(full);
+        if (total + buf.length > maxBytes) { exceeded = true; return; }
+        total += buf.length;
+        files.push({ path: nextRel, data: buf.toString('base64') });
+      }
+    }
+  };
+  walk(dir, '');
+  if (exceeded || !files.length) return null;
+  return files;
+}
+
+function safeSkillRelPath(raw: string): string | null {
+  if (!raw || raw.startsWith('/') || raw.startsWith('\\') || raw.includes('\0') || /^[A-Za-z]:/.test(raw)) return null;
+  const norm = raw.replace(/\\/g, '/');
+  const parts = norm.split('/');
+  if (parts.some(p => !p || p === '.' || p === '..' || p === '.git')) return null;
+  return parts.join('/');
+}
+
+// Mirror a packed skill bundle into a content-addressed cache folder on a node.
+// Validates paths and total size defensively against an untrusted Hub.
+export function mirrorSkillBundle(cacheRoot: string, name: string, files: SkillFile[]): string | null {
+  if (!ID_RULE.test(name) || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) return null;
+  if (!Array.isArray(files) || !files.length || files.length > SKILL_BUNDLE_MAX_FILES) return null;
+  const decoded: { rel: string; buf: Buffer }[] = [];
+  const seenLower = new Set<string>();
+  const maxB64 = Math.ceil(SKILL_BUNDLE_MAX_BYTES * 4 / 3) + 16;
+  let totalB64 = 0;
+  let total = 0;
+  const hash = createHash('sha256').update(name).update('\0');
+  const sorted = [...files].sort((a, b) => String(a.path).localeCompare(String(b.path)));
+  for (const f of sorted) {
+    if (typeof f?.path !== 'string' || typeof f?.data !== 'string') return null;
+    const rel = safeSkillRelPath(f.path);
+    if (!rel) return null;
+    const low = rel.toLowerCase();
+    if (low === '.ready' || seenLower.has(low)) return null;
+    seenLower.add(low);
+    // Bound raw base64 string size before decoding so oversized payloads cannot spike heap.
+    totalB64 += f.data.length;
+    if (f.data.length > maxB64 || totalB64 > maxB64 + SKILL_BUNDLE_MAX_FILES * 4) return null;
+    const buf = Buffer.from(f.data, 'base64');
+    total += buf.length;
+    if (total > SKILL_BUNDLE_MAX_BYTES) return null;
+    decoded.push({ rel, buf });
+    hash.update(rel).update('\0').update(buf).update('\0');
+  }
+  const digest = hash.digest('hex').slice(0, 16);
+  const target = resolve(cacheRoot, `${name}-${digest}`);
+  const rootAbs = resolve(cacheRoot);
+  if (!target.startsWith(rootAbs + '/') && !target.startsWith(rootAbs + '\\')) return null;
+  if (existsSync(join(target, '.ready'))) return target;
+
+  mkdirSync(rootAbs, { recursive: true });
+  const tmp = `${target}.tmp-${randomUUID().slice(0, 8)}`;
+  try {
+    mkdirSync(tmp, { recursive: true });
+    for (const { rel, buf } of decoded) {
+      const dest = join(tmp, ...rel.split('/'));
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, buf);
+    }
+    writeFileSync(join(tmp, '.ready'), '');
+    try {
+      renameSync(tmp, target);
+    } catch {
+      // Another turn on this node may have finished writing the exact same hash.
+      if (!existsSync(join(target, '.ready'))) {
+        cpSync(tmp, target, { recursive: true, force: true });
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+    return target;
+  } catch {
+    rmSync(tmp, { recursive: true, force: true });
+    return null;
+  }
 }

@@ -240,3 +240,50 @@ test('a group budget of $0 means no limit', async () => {
   assert.equal(h.fake.turns.at(-1)!.budgetUsd, Infinity, 'no cap at all');
   assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { budgetUsd: -1 })).status, 400);
 });
+
+test('hardening: awk/perl/git -c and outside shell reads are denied in readonly and ask outside in full', async () => {
+  const g = await h.newGroup(['claude-opus-5.5']);
+  await setTier(g.id, 'readonly');
+  const ro: R[] = [];
+  script = async function* (req) {
+    ro.push(await bash(req, `awk 'BEGIN { system("id") }'`));
+    ro.push(await bash(req, `perl -e 'print 1'`));
+    ro.push(await bash(req, 'cat C:\\Users\\x\\.ssh\\id_rsa'));
+    ro.push(await bash(req, 'cat ../../.env'));
+    ro.push(await bash(req, 'git -c core.pager=x status'));
+    yield* reply('ok');
+  };
+  await h.say(g.id, '只读检查');
+  await h.idle(g.id);
+  assert.ok(ro.every(r => !r.allow), JSON.stringify(ro));
+  assert.equal((await cards(g.id)).length, 0);
+
+  // Even in full tier, shell commands reading outside the workspace still ask as 'outside' with no always-allow rule.
+  await setTier(g.id, 'full');
+  let fullRes: R | undefined;
+  script = async function* (req) {
+    fullRes = await bash(req, 'cat C:\\Users\\x\\.ssh\\id_rsa');
+    yield* reply('ok');
+  };
+  await h.say(g.id, '完全授权读外部');
+  const card = await h.until(async () => (await cards(g.id)).find(m => m.meta.approval.state === 'pending'));
+  assert.equal(card.meta.approval.kind, 'outside');
+  assert.equal(card.meta.approval.rule, null);
+  await h.owner.req('POST', `/api/approvals/${card.meta.approval.id}`, { allow: false });
+  await h.idle(g.id);
+  assert.equal(fullRes?.allow, false);
+
+  // Relative parent escape (../../) and ~/ on file tools are also caught as outside!
+  let relRes: R | undefined;
+  script = async function* (req) {
+    relRes = await req.approve({ tool: 'Read', input: { file_path: '../../.ssh/id_rsa' }, signal: req.signal });
+    yield* reply('ok');
+  };
+  await h.say(g.id, '相对路径读外部');
+  const card2 = await h.until(async () => (await cards(g.id)).find(m => m.meta.approval.state === 'pending'));
+  assert.equal(card2.meta.approval.kind, 'outside');
+  assert.equal(card2.meta.approval.rule, null);
+  await h.owner.req('POST', `/api/approvals/${card2.meta.approval.id}`, { allow: false });
+  await h.idle(g.id);
+  assert.equal(relRes?.allow, false);
+});

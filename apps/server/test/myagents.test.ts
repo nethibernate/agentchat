@@ -290,3 +290,107 @@ test('the cap its owner set counts everything the AI spent in the group, not jus
   await h.idle(g.id);
   assert.equal(budgets.length, 3);
 });
+
+test('deleting a personal AI that is in a group soft-archives it, keeping owner, ceiling, shareDiff and budget intact', async () => {
+  const repoDir = repo();
+  const g = await collabGroup();
+  // Invite bob so bob owns the personal AI and alice is the Hub creator.
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const bobId = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-arch' + ++n, password: 'password123' })).data.user.id;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
+  // Set group permission to bypass, while bob's AI has ceiling 'readonly', shareDiff false, budget $0.015.
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { permission: 'bypass' })).status, 200);
+
+  const created = await bob.req('POST', '/api/my-agents', {
+    name: '归档测试AI', defId: 'client-dev', dirs: [repoDir], ceiling: 'readonly', shareDiff: false, groupBudgetUsd: 0.015,
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  const agentId = created.data.agent.id as string;
+  assert.equal((await bob.req('POST', `/api/groups/${g.id}/my-agents`, { agentId, dirs: [{ path: repoDir, mode: 'branch', branch: 'feature/arch' }] })).status, 200);
+
+  // Bob deletes the AI from "我的 AI": it disappears from the list, and bob can reuse the name.
+  const del = await bob.req('DELETE', `/api/my-agents/${agentId}`);
+  assert.equal(del.status, 200);
+  assert.equal(del.data.archived, true);
+  assert.equal((await bob.req('GET', '/api/my-agents')).data.agents.some((a: any) => a.id === agentId), false);
+  const reused = await bob.req('POST', '/api/my-agents', { name: '归档测试AI', defId: 'client-dev', dirs: [repoDir] });
+  assert.equal(reused.status, 200, 'archived AI frees its name for reuse');
+
+  // The existing instance in the group still keeps bob as owner and enforces readonly ceiling!
+  const grp = await h.group(g.id);
+  const member = grp.members.find((m: any) => m.name === '归档测试AI');
+  assert.equal(member.agentOwnerId, bobId, 'owner stays bob, not Hub creator');
+  let editAllowed: boolean | undefined;
+  script = async function* (req) {
+    editAllowed = (await req.approve({ tool: 'Edit', input: { file_path: join(req.cwds[0]!, 'x.ts') }, signal: req.signal })).allow;
+    yield* reply('readonly still holds');
+  };
+  await h.say(g.id, '@归档测试AI 改文件');
+  await h.idle(g.id);
+  assert.equal(editAllowed, false, 'readonly ceiling still enforced after delete');
+
+  // Bob can also cleanly remove the archived AI instance from the group (no orphan deadlock).
+  const rm = await bob.req('DELETE', `/api/groups/${g.id}/members/${member.id}`);
+  assert.equal(rm.status, 200, JSON.stringify(rm.data));
+  assert.equal((await h.group(g.id)).members.some((m: any) => m.id === member.id), false);
+});
+
+test('shareDiff=false keeps personal AI diffs private to its owner even on the Hub', async () => {
+  const repoDir = repo();
+  const g = await collabGroup();
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const bobId = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-diff' + ++n, password: 'password123' })).data.user.id;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
+
+  const created = await h.owner.req('POST', '/api/my-agents', { name: '私密AI', defId: 'client-dev', dirs: [repoDir], shareDiff: false });
+  assert.equal((await bringIn(g.id, created.data.agent.id, [{ path: repoDir, mode: 'branch', branch: 'feature/priv' }])).status, 200);
+  script = req => { write(req, 'secret.txt', 'top secret\n'); return reply('done'); };
+  await h.say(g.id, '@私密AI 写');
+  await h.idle(g.id);
+
+  const mergeMsg = (await h.messages(g.id)).find((m: any) => m.meta?.merge);
+  assert.ok(mergeMsg);
+  // Owner can view their own AI's diff; bob gets 403.
+  const own = await h.owner.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=secret.txt`);
+  assert.equal(own.status, 200, JSON.stringify(own.data));
+  assert.match(own.data.diff, /top secret/);
+  const other = await bob.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=secret.txt`);
+  assert.equal(other.status, 403);
+  assert.match(other.data.error, /没有开启/);
+
+  // Turning shareDiff on lets bob view it.
+  assert.equal((await h.owner.req('PUT', `/api/my-agents/${created.data.agent.id}`, {
+    name: '私密AI', defId: 'client-dev', dirs: [repoDir], shareDiff: true,
+  })).status, 200);
+  const shared = await bob.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=secret.txt`);
+  assert.equal(shared.status, 200, JSON.stringify(shared.data));
+  assert.match(shared.data.diff, /top secret/);
+});
+
+test('removing the solo group owner promotes the next AI and expires pending member approval cards', async () => {
+  const g = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5']);
+  const opus = g.member('claude-opus-5.5');
+  const sonnet = g.member('claude-sonnet-5.5');
+  assert.equal((await h.group(g.id)).ownerId, opus.id);
+
+  // Approve-mode invite creates a lingering kind:'member' approval card after opus finishes its turn.
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { ownerInvite: 'approve' })).status, 200);
+  h.setScript(async function* (req) {
+    const invite = req.tools.find(t => t.name === 'invite_member')!;
+    await invite.run({ member: 'client-dev', reason: '需要客户端' });
+    yield* reply('已申请拉入');
+  });
+  await h.say(g.id, '@claude-opus-5.5 拉个客户端');
+  await h.idle(g.id);
+  const pendingBefore = (await h.group(g.id)).approvals.filter((a: any) => a.state === 'pending' && a.kind === 'member');
+  assert.equal(pendingBefore.length, 1);
+
+  // Removing opus expires its pending member card and automatically promotes sonnet to owner.
+  const rm = await h.owner.req('DELETE', `/api/groups/${g.id}/members/${opus.id}`);
+  assert.equal(rm.status, 200, JSON.stringify(rm.data));
+  const after = await h.group(g.id);
+  assert.equal(after.ownerId, sonnet.id, 'remaining AI promoted to solo owner');
+  assert.equal(after.approvals.filter((a: any) => a.state === 'pending').length, 0, 'member approval card expired');
+});

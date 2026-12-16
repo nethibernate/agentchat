@@ -217,3 +217,10 @@ test('started with HOST=0.0.0.0, sharing is always on and cannot be switched off
     await s2.app.close();
   }
 });
+
+test('WebSocket /api/ws rejects malformed Origin headers (e.g. Origin: null) cleanly with 4403', async () => {
+  const { default: WebSocket } = await import('ws');
+  const ws = new WebSocket(srv.base.replace('http', 'ws') + '/api/ws', { headers: { origin: 'null' } });
+  const code = await new Promise<number>(res => ws.on('close', c => res(c)));
+  assert.equal(code, 4403);
+});

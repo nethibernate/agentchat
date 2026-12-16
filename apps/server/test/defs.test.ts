@@ -240,4 +240,36 @@ test('import, export and copy; Claude Code subagents convert', async () => {
   const ownerList = await h.owner.req('GET', '/api/defs');
   assert.ok(ownerList.data.agents.find((a: any) => a.id === 'shared-bad').problems.length > 0);
   void strFromU8;
+
+  // Zip bomb import to /api/defs/import is refused during streaming inflate.
+  const bombBytes = zipSync({ 'agents/huge.md': new Uint8Array(34 * 1024 * 1024) });
+  assert.ok(bombBytes.length < 100 * 1024);
+  const bombRes = await h.owner.req('POST', '/api/defs/import', {
+    to: { scope: 'global' },
+    files: [{ name: 'bomb.zip', data: Buffer.from(bombBytes).toString('base64') }],
+  });
+  assert.equal(bombRes.status, 400);
+  assert.match(bombRes.data.error, /解压后太大/);
+
+  // Non-zip bytes that happen to start with "PK" return 400 instead of 200 { items: [] }.
+  const fakePk = await h.owner.req('POST', '/api/defs/import', {
+    to: { scope: 'global' },
+    files: [{ name: 'fake.zip', data: Buffer.from('PKnot-a-real-zip-file').toString('base64') }],
+  });
+  assert.equal(fakePk.status, 400);
+  assert.match(fakePk.data.error, /不是有效的 zip/);
+
+  // Zip entry with an unsupported compression method (e.g. bzip2 = 12) returns 400.
+  const normalZip = Buffer.from(zipSync({ 'agents/a.md': Buffer.from('---\nname: a\n---\nhi') }));
+  // Patch compression method field in both local file header (offset 8) and central directory.
+  const badMethod = Buffer.from(normalZip);
+  badMethod.writeUInt16LE(12, 8);
+  const cdOff = badMethod.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  if (cdOff >= 0) badMethod.writeUInt16LE(12, cdOff + 10);
+  const badMethodRes = await h.owner.req('POST', '/api/defs/import', {
+    to: { scope: 'global' },
+    files: [{ name: 'bzip2.zip', data: badMethod.toString('base64') }],
+  });
+  assert.equal(badMethodRes.status, 400);
+  assert.match(badMethodRes.data.error, /不支持的.*压缩方式|不是有效的 zip/);
 });

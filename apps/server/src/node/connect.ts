@@ -2,13 +2,17 @@ import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import type { PermissionTier } from '@agentchat/shared';
 import type { AgentAdapter } from '../agents/adapter.ts';
 import { AcpAdapter, ACP_AGENTS } from '../agents/acp.ts';
+import { ApiAdapter } from '../agents/api.ts';
+import { ModelCatalog } from '../agents/catalog.ts';
 import { ClaudeCodeAdapter } from '../agents/claude-code.ts';
 import { CodexAdapter } from '../agents/codex.ts';
 import { GroupToolServer } from '../agents/mcp-http.ts';
 import { NodeAgent } from './client.ts';
 import { Peer, type Wire } from './peer.ts';
+import { attachHeartbeat } from '../ws-heartbeat.ts';
 
 // Run this computer as a node for one Hub: the AI runtimes, a local MCP
 // endpoint for ACP agents, and a connection that comes back after drops.
@@ -35,8 +39,11 @@ export async function localMcp(): Promise<GroupToolServer> {
   return mcp;
 }
 
-export const nodeAdapters = (): Record<string, AgentAdapter> => ({
-  'claude-code': new ClaudeCodeAdapter(), codex: new CodexAdapter(), acp: new AcpAdapter(ACP_AGENTS),
+export const nodeAdapters = (dataDir: string, catalog: ModelCatalog): Record<string, AgentAdapter> => ({
+  'claude-code': new ClaudeCodeAdapter(),
+  codex: new CodexAdapter(),
+  acp: new AcpAdapter(ACP_AGENTS),
+  api: new ApiAdapter(catalog, join(dataDir, 'api-sessions')),
 });
 
 export type NodeState =
@@ -51,14 +58,17 @@ export interface NodeLink {
   token: string;
   dataDir: string;             // this node's skills, sessions and worktrees
   allowedDirs: () => string[]; // read each turn
+  ceiling?: () => PermissionTier; // local permission cap enforced on this computer
+  heartbeatMs?: number;
   onState?: (s: NodeState) => void;
 }
 
 // Connects and keeps reconnecting until stop() or the Hub refuses it for good.
 export async function connectNode(link: NodeLink): Promise<{ stop(): void }> {
+  const catalog = new ModelCatalog({ detect: true, apiConfigFile: join(link.dataDir, 'api-models.json') });
   const agent = new NodeAgent({
-    adapters: nodeAdapters(), dataDir: link.dataDir, worktreeRoot: join(link.dataDir, 'wt'), mcp: await localMcp(),
-    allowedDirs: link.allowedDirs,
+    adapters: nodeAdapters(link.dataDir, catalog), catalog, dataDir: link.dataDir, worktreeRoot: join(link.dataDir, 'wt'), mcp: await localMcp(),
+    allowedDirs: link.allowedDirs, ceiling: link.ceiling,
   });
   const report = link.onState ?? (() => {});
   let wait = 1000;
@@ -75,6 +85,7 @@ export async function connectNode(link: NodeLink): Promise<{ stop(): void }> {
     let lastError = '';
     sock.on('open', () => {
       opened = true;
+      attachHeartbeat(sock, link.heartbeatMs);
       const peer = new Peer(sock as unknown as Wire);
       agent.attach(peer, hostname()).then(h => {
         wait = 1000;

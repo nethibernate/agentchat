@@ -8,7 +8,7 @@ import { basename, isAbsolute, relative, resolve } from 'node:path';
 // A compound command (&&, ||, ;, |) takes its most severe part.
 export type Level = 'read' | 'safe' | 'unknown' | 'danger';
 
-export interface Part { level: Level; reason: string; rule: string; text: string }
+export interface Part { level: Level; reason: string; rule: string; text: string; outside?: boolean }
 export interface Classified { level: Level; reason: string; parts: Part[] }
 
 const RANK: Record<Level, number> = { read: 0, safe: 1, unknown: 2, danger: 3 };
@@ -55,13 +55,43 @@ export const insideAny = (p: string, roots: string[]) => roots.some(r => {
   const rel = relative(key(r), key(p));
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 });
-// Absolute path arguments must stay inside the workspace; relative ones are fine.
-const absPaths = (args: string[]) => args.filter(a => !a.startsWith('-') && (isAbsolute(a) || /^[A-Za-z]:[\\/]/.test(a)));
+export const isAbsLike = (p: string) => isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p);
+export const isTildePath = (p: string) => /^~(?:[\\/]|$)/.test(p);
+export const hasParentEscape = (p: string) => /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p);
+const hasEnvPathRef = (p: string) => /\$(?:\{[^}]+\}|env:[A-Za-z_]\w*|[A-Za-z_]\w*)|%[A-Za-z_]\w*%/i.test(p);
+
+function isOutsideToken(v: string, roots: string[]): boolean {
+  if (!v) return false;
+  return isTildePath(v) || hasParentEscape(v) || hasEnvPathRef(v) || (isAbsLike(v) && !insideAny(v, roots));
+}
+
+// Arguments that name a path outside the workspace: absolute paths not under
+// any root, home-directory (~/) paths, env-var paths ($HOME, $env:..., %VAR%),
+// or relative parent traversal (../). Inspects flag values after '=' or ':'
+// (PowerShell -Path:C:\...) and attached POSIX short options (e.g. -f/etc/passwd).
+function outsidePaths(args: string[], roots: string[]): string[] {
+  const out: string[] = [];
+  for (const a of args) {
+    let v = a;
+    if (a.startsWith('-')) {
+      const sep = a.search(/[=:]/);
+      if (sep >= 0) {
+        v = a.slice(sep + 1).replace(/^["']|["']$/g, '');
+      } else if (/^-[A-Za-z](?:[\\/~$%]|[A-Za-z]:[\\/]|\.\.(?:[\\/]|$))/.test(a)) {
+        v = a.slice(2).replace(/^["']|["']$/g, '');
+      } else {
+        continue;
+      }
+    }
+    if (isOutsideToken(v, roots)) out.push(v);
+  }
+  return out;
+}
 
 const READ_CMDS = new Set([
   '[', '[[', 'ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc', 'pwd', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'findstr',
   'tree', 'stat', 'file', 'which', 'where', 'whoami', 'date', 'du', 'df', 'diff', 'cmp', 'more', 'sort', 'uniq', 'cut',
-  'basename', 'dirname', 'realpath', 'awk', 'jq', 'true', 'false', 'test', 'nl', 'od', 'xxd', 'sha256sum', 'md5sum',
+  'basename', 'dirname', 'realpath', 'jq', 'true', 'false', 'test', 'nl', 'od', 'xxd', 'sha256sum', 'md5sum',
   'get-content', 'gc', 'get-childitem', 'gci', 'select-string', 'sls', 'test-path', 'get-item', 'gi', 'resolve-path',
   'measure-object', 'get-location', 'gl', 'write-output', 'write-host', 'format-table', 'format-list', 'ft', 'fl',
   'sort-object', 'select-object', 'select', 'where-object', 'where', 'foreach-object', 'out-string', 'get-filehash',
@@ -81,7 +111,9 @@ const INSTALLERS = new Set(['choco', 'winget', 'scoop', 'apt', 'apt-get', 'brew'
 const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'invoke-expression', 'iex', 'eval', 'start-process', 'start', 'xargs']);
 const PKG_INSTALL = new Set(['install', 'i', 'add', 'ci', 'update', 'up', 'upgrade', 'uninstall', 'remove', 'rm', 'un', 'publish', 'link', 'dedupe', 'audit']);
 
-function part(level: Level, reason: string, rule: string, text: string): Part { return { level, reason, rule, text }; }
+function part(level: Level, reason: string, rule: string, text: string, outside = false): Part {
+  return outside ? { level, reason, rule, text, outside: true } : { level, reason, rule, text };
+}
 
 function classifyPart(text: string, roots: string[]): Part {
   // Control flow around commands: `if (...)`, `then`, `fi`, `else`… only the
@@ -111,14 +143,14 @@ function classifyPart(text: string, roots: string[]): Part {
   const prog = basename(t[0]!).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
   const args = t.slice(1);
   const sub = (args.find(a => !a.startsWith('-')) ?? '').toLowerCase();
-  const outside = absPaths(args).filter(p => !insideAny(p, roots));
+  const outside = outsidePaths(args, roots);
 
   // Output redirection writes a file.
   const redirect = text.match(/(?:^|[^\d&])>>?\s*("[^"]+"|'[^']+'|\S+)/);
   if (redirect) {
     const target = redirect[1]!.replace(/^["']|["']$/g, '');
-    if (!/^(\/dev\/null|\$null|nul)$/i.test(target) && (isAbsolute(target) || /^[A-Za-z]:[\\/]/.test(target)) && !insideAny(target, roots)) {
-      return part('unknown', '写入工作区以外的文件', `> ${target}`, text);
+    if (!/^(\/dev\/null|\$null|nul)$/i.test(target) && isOutsideToken(target, roots)) {
+      return part('unknown', '写入工作区以外的文件', `> ${target}`, text, true);
     }
   }
   const writes = redirect && !/^(\/dev\/null|\$null|nul)$/i.test(redirect[1]!.replace(/^["']|["']$/g, ''));
@@ -130,9 +162,9 @@ function classifyPart(text: string, roots: string[]): Part {
   if (SHELLS.has(prog)) return part('unknown', '嵌套执行其他命令', prog, text);
 
   if (prog === 'cd' || prog === 'set-location' || prog === 'sl' || prog === 'pushd' || prog === 'popd' || prog === 'chdir') {
-    return outside.length ? part('unknown', '切换到工作区以外的目录', prog, text) : part('read', '', '', text);
+    return outside.length ? part('unknown', '切换到工作区以外的目录', prog, text, true) : part('read', '', '', text);
   }
-  if (prog === 'git') return classifyGit(args, text);
+  if (prog === 'git') return classifyGit(args, text, roots);
   if (['npm', 'pnpm', 'yarn', 'bun'].includes(prog)) {
     if (PKG_INSTALL.has(sub) || (prog === 'yarn' && args.length === 0) || (prog === 'bun' && sub === 'x')) {
       return part('danger', sub === 'publish' ? '发布软件包' : '安装或修改依赖', `${prog} ${sub || 'install'}`, text);
@@ -155,12 +187,12 @@ function classifyPart(text: string, roots: string[]): Part {
       return part('unknown', '不在常用命令清单里', `python -m ${mod}`, text);
     }
     if (args.includes('-c')) return part('unknown', '执行内联代码', 'python -c', text);
-    return outside.length ? part('unknown', '运行工作区以外的脚本', prog, text) : part('safe', '', '', text);
+    return outside.length ? part('unknown', '运行工作区以外的脚本', prog, text, true) : part('safe', '', '', text);
   }
   if (prog === 'node' || prog === 'deno') {
     if (args.some(a => a === '-e' || a === '--eval' || a === '-p' || a === '--print')) return part('unknown', '执行内联代码', `${prog} -e`, text);
     if (prog === 'deno' && sub && !['test', 'run', 'check', 'lint', 'fmt'].includes(sub)) return part('unknown', '不在常用命令清单里', `deno ${sub}`, text);
-    return outside.length ? part('unknown', '运行工作区以外的脚本', prog, text) : part('safe', '', '', text);
+    return outside.length ? part('unknown', '运行工作区以外的脚本', prog, text, true) : part('safe', '', '', text);
   }
   if (['pip', 'pip3', 'poetry', 'pipenv', 'uv', 'conda'].includes(prog)) {
     return ['list', 'show', 'freeze', 'check'].includes(sub) ? part('read', '', '', text) : part('danger', '安装或修改依赖', `${prog} ${sub}`, text);
@@ -183,30 +215,56 @@ function classifyPart(text: string, roots: string[]): Part {
     if (args.some(a => ['-delete', '-exec', '-execdir', '-ok', '-okdir'].includes(a))) {
       return part(args.includes('-delete') ? 'danger' : 'unknown', args.includes('-delete') ? '删除文件' : '对找到的文件执行命令', 'find -exec', text);
     }
-    return part('read', '', '', text);
+    return outside.length ? part('unknown', '访问工作区以外的路径', prog, text, true) : part('read', '', '', text);
   }
-  if (prog === 'sed' || prog === 'perl') {
-    if (args.some(a => a === '-i' || a.startsWith('-i'))) return outside.length ? part('unknown', '修改工作区以外的文件', prog, text) : part('safe', '', '', text);
-    return part('read', '', '', text);
+  if (prog === 'sed') {
+    if (args.some(a => a === '-i' || a.startsWith('-i'))) return outside.length ? part('unknown', '修改工作区以外的文件', prog, text, true) : part('safe', '', '', text);
+    return outside.length ? part('unknown', '访问工作区以外的路径', prog, text, true) : part('read', '', '', text);
   }
   if (['mkdir', 'md', 'touch', 'new-item', 'ni', 'cp', 'copy', 'copy-item', 'mv', 'move', 'move-item', 'ren', 'rename', 'rename-item', 'set-content', 'add-content', 'out-file', 'tee'].includes(prog)) {
-    return outside.length ? part('unknown', '修改工作区以外的文件', prog, text) : part('safe', '', '', text);
+    return outside.length ? part('unknown', '修改工作区以外的文件', prog, text, true) : part('safe', '', '', text);
   }
   if (READ_CMDS.has(prog)) {
     if (outside.length && !['echo', 'printf', 'write-output', 'write-host'].includes(prog)) {
-      return part('read', '', '', text); // reading outside is allowed by the file tools too; commands just print
+      return part('unknown', '访问工作区以外的路径', prog, text, true);
     }
     return part(writes ? 'safe' : 'read', '', '', text);
   }
   return part('unknown', '不在常用命令清单里', prog, text);
 }
 
-function classifyGit(args: string[], text: string): Part {
-  // Global options before the subcommand; -C / -c / --git-dir / --work-tree take a value.
+function classifyGit(args: string[], text: string, roots: string[]): Part {
+  // Global options before the subcommand; -C / --git-dir / --work-tree must
+  // stay inside the workspace, and -c overrides config (e.g. core.pager / alias)
+  // which can execute arbitrary commands.
   let i = 0;
-  while (i < args.length && args[i]!.startsWith('-')) i += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(args[i]!) ? 2 : 1;
+  while (i < args.length && args[i]!.startsWith('-')) {
+    const flag = args[i]!;
+    if (flag === '-c' || flag.startsWith('-c') && flag !== '--config-env' || flag === '--config-env' || flag.startsWith('--config-env=')) {
+      return part('unknown', '修改 git 运行时配置', 'git -c', text);
+    }
+    if (/^(-C|--git-dir|--work-tree)$/.test(flag)) {
+      const val = args[i + 1] ?? '';
+      if (isOutsideToken(val, roots)) return part('unknown', '访问工作区以外的仓库', `git ${flag}`, text, true);
+      i += 2;
+      continue;
+    }
+    if (flag.startsWith('-C') && flag.length > 2) {
+      const val = flag.slice(2).replace(/^["']|["']$/g, '');
+      if (isOutsideToken(val, roots)) return part('unknown', '访问工作区以外的仓库', 'git -C', text, true);
+      i += 1;
+      continue;
+    }
+    if (/^(--git-dir|--work-tree)=/.test(flag)) {
+      if (outsidePaths([flag], roots).length) return part('unknown', '访问工作区以外的仓库', 'git', text, true);
+      i += 1;
+      continue;
+    }
+    i += flag === '--namespace' ? 2 : 1;
+  }
   const sub = (args[i] ?? '').toLowerCase();
   const rest = args.slice(i + 1);
+  if (outsidePaths(rest, roots).length) return part('unknown', '访问工作区以外的路径', `git ${sub || ''}`.trim(), text, true);
   if (sub === 'branch') {
     if (rest.some(a => ['-d', '-D', '--delete', '-m', '-M', '--move', '-f', '--force'].includes(a))) return part('danger', '删除或改写分支', 'git branch -D', text);
     return part(rest.filter(a => !a.startsWith('-')).length ? 'unknown' : 'read', '新建分支', 'git branch', text);

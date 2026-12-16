@@ -178,12 +178,19 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
     const why = owner ? `已经有群主 ${owner.name}，先撤销再设置` : theirs ? `${m.name} 属于别人，只有它的主人能把它设为群主` : '';
     return <button className="m-act" disabled={!!why} title={why || `让 ${m.name} 统筹本群`} onClick={() => ownerApi('POST', { memberId: m.id })}>设为群主</button>;
   };
+  const removeAgent = (m: Member) => {
+    if (!confirm(`确定把 ${m.name} 移出本群吗？未合并的工作副本分支会保留。`)) return;
+    api<{ group: Group }>('DELETE', `/api/groups/${g.id}/members/${m.id}`)
+      .then(r => actions.onEvent({ type: 'group.upserted', group: r.group }))
+      .catch(e => alert((e as Error).message));
+  };
   return (
     <>
       <ul className="members">
         {g.members.map(m => {
           const st = memberStatus(m, g);
           const live = m.kind === 'agent' && m.state === 'busy' ? liveStep(working(messages, m.id), (g.approvals ?? []).find(a => a.memberId === m.id)) : null;
+          const canRemove = m.kind === 'agent' && m.state !== 'busy' && (isOwner || m.agentOwnerId === me.id);
           return (
             <li key={m.id} className={`member ${m.kind}`}>
               <Avatar m={m} owner={m.id === g.ownerId} online={m.kind === 'human' ? !!m.userId && online.has(m.userId) : undefined} />
@@ -215,10 +222,13 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
                 {live && <div className={`m-live ${live.startsWith('等待批准') ? 'waiting' : ''}`} title={live}>{live}</div>}
                 {m.kind === 'agent' && <ContextLine g={g} m={m} canEdit={isOwner} />}
               </div>
-              {m.state === 'busy'
-                ? <button className="m-act stop" onClick={() => stopAgent(g.id, m.id)}>停止</button>
-                : collab ? m.kind === 'agent' && collabOwnerAct(m)
-                : isOwner && m.kind === 'agent' && m.id !== g.ownerId && <button className="m-act" onClick={() => setOwner(g.id, m.id)}>设为群主</button>}
+              <span className="m-acts">
+                {m.state === 'busy'
+                  ? <button className="m-act stop" onClick={() => stopAgent(g.id, m.id)}>停止</button>
+                  : collab ? m.kind === 'agent' && collabOwnerAct(m)
+                  : isOwner && m.kind === 'agent' && m.id !== g.ownerId && <button className="m-act" onClick={() => setOwner(g.id, m.id)}>设为群主</button>}
+                {canRemove && <button className="m-act danger" title={`把 ${m.name} 移出本群`} onClick={() => removeAgent(m)}>移出</button>}
+              </span>
             </li>
           );
         })}

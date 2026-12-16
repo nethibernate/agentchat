@@ -115,12 +115,14 @@ export function LiveChips({ g, messages }: { g: Group; messages: Message[] | und
 // Add member, delete group, … for the creator.
 export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode }) {
   const isOwner = useStore(s => s.me!.role === 'owner');
+  const searching = useStore(s => s.side?.kind === 'search');
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
   useOutside(box, open, () => setOpen(false));
   return (
     <span className="head-actions">
       {extra}
+      <button className={`icon-btn${searching ? ' on' : ''}`} title="搜索本群消息" onClick={() => actions.showSide(searching ? null : { kind: 'search' })}><Icon name="search" /></button>
       <button className="icon-btn narrow-only" title="任务、成员与目标" onClick={() => actions.toggleInspector()}><Icon name="sidebar" /></button>
       {g.mode === 'collab' && <button className="icon-btn" title="拉我的 AI 进群" onClick={() => actions.openModal('my-agents')}><Icon name="bot" /></button>}
       {isOwner && <button className="icon-btn" title="添加成员" onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>}

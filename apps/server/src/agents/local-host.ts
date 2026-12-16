@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import type { BranchOp, BranchOpResult, GroupBranch, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
-import { branchState, checkoutBranch, mergeBranch } from '../git/worktree.ts';
+import { branchState, checkoutBranch, fileDiff as gitFileDiff, mergeBranch } from '../git/worktree.ts';
 import type { AgentAdapter, ApprovalRequest, CompactResult } from './adapter.ts';
 import { summarizeTool } from './adapter.ts';
 import { runtimeKind } from './catalog.ts';
-import { insideAny } from './commands.ts';
-import type { AgentHost, BranchQuery, CompactSpec, PermitResult, PrepareRequest, PreparedTurn, RunSpec } from './host.ts';
+import { insideAny, isAbsLike, isTildePath } from './commands.ts';
+import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitResult, PrepareRequest, PreparedTurn, RunSpec } from './host.ts';
 import type { GroupToolServer } from './mcp-http.ts';
+import { larkCli, runLarkCommand } from './lark.ts';
 import { decide } from './permissions.ts';
 import { AgentWorkspaces, type TurnDirs, type WorktreeRecords } from './workspace.ts';
 
@@ -16,6 +17,7 @@ export interface LocalHostOptions {
   mcp?: GroupToolServer;      // group tools over MCP for ACP agents
   worktreeRoot: string;       // AI members' git worktrees
   protectedPaths?: string[];  // AgentChat's own data: file tools may not touch it
+  restrictOutside?: boolean;  // remote node: hard-deny any access outside allowedDirs even in bypass
 }
 
 // Runs AI members' turns on this computer, in this process.
@@ -63,19 +65,25 @@ export class LocalHost implements AgentHost {
     }
     const approve = (r: ApprovalRequest) => this.permit(req, dirs, r);
     const mcp = this.opts.mcp;
+    const restrictOutside = !!this.opts.restrictOutside;
     let toolsReg: { url: string; release: () => void } | undefined;
+    const cwd = dirs.cwds[0] ?? process.cwd();
+    const hasLark = !!larkCli();
     return {
       dirs: {
-        cwd: dirs.cwds[0] ?? process.cwd(),
+        cwd,
         lines: dirs.lines, conflicts: dirs.conflicts, usesWorktrees: dirs.trees.length > 0, warnings: dirs.warnings,
         skillRoot,
+        lark: hasLark,
       },
       approve,
+      runLark: hasLark ? (args, signal) => runLarkCommand(args, cwd, signal) : undefined,
       run: async function* (this: void, spec: RunSpec) {
         const tier = (await permits.policy()).tier;
         const editsAllowed = dirs.editsAllowed && tier !== 'readonly';
         // ACP agents reach the group tools over MCP at a per-turn URL.
         if (kind === 'acp') toolsReg = mcp?.register(spec.tools);
+        const fullAccess = editsAllowed && tier === 'bypass' && !restrictOutside;
         yield* adapter.run({
           runtime: req.runtime,
           model: spec.model,
@@ -83,7 +91,7 @@ export class LocalHost implements AgentHost {
           cwds: dirs.cwds,
           editsAllowed,
           writableDirs: editsAllowed ? [...dirs.trees.map(t => t.path), ...dirs.owned] : [],
-          fullAccess: editsAllowed && tier === 'bypass',
+          fullAccess,
           prompt: spec.prompt,
           systemAppend: spec.systemAppend,
           skillRoot,
@@ -117,7 +125,17 @@ export class LocalHost implements AgentHost {
       ...this.store.listWorktrees(groupId).map(w => w.path), ...(dirs.readRoots ?? [])];
     // Claude Code reports a "blocked path" for file commands even inside the
     // working dirs; only a path outside every workspace dir is really outside.
-    const req = req0.blockedPath && insideAny(req0.blockedPath, roots) ? { ...req0, blockedPath: undefined } : req0;
+    // For file tools with a relative path (e.g. "../../.env"), resolve it
+    // against this turn's cwd for policy checks without mutating req0.input.
+    let req = req0.blockedPath && insideAny(req0.blockedPath, roots) ? { ...req0, blockedPath: undefined } : req0;
+    const baseCwd = dirs.cwds[0];
+    if (baseCwd && /^(Read|Grep|Glob|LS|NotebookRead|Edit|Write|MultiEdit|NotebookEdit)$/.test(req.tool)) {
+      const keyName = req.input.file_path !== undefined ? 'file_path' : req.input.notebook_path !== undefined ? 'notebook_path' : req.input.path !== undefined ? 'path' : null;
+      const raw = keyName ? req.input[keyName] : undefined;
+      if (keyName && typeof raw === 'string' && raw && !isAbsLike(raw) && !isTildePath(raw)) {
+        req = { ...req, input: { ...req.input, [keyName]: resolve(baseCwd, raw) } };
+      }
+    }
     const detail = req.blockedPath ? `${summarizeTool(req.tool, req.input)}（工作区外：${req.blockedPath}）` : summarizeTool(req.tool, req.input);
     const canEdit = dirs.editsAllowed && tier !== 'readonly';
     const auto = this.workspaces.autoDecide(groupId, workspace, dirs, req, canEdit);
@@ -125,7 +143,7 @@ export class LocalHost implements AgentHost {
       if (!auto.allow) await permits.audit({ memberId, tool: req.tool, detail, level: 'workspace', reason: auto.message ?? '', decision: 'auto-deny', decidedBy: null });
       return auto;
     }
-    const d = decide(tier, rules, req, roots);
+    const d = decide(tier, rules, req, roots, { denyOutside: !!this.opts.restrictOutside });
     if (d.kind === 'allow') {
       await permits.audit({ memberId, tool: req.tool, detail, level: d.level, reason: d.reason, decision: d.byRule ? 'rule' : 'auto-allow', decidedBy: d.byRule ? `规则「${d.byRule}」` : null });
       return { allow: true };
@@ -170,6 +188,10 @@ export class LocalHost implements AgentHost {
 
   branchOp(q: BranchQuery, op: BranchOp, by: string, message: string): Promise<BranchOpResult> {
     return op.op === 'checkout' ? checkoutBranch(q.repo, op.to) : mergeBranch(q.repo, q.branch, op.into, message, by);
+  }
+
+  fileDiff(q: DiffQuery): Promise<{ diff: string; truncated: boolean } | null> {
+    return gitFileDiff(q.repo, q.base, q.tip, q.path, q.maxChars);
   }
 
   // The group's documents as files under the data folder: written when their

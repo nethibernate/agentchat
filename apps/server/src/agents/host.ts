@@ -36,6 +36,16 @@ export interface TurnDirSpec {
   sparse?: string[];          // 'branch' mode: the folders its worktree checks out; empty = all
 }
 
+export interface SkillFile {
+  path: string;               // '/'-separated path inside the skill folder
+  data: string;               // base64-encoded file bytes
+}
+
+export interface SkillBundle {
+  name: string;
+  files: SkillFile[];
+}
+
 export interface PrepareRequest {
   group: Group;
   me: Member;
@@ -58,6 +68,8 @@ export interface TurnDirInfo {
   usesWorktrees: boolean;
   warnings: string[];
   skillRoot?: string;         // set: the runtime loads the skills itself; unset: list them in the prompt
+  skills?: SkillInfo[];       // resolved skills on the executing host (may point to mirrored cache dirs)
+  lark?: boolean;             // whether lark-cli is available on the computer running this turn
 }
 
 export interface RunSpec {
@@ -76,6 +88,8 @@ export interface PreparedTurn {
   // The permission path for anything run on the member's behalf outside the
   // runtime (e.g. lark-cli): the same checks as the runtime's own requests.
   approve(req: ApprovalRequest): Promise<PermitResult>;
+  // Run lark-cli on the computer hosting this turn (using that user's login and cwd).
+  runLark?(args: string[], signal: AbortSignal): Promise<string>;
   run(spec: RunSpec): AsyncIterable<AgentEvent>;
   hasTrees(): boolean;
   // After a finished turn: commit and merge. `tasks`: the member's tasks touched this turn.
@@ -115,7 +129,10 @@ export interface AgentHost {
   branches(list: BranchQuery[]): Promise<GroupBranch[]>;
   // Switch a main checkout to a branch, or merge the group branch into another.
   branchOp(q: BranchQuery, op: BranchOp, by: string, message: string): Promise<BranchOpResult>;
+  // Read one file's unified diff between two commits on the computer hosting this member.
+  fileDiff(q: DiffQuery): Promise<{ diff: string; truncated: boolean } | null>;
 }
 
 // One folder of a member that merges into the group's own branch.
 export interface BranchQuery { memberId: string; repo: string; branch: string; base: string }
+export interface DiffQuery { memberId: string; repo: string; base: string; tip: string; path: string; maxChars: number }

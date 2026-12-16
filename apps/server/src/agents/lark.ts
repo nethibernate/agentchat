@@ -57,16 +57,25 @@ export interface LarkContext {
   cwd: string;
   signal: AbortSignal;
   approve(req: { tool: string; input: Record<string, unknown> }): Promise<{ allow: boolean; message?: string }>;
+  // Optional runner (e.g. delegated to the AI's own host/node). When omitted, runs locally.
+  exec?: (args: string[]) => Promise<string>;
 }
 
 export const LARK_TOOL = 'lark_cli';
 
-export function larkTool(ctx: LarkContext, tag: (n: string) => string): GroupTool | null {
+export async function runLarkCommand(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
   const cli = larkCli();
-  if (!cli) return null;
+  if (!cli) throw new Error('这台电脑上没有 lark-cli');
+  const r = await runLark(cli, args, cwd, signal);
+  const text = [r.stdout, r.stderr].filter(Boolean).join('\n');
+  return (text.length > MAX_OUT ? text.slice(0, MAX_OUT) + `\n…（输出过长，已截断，共 ${text.length} 字）` : text) || '（没有输出）';
+}
+
+export function larkTool(ctx: LarkContext, tag: (n: string) => string): GroupTool | null {
+  if (!ctx.exec && !larkCli()) return null;
   return {
     name: LARK_TOOL,
-    description: tag(LARK_TOOL) + '飞书 / Lark：以运行 AgentChat 的电脑用户身份运行 lark-cli，用的是用户在本机登录的飞书账号。'
+    description: tag(LARK_TOOL) + '飞书 / Lark：以运行这个 AI 所在电脑的用户身份运行 lark-cli，用的是该电脑登录的飞书账号。'
       + '凡是要运行 lark-cli 的地方（包括 lark-* 技能里写的命令）都用这个工具，不要在 shell 里运行 lark-cli：shell 的沙箱看不到用户的飞书登录，只会报 token_missing / 未授权。'
       + 'args 是 lark-cli 之后的参数，按数组逐个传，不经过 shell，不要再加引号，例如 ["docs","+fetch","--as","user","--doc","https://xxx.feishu.cn/wiki/abc"]。'
       + '确实提示需要授权时，用 ["auth","login","--scope","...","--no-wait","--json"] 拿到链接发给用户，等用户授权后再继续。',
@@ -79,9 +88,7 @@ export function larkTool(ctx: LarkContext, tag: (n: string) => string): GroupToo
       const command = larkCommandLine(args);
       const ok = await ctx.approve({ tool: process.platform === 'win32' ? 'PowerShell' : 'Bash', input: { command } });
       if (!ok.allow) throw new Error(ok.message || '这次 lark-cli 调用没有被批准。');
-      const r = await runLark(cli, args, ctx.cwd, ctx.signal);
-      const text = [r.stdout, r.stderr].filter(Boolean).join('\n');
-      return (text.length > MAX_OUT ? text.slice(0, MAX_OUT) + `\n…（输出过长，已截断，共 ${text.length} 字）` : text) || '（没有输出）';
+      return ctx.exec ? ctx.exec(args) : runLarkCommand(args, ctx.cwd, ctx.signal);
     },
   };
 }

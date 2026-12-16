@@ -129,6 +129,16 @@ const toWorktree = (r: Row): WorktreeInfo => ({
   lastMergeFiles: Number(r.last_merge_files),
 });
 
+// Normalise a stored directory path without relying on the Hub's OS rules
+// (so a Linux/macOS Hub can compare Windows node paths accurately).
+function normDirKey(p: string): string {
+  const s = p.trim();
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\')) {
+    return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
+  return s.replace(/\/+$/, '') || '/';
+}
+
 // A workspace dir must be an absolute path to an existing directory.
 export function checkDir(raw: string): WorkspaceDir {
   const p = raw.trim();
@@ -225,16 +235,18 @@ export class Store {
 
   // ---- my AI (M12b): a person's own AI, with that person's folders ----
   listMyAgents(userId: string): MyAgent[] {
-    return (this.db.prepare('SELECT * FROM my_agents WHERE user_id = ? ORDER BY created_at').all(userId) as Row[]).map(myAgentFromRow);
+    return (this.db.prepare('SELECT * FROM my_agents WHERE user_id = ? AND archived_at IS NULL ORDER BY created_at').all(userId) as Row[]).map(myAgentFromRow);
   }
 
   getMyAgent(userId: string, id: string): MyAgent {
-    const r = this.db.prepare('SELECT * FROM my_agents WHERE id = ? AND user_id = ?').get(id, userId) as Row | undefined;
+    const r = this.db.prepare('SELECT * FROM my_agents WHERE id = ? AND user_id = ? AND archived_at IS NULL').get(id, userId) as Row | undefined;
     if (!r) throw new HttpError(404, '没有这个 AI');
     return myAgentFromRow(r);
   }
 
   // By id only, for a member's instance (its owner is not the caller).
+  // Includes archived records so existing group instances keep their owner,
+  // ceiling, shareDiff, budget cap and node binding.
   myAgentOf(id: string): MyAgent | null {
     const r = this.db.prepare('SELECT * FROM my_agents WHERE id = ?').get(id) as Row | undefined;
     return r ? myAgentFromRow(r) : null;
@@ -250,8 +262,8 @@ export class Store {
     const nodeId = input.nodeId ?? null;
     if (nodeId) this.getNode(userId, nodeId);
     if (!dirs.length) throw new HttpError(400, '至少绑定一个目录');
-    if (new Set(dirs.map(d => d.path.toLowerCase())).size !== dirs.length) throw new HttpError(400, '目录重复');
-    const clash = (this.db.prepare('SELECT id FROM my_agents WHERE user_id = ? AND name = ?').get(userId, input.name) as Row | undefined)?.id;
+    if (new Set(dirs.map(d => normDirKey(d.path))).size !== dirs.length) throw new HttpError(400, '目录重复');
+    const clash = (this.db.prepare('SELECT id FROM my_agents WHERE user_id = ? AND name = ? AND archived_at IS NULL').get(userId, input.name) as Row | undefined)?.id;
     if (clash && clash !== input.id) throw new HttpError(409, `已经有一个叫 ${input.name} 的 AI`);
     const id = input.id ?? randomUUID();
     const avatar = input.avatar ?? '';
@@ -266,11 +278,41 @@ export class Store {
     return this.getMyAgent(userId, id);
   }
 
-  // The AI is removed from a person's library; its instances in groups stay
-  // (they keep the last definition they read and their folder plans).
-  deleteMyAgent(userId: string, id: string): void {
-    this.getMyAgent(userId, id);
+  // The AI is removed from a person's library. If it still has instances in
+  // groups, soft-archive it (freeing the name for reuse) so those instances
+  // keep their owner, ceiling, shareDiff, budget cap and node binding.
+  deleteMyAgent(userId: string, id: string): { archived: boolean } {
+    const cur = this.getMyAgent(userId, id);
+    if (this.instancesOf(id).length > 0) {
+      this.db.prepare('UPDATE my_agents SET archived_at = ?, name = ? WHERE id = ?')
+        .run(Date.now(), `${cur.name} [archived:${id.slice(0, 8)}]`, id);
+      return { archived: true };
+    }
     this.db.prepare('DELETE FROM my_agents WHERE id = ?').run(id);
+    return { archived: false };
+  }
+
+  // Remove an AI member from a group (e.g. detaching a personal/archived AI).
+  // Clears group ownership if it was the owner (in solo groups, promotes the
+  // next remaining AI) and cleans up an archived my_agents row once unused.
+  removeAgentMember(groupId: string, memberId: string, actor: Member): Message[] {
+    const m = this.getMember(groupId, memberId);
+    if (m.kind !== 'agent') throw new HttpError(400, '只能移出 AI 成员');
+    return tx(this.db, () => {
+      const wasOwner = this.owner(groupId)?.id === memberId;
+      if (wasOwner) {
+        this.db.prepare('UPDATE groups SET owner_member_id = NULL, owner_by = NULL WHERE id = ?').run(groupId);
+      }
+      this.db.prepare('DELETE FROM members WHERE group_id = ? AND id = ?').run(groupId, memberId);
+      if (m.myAgentId) {
+        const archived = this.db.prepare('SELECT 1 FROM my_agents WHERE id = ? AND archived_at IS NOT NULL').get(m.myAgentId);
+        if (archived && this.instancesOf(m.myAgentId).length === 0) {
+          this.db.prepare('DELETE FROM my_agents WHERE id = ?').run(m.myAgentId);
+        }
+      }
+      const notice = this.systemMessage(groupId, actor, `${actor.name} 把 ${m.name} 移出了群聊`);
+      return [notice, ...(wasOwner ? this.ensureOwner(groupId, actor) : [])];
+    });
   }
 
   // ---- people's computers (M12c) ----
@@ -367,17 +409,21 @@ export class Store {
     dirs.forEach((d, i) => ins.run(memberId, groupId, i, d.path, d.isGitRepo ? 1 : 0, d.mode, d.base, d.branch, JSON.stringify(d.sparse ?? [])));
   }
 
-  // Which other group already writes this folder by following the main checkout.
-  // One folder, one group: the second group has to use its own branch instead.
-  // Every non-git folder is in this category (it has no branches to use).
-  followHolder(path: string, exceptGroupId: string): { groupId: string; groupName: string } | null {
-    const rows = this.db.prepare('SELECT group_id, path, is_git_repo, mode FROM member_dirs').all() as Row[];
-    const key = process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+  // Which other group already writes this folder by following the main checkout
+  // on the SAME computer (`nodeId`: null = Hub, otherwise that paired node).
+  // One folder per computer, one group: the second group must use its own branch.
+  followHolder(path: string, exceptGroupId: string, nodeId: string | null = null): { groupId: string; groupName: string } | null {
+    const rows = this.db.prepare(
+      `SELECT d.group_id, d.path, d.is_git_repo, d.mode, a.node_id
+       FROM member_dirs d
+       JOIN members m ON m.id = d.member_id
+       LEFT JOIN my_agents a ON a.id = m.my_agent_id`,
+    ).all() as Row[];
+    const key = normDirKey(path);
     for (const r of rows) {
       if (String(r.group_id) === exceptGroupId) continue;
-      const p = String(r.path);
-      const k = process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p);
-      if (k !== key) continue;
+      if (((r.node_id as string | null) ?? null) !== nodeId) continue;
+      if (normDirKey(String(r.path)) !== key) continue;
       if (Number(r.is_git_repo) === 0 || r.mode === 'follow') {
         const g = this.db.prepare('SELECT name FROM groups WHERE id = ?').get(String(r.group_id)) as Row | undefined;
         return { groupId: String(r.group_id), groupName: g ? String(g.name) : String(r.group_id) };
@@ -413,16 +459,12 @@ export class Store {
     return toMember(r);
   }
 
-  // Unread count is relative to the viewing user.
-  getGroup(id: string, viewerId: string): Group {
-    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, owner_by, budget_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, phase, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
+  // Viewer-independent snapshot of a group; Hub computes this once per
+  // broadcast and only attaches each online viewer's own unread count.
+  getGroupBase(id: string): Omit<Group, 'unread'> {
+    const r = this.db.prepare('SELECT id, workspace_id, name, goal, state, owner_member_id, owner_by, budget_usd, spent_usd, unlisted_spent_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, mode, feature_branch, phase, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
     if (!r) throw new HttpError(404, '群聊不存在');
     const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
-    const me = this.db.prepare('SELECT id, last_read_id FROM members WHERE group_id = ? AND user_id = ?').get(id, viewerId) as Row | undefined;
-    const unread = me
-      ? Number((this.db.prepare(`SELECT COUNT(*) c FROM messages WHERE group_id = ? AND id > ? AND status != 'streaming' AND ${CHAT} AND (sender_id IS NULL OR sender_id != ?)`)
-          .get(id, Number(me.last_read_id), String(me.id)) as Row).c)
-      : 0;
     const members = this.members(id);
     return {
       id: String(r.id), workspaceId: r.workspace_id == null ? null : String(r.workspace_id),
@@ -432,12 +474,25 @@ export class Store {
       ownerId: (r.owner_member_id as string | null) ?? null, ownerBy: (r.owner_by as string | null) ?? null,
       members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id), docs: this.listDocs(id),
       permission: (r.permission as PermissionTier) ?? 'default', rules: this.listRules(id),
-      budgetUsd: Number(r.budget_usd), spentUsd: this.groupSpent(id), turnBudgetUsd: Number(r.turn_budget_usd), rounds: Number(r.agent_rounds),
+      budgetUsd: Number(r.budget_usd), spentUsd: Number(r.spent_usd ?? 0) + Number(r.unlisted_spent_usd ?? 0), turnBudgetUsd: Number(r.turn_budget_usd), rounds: Number(r.agent_rounds),
       ownerInvite: r.owner_invite as OwnerPolicy, ownerCreate: r.owner_create as OwnerPolicy, listen: Number(r.listen) === 1,
       approvals: this.pendingApprovalsIn(id).map(m => ({ ...m.meta.approval!, createdAt: m.createdAt, approvers: this.approversFor(id, m.meta.approval!.memberId) })),
       questions: this.pendingQuestionsIn(id), queued: this.queuedIn(id),
-      lastMessage: last ? toMessage(last) : null, unread,
+      lastMessage: last ? toMessage(last) : null,
     };
+  }
+
+  unreadFor(groupId: string, viewerId: string): number {
+    if (!viewerId) return 0;
+    const me = this.db.prepare('SELECT id, last_read_id FROM members WHERE group_id = ? AND user_id = ?').get(groupId, viewerId) as Row | undefined;
+    if (!me) return 0;
+    return Number((this.db.prepare(`SELECT COUNT(*) c FROM messages WHERE group_id = ? AND id > ? AND status != 'streaming' AND ${CHAT} AND (sender_id IS NULL OR sender_id != ?)`)
+      .get(groupId, Number(me.last_read_id), String(me.id)) as Row).c);
+  }
+
+  // Unread count is relative to the viewing user.
+  getGroup(id: string, viewerId: string): Group {
+    return { ...this.getGroupBase(id), unread: this.unreadFor(id, viewerId) };
   }
 
   // AI members queued to run again (the runner keeps that, in memory).
@@ -488,21 +543,24 @@ export class Store {
   }
 
   groupSpent(groupId: string): number {
-    const r = this.db.prepare(`SELECT COALESCE(SUM(json_extract(meta, '$.costUsd')), 0) AS s FROM messages WHERE group_id = ?`).get(groupId) as Row;
-    const u = this.db.prepare('SELECT unlisted_spent_usd AS s FROM groups WHERE id = ?').get(groupId) as Row | undefined;
-    return Number(r.s) + Number(u?.s ?? 0);
+    const r = this.db.prepare('SELECT spent_usd, unlisted_spent_usd FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    return Number(r?.spent_usd ?? 0) + Number(r?.unlisted_spent_usd ?? 0);
   }
 
   // What one member's replies in its group have cost (a personal AI's cap counts this).
   memberSpent(memberId: string): number {
-    const r = this.db.prepare(`SELECT COALESCE(SUM(json_extract(meta, '$.costUsd')), 0) AS s FROM messages WHERE sender_id = ?`).get(memberId) as Row;
-    return Number(r.s);
+    const r = this.db.prepare('SELECT spent_usd FROM members WHERE id = ?').get(memberId) as Row | undefined;
+    return Number(r?.spent_usd ?? 0);
   }
 
   // Spend that no message shows: listening triage, and owner replies that passed.
   addUnlistedSpend(groupId: string, usd: number): void {
     if (!(usd > 0)) return;
     this.db.prepare('UPDATE groups SET unlisted_spent_usd = unlisted_spent_usd + ? WHERE id = ?').run(usd, groupId);
+  }
+
+  isOwnerUser(userId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM users WHERE id = ? AND role = 'owner'`).get(userId);
   }
 
   // People who created the app and belong to this group: they approve and accept.
@@ -949,13 +1007,23 @@ export class Store {
     this.db.prepare('UPDATE members SET session_id = ? WHERE id = ?').run(sessionId, memberId);
   }
 
-  setLastSeen(memberId: string, messageId: number): void {
-    this.db.prepare('UPDATE members SET last_seen_id = MAX(last_seen_id, ?) WHERE id = ?').run(messageId, memberId);
+  setLastSeen(memberId: string, seq: number): void {
+    this.db.prepare('UPDATE members SET last_seen_id = MAX(last_seen_id, ?) WHERE id = ?').run(seq, memberId);
   }
 
-  // Move an agent's read position back, so a retried turn sees the same messages.
-  resetLastSeen(memberId: string, messageId: number): void {
-    this.db.prepare('UPDATE members SET last_seen_id = ? WHERE id = ?').run(messageId, memberId);
+  // Move an agent's read position back (or reset to 0 on session reset).
+  resetLastSeen(memberId: string, seq: number): void {
+    this.db.prepare('UPDATE members SET last_seen_id = ? WHERE id = ?').run(seq, memberId);
+  }
+
+  private nextSeq(groupId: string): number {
+    const r = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS s FROM messages WHERE group_id = ?').get(groupId) as Row;
+    return Number(r.s);
+  }
+
+  messageSeq(id: number): number {
+    const r = this.db.prepare('SELECT seq FROM messages WHERE id = ?').get(id) as Row | undefined;
+    return r?.seq == null ? 0 : Number(r.seq);
   }
 
   lastHumanMessageId(groupId: string): number {
@@ -965,11 +1033,19 @@ export class Store {
     ).get(groupId) as Row).id);
   }
 
-  // Finished messages after `afterId` (newest `limit`), oldest first.
-  // Finished chat messages after `afterId` (approval cards are not chat).
-  countChatAfter(groupId: string, afterId: number): number {
-    return Number((this.db.prepare(`SELECT COUNT(*) c FROM messages WHERE group_id = ? AND id > ? AND status != 'streaming' AND ${CHAT}`)
-      .get(groupId, afterId) as Row).c);
+  // Finished chat messages after `afterSeq` (approval cards are not chat).
+  countChatAfterSeq(groupId: string, afterSeq: number): number {
+    return Number((this.db.prepare(`SELECT COUNT(*) c FROM messages WHERE group_id = ? AND seq > ? AND status != 'streaming' AND ${CHAT}`)
+      .get(groupId, afterSeq) as Row).c);
+  }
+
+  // Finished chat messages after completion sequence `afterSeq` (newest `limit`), oldest first.
+  messagesAfterSeq(groupId: string, afterSeq: number, limit: number): { messages: Message[]; maxSeq: number } {
+    const rows = this.db.prepare(
+      `SELECT * FROM messages WHERE group_id = ? AND seq > ? AND status != 'streaming' AND ${CHAT} ORDER BY seq DESC LIMIT ?`,
+    ).all(groupId, afterSeq, limit) as Row[];
+    const maxSeq = rows.length ? Number(rows[0]!.seq) : afterSeq;
+    return { messages: rows.map(toMessage).reverse(), maxSeq };
   }
 
   // One finished chat message of this group, or null (another group's id, an approval card).
@@ -1025,16 +1101,32 @@ export class Store {
   }
 
   // Persist the final state of a message. Mentions are parsed from the final body.
+  // Assigns the completion sequence (seq) once, when the message leaves streaming,
+  // and updates incremental group/member spend counters atomically.
   finishMessage(msg: Message): Message {
-    const mentions = msg.status === 'done' ? this.parseMentions(msg.groupId, msg.body).filter(id => id !== msg.senderId) : [];
-    const r = this.db.prepare('UPDATE messages SET body = ?, status = ?, meta = ?, mentions = ?, updated_at = ? WHERE id = ? RETURNING *')
-      .get(msg.body, msg.status, JSON.stringify(msg.meta), JSON.stringify(mentions), Date.now(), msg.id) as Row;
-    return toMessage(r);
+    return tx(this.db, () => {
+      const mentions = msg.status === 'done' ? this.parseMentions(msg.groupId, msg.body).filter(id => id !== msg.senderId) : [];
+      const prev = this.db.prepare(`SELECT status, COALESCE(json_extract(meta, '$.costUsd'), 0) AS c, sender_id FROM messages WHERE id = ?`).get(msg.id) as Row | undefined;
+      // Streaming snapshots never credit spend counters; treat their prior cost as 0.
+      const prevCost = prev?.status === 'streaming' ? 0 : Number(prev?.c ?? 0);
+      const delta = Number(msg.meta.costUsd ?? 0) - prevCost;
+      const seq = this.nextSeq(msg.groupId);
+      const r = this.db.prepare('UPDATE messages SET body = ?, status = ?, meta = ?, mentions = ?, updated_at = ?, seq = COALESCE(seq, ?) WHERE id = ? RETURNING *')
+        .get(msg.body, msg.status, JSON.stringify(msg.meta), JSON.stringify(mentions), Date.now(), seq, msg.id) as Row;
+      if (delta !== 0) {
+        this.db.prepare('UPDATE groups SET spent_usd = spent_usd + ? WHERE id = ?').run(delta, msg.groupId);
+        const senderId = msg.senderId ?? (prev?.sender_id as string | null) ?? null;
+        if (senderId) this.db.prepare('UPDATE members SET spent_usd = spent_usd + ? WHERE id = ?').run(delta, senderId);
+      }
+      return toMessage(r);
+    });
   }
 
   // A reply still streaming: keep what it has so far, so a restart does not lose it.
+  // Strip costUsd so partial snapshots never confuse incremental spend accounting.
   saveStreaming(msg: Message): void {
-    this.db.prepare(`UPDATE messages SET body = ?, meta = ? WHERE id = ? AND status = 'streaming'`).run(msg.body, JSON.stringify(msg.meta), msg.id);
+    const { costUsd: _c, ...meta } = msg.meta;
+    this.db.prepare(`UPDATE messages SET body = ?, meta = ? WHERE id = ? AND status = 'streaming'`).run(msg.body, JSON.stringify(meta), msg.id);
   }
 
   // A notice from the system. `mentions` (member ids) notify those people and,
@@ -1236,9 +1328,10 @@ export class Store {
 
   // ---- messages ----
   private insertMessage(groupId: string, senderId: string | null, kind: Message['kind'], body: string, mentions: string[], meta: MessageMeta = {}): Message {
+    const seq = this.nextSeq(groupId);
     const r = this.db.prepare(
-      'INSERT INTO messages (group_id, sender_id, kind, body, mentions, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *',
-    ).get(groupId, senderId, kind, body, JSON.stringify(mentions), JSON.stringify(meta), Date.now()) as Row;
+      'INSERT INTO messages (group_id, sender_id, kind, body, mentions, meta, created_at, seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *',
+    ).get(groupId, senderId, kind, body, JSON.stringify(mentions), JSON.stringify(meta), Date.now(), seq) as Row;
     return toMessage(r);
   }
 
@@ -1267,6 +1360,28 @@ export class Store {
       `SELECT * FROM messages WHERE group_id = ? AND id < ? AND ${CHAT} ORDER BY id DESC LIMIT ?`,
     ).all(groupId, beforeId ?? Number.MAX_SAFE_INTEGER, limit) as Row[];
     return rows.map(toMessage).reverse();
+  }
+
+  // Incremental catch-up for a reconnecting client: messages with id > afterId,
+  // oldest first. `truncated` means more than `limit` messages arrived and the
+  // client should do a fresh tail load instead of patching.
+  listMessagesAfter(groupId: string, afterId: number, limit: number): { messages: Message[]; truncated: boolean } {
+    const rows = this.db.prepare(
+      `SELECT * FROM messages WHERE group_id = ? AND id > ? AND ${CHAT} ORDER BY id ASC LIMIT ?`,
+    ).all(groupId, afterId, limit + 1) as Row[];
+    const truncated = rows.length > limit;
+    return { messages: (truncated ? rows.slice(0, limit) : rows).map(toMessage), truncated };
+  }
+
+  // Substring search across finished chat messages in a group (case-insensitive
+  // for ASCII, exact for CJK/symbols, newest first).
+  searchMessages(groupId: string, query: string, limit = 50): Message[] {
+    const q = query.trim();
+    if (!q) return [];
+    const rows = this.db.prepare(
+      `SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} AND INSTR(LOWER(body), LOWER(?)) > 0 ORDER BY id DESC LIMIT ?`,
+    ).all(groupId, q, limit) as Row[];
+    return rows.map(toMessage);
   }
 
   markRead(groupId: string, memberId: string, messageId: number): void {

@@ -45,12 +45,16 @@ export class Hub {
   }
 
   // Push the group (with each viewer's own unread count) plus any new messages.
+  // Computes the shared group snapshot once per broadcast instead of per viewer.
   groupChanged(groupId: string, messages: import('@agentchat/shared').Message[] = []): void {
     const chat = messages.filter(m => !m.meta.approval);   // approvals arrive with the group
-    for (const uid of this.groupUserIds(groupId)) {
-      if (!this.sockets.has(uid)) continue;
-      for (const m of chat) this.send(uid, { type: 'message.created', message: m });
-      this.send(uid, { type: 'group.upserted', group: this.store.getGroup(groupId, uid) });
+    const onlineUids = this.groupUserIds(groupId).filter(uid => this.sockets.has(uid));
+    if (onlineUids.length) {
+      const base = this.store.getGroupBase(groupId);
+      for (const uid of onlineUids) {
+        for (const m of chat) this.send(uid, { type: 'message.created', message: m });
+        this.send(uid, { type: 'group.upserted', group: { ...base, unread: this.store.unreadFor(groupId, uid) } });
+      }
     }
     for (const m of messages) this.notify(m);
   }

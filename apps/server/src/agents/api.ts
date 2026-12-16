@@ -243,7 +243,7 @@ class Toolbox {
       case 'write_file': return { name: 'Write', input: { file_path: this.abs(a.path) } };
       case 'edit_file': return { name: 'Edit', input: { file_path: this.abs(a.path) } };
       case 'delete_file': return { name: 'Bash', input: { command: `rm ${quote(this.abs(a.path))}` } };
-      case 'run_command': return { name: 'Bash', input: { command: str(a.command) } };
+      case 'run_command': return { name: 'Bash', input: { command: str(a.command), ...(a.cwd ? { cwd: this.abs(a.cwd) } : {}) } };
       default: return { name, input: a };
     }
   }
@@ -255,7 +255,9 @@ class Toolbox {
       if (group) return { ok: true, text: await group.run(a) };
       if (!(name in this.builtins)) return { ok: false, text: `没有这个工具：${name}` };
       const shown = this.display(name, a);
-      const r = await this.req.approve({ tool: shown.name, input: shown.input, signal: this.req.signal });
+      const blockedPath = name === 'run_command' && a.cwd ? this.abs(a.cwd)
+        : name === 'delete_file' ? this.abs(a.path) : undefined;
+      const r = await this.req.approve({ tool: shown.name, input: shown.input, ...(blockedPath ? { blockedPath } : {}), signal: this.req.signal });
       if (!r.allow) return { ok: false, text: r.message ?? '群里的人类拒绝了这次操作。换一种做法，或在回复里说明需要什么。' };
       return await this.exec(name, a);
     } catch (err) {

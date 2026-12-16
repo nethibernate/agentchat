@@ -7,7 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
 import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type BranchOp, type FileDiff, type Group, type Member, type MemberDirPlan, type Message, type MyAgentDir, type User, type Workspace } from '@agentchat/shared';
-import { fileDiff, safeBranch, samePath } from './git/worktree.ts';
+import { safeBranch, samePath } from './git/worktree.ts';
 import { repoName } from './agents/workspace.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -34,6 +34,7 @@ import { REQUIREMENT_DOC, starterDocs } from './agents/starter-docs.ts';
 import { larkCli, larkFetchDoc } from './agents/lark.ts';
 import { NodeRegistry, RemoteHost, RoutingHost } from './node/remote-host.ts';
 import { checkDirsOnNode, registerNodeRoutes } from './node/routes.ts';
+import { attachHeartbeat } from './ws-heartbeat.ts';
 
 const COOKIE = 'ac_session';
 
@@ -65,6 +66,7 @@ export interface AppOptions {
   globalDefsDir?: string;     // global AI member definitions; default ~/.agentchat (tests use a temp dir)
   themesDir?: string;         // installed themes; default ~/.agentchat/themes (tests use a temp dir)
   triage?: Triage | null;     // tests: decides about listening in (null = the owner decides itself)
+  heartbeatMs?: number;       // WebSocket ping/pong interval (default 30s; tests may lower it)
 }
 
 export async function buildApp(opts: AppOptions) {
@@ -467,8 +469,8 @@ export async function buildApp(opts: AppOptions) {
   app.delete('/api/my-agents/:id', async req => {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    store.deleteMyAgent(user.id, id);
-    return { ok: true };
+    const { archived } = store.deleteMyAgent(user.id, id);
+    return { ok: true, archived };
   });
 
   // Bring one of my AIs into a collaboration group. Each folder may be merged
@@ -507,7 +509,7 @@ export async function buildApp(opts: AppOptions) {
       // A folder without git has no branches: it can only follow the main checkout.
       const mode = !d.isGitRepo ? 'follow' : want?.mode ?? 'branch';
       if (mode === 'follow') {
-        const holder = store.followHolder(d.path, id);
+        const holder = store.followHolder(d.path, id, agent.nodeId);
         if (holder) throw new HttpError(409, `${d.path} 正被群「${holder.groupName}」直接修改。同一时间只能有一个群用主目录，请改用本群分支。`);
         // The main checkout is the person's own: it is never made sparse.
         return { ...d, mode, base: '', branch: '', sparse: [] };
@@ -534,7 +536,7 @@ export async function buildApp(opts: AppOptions) {
   });
 
   registerNodeRoutes(app, {
-    store, nodes, requireUser, hub, throttle,
+    store, nodes, requireUser, hub, throttle, heartbeatMs: opts.heartbeatMs,
     userOf: id => auth.listUsersInfo([]).find(u => u.id === id),
   });
 
@@ -721,6 +723,22 @@ export async function buildApp(opts: AppOptions) {
     const target = store.getMember(id, memberId);
     hub.groupChanged(id, [store.setEffort(id, memberId, effort, actor, catalog.get(target.def?.modelId ?? target.name))]);
     return { group: store.getGroup(id, user.id) };
+  });
+
+  // Remove an AI member from a group: the creator, or (for a personal AI) its owner.
+  app.delete('/api/groups/:id/members/:memberId', async req => {
+    const user = requireUser(req);
+    const { id, memberId } = z.object({ id: z.string(), memberId: z.string() }).parse(req.params);
+    const actor = requireMember(id, user);
+    const target = store.members(id).find(m => m.id === memberId);
+    if (!target) throw new HttpError(404, '成员不存在');
+    if (target.kind !== 'agent') throw new HttpError(400, '只能移出 AI 成员');
+    if (user.role !== 'owner' && target.agentOwnerId !== user.id) {
+      throw new HttpError(403, '只有这个 AI 的主人或创建者可以把它移出群聊');
+    }
+    const { notices, keptBranches } = await runner.removeMember(id, memberId, actor);
+    hub.groupChanged(id, notices);
+    return { group: store.getGroup(id, user.id), keptBranches };
   });
 
   // Any member of the group can stop an agent that is working.
@@ -928,7 +946,7 @@ export async function buildApp(opts: AppOptions) {
     if (group.mode === 'collab') throw new HttpError(400, '这个群已经是协作群');
     if (group.members.some(m => m.state === 'busy')) throw new HttpError(409, '有 AI 正在工作，等它们这一轮结束再转');
     for (const d of store.getWorkspace(group.workspaceId!).dirs) {
-      const holder = store.followHolder(d.path, id);
+      const holder = store.followHolder(d.path, id, null);
       if (holder) throw new HttpError(409, `${d.path} 正被群「${holder.groupName}」直接修改。先让那个群改用自己的分支，再转协作群。`);
     }
     const msgs = [store.convertToCollab(id, body.featureBranch, actor)];
@@ -1085,14 +1103,20 @@ export async function buildApp(opts: AppOptions) {
     const sha = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
     if (!sha.test(merge.base) || !sha.test(merge.tip)) throw new HttpError(400, '合并记录不完整');
     const g = store.getGroup(id, user.id);
+    // Personal AIs keep their code private unless their owner enabled shareDiff.
+    const author = g.members.find(m => m.id === merge.memberId);
+    const myAgent = author?.myAgentId ? store.myAgentOf(author.myAgentId) : null;
+    if (myAgent && myAgent.userId !== user.id && !myAgent.shareDiff) {
+      throw new HttpError(403, `${author?.name ?? myAgent.name} 的主人没有开启「合并后把 diff 发到群里」，只有主人可以查看具体代码改动`);
+    }
     // The repository must still be one this group's members work in (a
     // workspace dir, or one of a member's bound folders).
     const known = g.workspaceId
       ? store.getWorkspace(g.workspaceId).dirs.some(d => samePath(d.path, merge.repo))
-      : g.members.some(m => m.kind === 'agent' && store.memberDirs(m.id).some(d => samePath(d.path, merge.repo)));
+      : g.members.some(m => m.kind === 'agent' && store.memberDirs(m.id).some(d => d.path === merge.repo || samePath(d.path, merge.repo)));
     if (!known) throw new HttpError(410, '这个目录已经不在本群成员的目录里了');
     if (file.binary) return { path: file.path, diff: '', binary: true, truncated: false };
-    const d = await fileDiff(merge.repo, merge.base, merge.tip, file.path, DIFF_MAX_CHARS);
+    const d = await runner.fileDiff({ memberId: merge.memberId, repo: merge.repo, base: merge.base, tip: merge.tip, path: file.path, maxChars: DIFF_MAX_CHARS });
     if (!d) throw new HttpError(410, '找不到这次合并的提交，主目录的历史可能被改写过');
     return { path: file.path, ...d, binary: false };
   });
@@ -1101,9 +1125,24 @@ export async function buildApp(opts: AppOptions) {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
     requireMember(id, user);
-    const q = z.object({ before: z.coerce.number().int().optional(), limit: z.coerce.number().int().min(1).max(200).default(50) })
-      .parse(req.query);
+    const q = z.object({
+      before: z.coerce.number().int().optional(),
+      after: z.coerce.number().int().nonnegative().optional(),
+      limit: z.coerce.number().int().min(1).max(200).default(50),
+    }).parse(req.query);
+    if (q.after !== undefined) return store.listMessagesAfter(id, q.after, q.limit);
     return { messages: store.listMessages(id, q.before ?? null, q.limit) };
+  });
+
+  app.get('/api/groups/:id/messages/search', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    requireMember(id, user);
+    const q = z.object({
+      q: z.string().trim().min(1).max(200),
+      limit: z.coerce.number().int().min(1).max(100).default(50),
+    }).parse(req.query);
+    return { messages: store.searchMessages(id, q.q, q.limit) };
   });
 
   app.post('/api/groups/:id/messages', async req => {
@@ -1170,10 +1209,15 @@ export async function buildApp(opts: AppOptions) {
   app.get('/api/ws', { websocket: true }, (socket, req) => {
     // Reject cross-site pages trying to open a socket with the user's cookie.
     const origin = req.headers.origin;
-    if (origin && new URL(origin).host !== req.headers.host) return socket.close(4403, 'bad origin');
+    if (origin !== undefined) {
+      let host = '';
+      try { host = new URL(origin).host; } catch { /* "null" or garbage */ }
+      if (host !== req.headers.host) return socket.close(4403, 'bad origin');
+    }
     const user = auth.userForToken(req.cookies[COOKIE]);
     if (!user) return socket.close(4401, 'unauthorized');
     hub.add(user.id, socket, req.cookies[COOKIE]);
+    attachHeartbeat(socket, opts.heartbeatMs);
     auth.touch(user.id);
     socket.on('close', () => auth.touch(user.id));
   });

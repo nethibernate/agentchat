@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
@@ -58,13 +59,16 @@ export function cleanDirectives(md: string): string {
   }).replace(/[ \t]+$/gm, '');
 }
 
-export function RichText({ text, mentions }: { text: string; mentions: string[] }) {
+export const RichText = memo(function RichText({ text, mentions }: { text: string; mentions: string[] }) {
+  const mentionsKey = mentions.join('\0');
+  const plugins = useMemo(() => [remarkGfm, remarkBreaks, remarkMentions(mentions)], [mentionsKey]);
+  const cleaned = useMemo(() => cleanDirectives(text), [text]);
   return (
     <div className="md">
-      <Markdown remarkPlugins={[remarkGfm, remarkBreaks, remarkMentions(mentions)]} components={components}>{cleanDirectives(text)}</Markdown>
+      <Markdown remarkPlugins={plugins} components={components}>{cleaned}</Markdown>
     </div>
   );
-}
+}, (a, b) => a.text === b.text && a.mentions.length === b.mentions.length && a.mentions.every((v, i) => v === b.mentions[i]));
 
 // The first line of a Markdown message without its markup (group list, work record).
 export function plainLine(md: string): string {

@@ -1,7 +1,6 @@
-import { isAbsolute } from 'node:path';
 import type { PermissionTier } from '@agentchat/shared';
 import type { ApprovalRequest } from './adapter.ts';
-import { classifyCommand, type Level } from './commands.ts';
+import { classifyCommand, hasParentEscape, insideAny, isAbsLike, isTildePath, type Level } from './commands.ts';
 
 // What to do with a permission request that the workspace rules
 // (reads in the workspace, worktree redirects, dir locks) did not settle.
@@ -17,9 +16,44 @@ const WRITE_TOOLS = /^(Edit|Write|MultiEdit|NotebookEdit)$/;
 const ALWAYS_OK = /^(WebSearch|TodoWrite|Task|Agent|ExitPlanMode|BashOutput|KillShell|KillBash|ToolSearch|Skill)$/;
 
 const READONLY_MSG = '本群是「只读」模式：只能读文件和运行只读命令（如 ls、git status、cat），不能修改文件或运行其他命令。需要修改请在回复里说明，由人类决定是否放开权限。';
+const NODE_OUTSIDE_MSG = '这台电脑的节点只允许访问已放行的目录，不能读写或进入其他路径。';
 
-export function decide(tier: PermissionTier, rules: string[], req: ApprovalRequest, roots: string[]): Decision {
+export const TIER_ORDER: PermissionTier[] = ['readonly', 'default', 'full', 'bypass'];
+export function clampTier(tier: PermissionTier, ceiling?: PermissionTier | null): PermissionTier {
+  if (!ceiling) return tier;
+  const ti = TIER_ORDER.indexOf(tier), ci = TIER_ORDER.indexOf(ceiling);
+  if (ti < 0) return 'readonly';
+  return ci >= 0 && ci < ti ? ceiling : tier;
+}
+
+export interface DecideOptions {
+  // Remote nodes enforce a hard boundary around allowedDirs: paths outside
+  // the workspace are always denied, even under 'bypass'.
+  denyOutside?: boolean;
+}
+
+const isOutsideFile = (raw: unknown, roots: string[]) =>
+  typeof raw === 'string' && raw.length > 0 && (isTildePath(raw) || hasParentEscape(raw) || (isAbsLike(raw) && !insideAny(raw, roots)));
+
+export function decide(tier: PermissionTier, rules: string[], req: ApprovalRequest, roots: string[], opts: DecideOptions = {}): Decision {
   const ruleSet = new Set(rules);
+  const denyOutside = !!opts.denyOutside;
+
+  // Hard boundary on remote nodes: never touch paths outside allowedDirs.
+  if (denyOutside) {
+    if (req.blockedPath) return { kind: 'deny', level: 'outside', reason: '超出本机允许的目录范围', message: NODE_OUTSIDE_MSG };
+    if (SHELL_TOOLS.test(req.tool)) {
+      const c = classifyCommand(String(req.input.command ?? ''), roots);
+      const out = c.parts.find(p => p.outside);
+      if (out) return { kind: 'deny', level: 'outside', reason: out.reason || '超出本机允许的目录范围', message: NODE_OUTSIDE_MSG };
+    }
+    if (WRITE_TOOLS.test(req.tool) || READ_TOOLS.test(req.tool)) {
+      const raw = req.input.file_path ?? req.input.notebook_path ?? req.input.path;
+      if (isOutsideFile(raw, roots)) {
+        return { kind: 'deny', level: 'outside', reason: '超出本机允许的目录范围', message: NODE_OUTSIDE_MSG };
+      }
+    }
+  }
 
   // Bypass: the creator chose to let everything through, outside the workspace too.
   if (tier === 'bypass') {
@@ -36,6 +70,11 @@ export function decide(tier: PermissionTier, rules: string[], req: ApprovalReque
   if (SHELL_TOOLS.test(req.tool)) {
     const cmd = String(req.input.command ?? '');
     const c = classifyCommand(cmd, roots);
+    const out = c.parts.find(p => p.outside);
+    if (out) {
+      if (tier === 'readonly') return { kind: 'deny', level: 'outside', reason: out.reason || '访问工作区以外的路径', message: READONLY_MSG };
+      return { kind: 'ask', level: 'outside', reason: out.reason || '访问工作区以外的路径', approvalKind: 'outside', rule: null };
+    }
     if (tier === 'readonly') {
       return c.level === 'read'
         ? { kind: 'allow', level: c.level, reason: '' }
@@ -63,17 +102,14 @@ export function decide(tier: PermissionTier, rules: string[], req: ApprovalReque
   }
 
   if (WRITE_TOOLS.test(req.tool) || READ_TOOLS.test(req.tool)) {
-    // Reaching here means a path the workspace rules did not recognise as safe.
     const raw = req.input.file_path ?? req.input.notebook_path ?? req.input.path;
     const write = WRITE_TOOLS.test(req.tool);
-    if (tier === 'readonly' && write) return { kind: 'deny', level: 'write', reason: '修改文件', message: READONLY_MSG };
-    if (typeof raw === 'string' && isAbsolute(raw)) {
+    if (isOutsideFile(raw, roots)) {
       if (tier === 'readonly') return { kind: 'deny', level: 'outside', reason: '访问工作区以外的路径', message: READONLY_MSG };
       return { kind: 'ask', level: 'outside', reason: write ? '修改工作区以外的文件' : '读取工作区以外的文件', approvalKind: 'outside', rule: null };
     }
-    return tier === 'readonly' && write
-      ? { kind: 'deny', level: 'write', reason: '修改文件', message: READONLY_MSG }
-      : { kind: 'allow', level: write ? 'write' : 'read', reason: '' };
+    if (tier === 'readonly' && write) return { kind: 'deny', level: 'write', reason: '修改文件', message: READONLY_MSG };
+    return { kind: 'allow', level: write ? 'write' : 'read', reason: '' };
   }
 
   // Anything else (MCP tools from the user's settings, new built-ins).

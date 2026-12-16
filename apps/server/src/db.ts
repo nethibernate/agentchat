@@ -350,6 +350,28 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE member_dirs ADD COLUMN sparse TEXT NOT NULL DEFAULT '[]';
   `,
+  // v24 → v25: soft-archive personal AIs that still have group instances;
+  // monotonic per-group completion sequence on messages so concurrent replies
+  // finishing out of order never skip messages or stall other agents' cursors.
+  `
+  ALTER TABLE my_agents ADD COLUMN archived_at INTEGER;
+  ALTER TABLE messages ADD COLUMN seq INTEGER;
+  UPDATE messages SET seq = id WHERE status != 'streaming';
+  CREATE INDEX IF NOT EXISTS idx_messages_group_seq ON messages(group_id, seq);
+  `,
+  // v25 → v26: incremental spend columns + partial expression indexes to
+  // eliminate full-table json_extract scans on hot group/approval/decision paths.
+  `
+  ALTER TABLE groups ADD COLUMN spent_usd REAL NOT NULL DEFAULT 0;
+  ALTER TABLE members ADD COLUMN spent_usd REAL NOT NULL DEFAULT 0;
+  UPDATE groups SET spent_usd = COALESCE((SELECT SUM(json_extract(meta, '$.costUsd')) FROM messages WHERE messages.group_id = groups.id AND status != 'streaming'), 0);
+  UPDATE members SET spent_usd = COALESCE((SELECT SUM(json_extract(meta, '$.costUsd')) FROM messages WHERE messages.sender_id = members.id AND status != 'streaming'), 0);
+  CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_id);
+  CREATE INDEX IF NOT EXISTS idx_messages_pending_approval ON messages(group_id, id) WHERE json_extract(meta, '$.approval.state') = 'pending';
+  CREATE INDEX IF NOT EXISTS idx_messages_approval_id ON messages(json_extract(meta, '$.approval.id')) WHERE json_extract(meta, '$.approval.id') IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_messages_pending_question ON messages(group_id, id) WHERE json_extract(meta, '$.question.state') = 'pending';
+  CREATE INDEX IF NOT EXISTS idx_messages_decision ON messages(group_id, id) WHERE json_extract(meta, '$.decision') IS NOT NULL;
+  `,
 ];
 
 export function openDb(file: string): DB {
@@ -378,15 +400,22 @@ export function openDb(file: string): DB {
   return db;
 }
 
-// Run fn inside a transaction; roll back on any error.
+const txDepth = new WeakMap<DB, number>();
+
+// Run fn inside a transaction (or savepoint when nested); roll back on any error.
 export function tx<T>(db: DB, fn: () => T): T {
-  db.exec('BEGIN');
+  const depth = txDepth.get(db) ?? 0;
+  const sp = depth > 0 ? `sp_${depth}` : null;
+  db.exec(sp ? `SAVEPOINT ${sp}` : 'BEGIN');
+  txDepth.set(db, depth + 1);
   try {
     const out = fn();
-    db.exec('COMMIT');
+    db.exec(sp ? `RELEASE SAVEPOINT ${sp}` : 'COMMIT');
     return out;
   } catch (err) {
-    db.exec('ROLLBACK');
+    db.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}` : 'ROLLBACK');
     throw err;
+  } finally {
+    if (depth === 0) txDepth.delete(db); else txDepth.set(db, depth);
   }
 }

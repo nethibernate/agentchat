@@ -2,11 +2,12 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, relative } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate';
+import { strFromU8, strToU8, zipSync, type Zippable } from 'fflate';
 import { z } from 'zod';
 import type { AgentDefInfo, DefLibrary, User, Workspace } from '@agentchat/shared';
 import { HttpError, type Store } from './store.ts';
 import { composeDef, DefinitionLibrary, fromClaudeSubagent, ID_RULE, interpret, parseFrontmatter, type ModelLookup, type Where } from './agents/library.ts';
+import { unzipBounded, ZipError } from './zip.ts';
 
 // The AI member library: definition files and skills in the project /
 // personal / workspace / global folders. Everyone keeps their own roles in
@@ -138,7 +139,11 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
       const bytes = Buffer.from(f.data, 'base64');
       if (/\.zip$/i.test(f.name)) {
         let entries: Record<string, Uint8Array>;
-        try { entries = unzipSync(new Uint8Array(bytes)); } catch { throw new HttpError(400, `${f.name} 不是有效的 zip 文件`); }
+        try {
+          entries = unzipBounded(new Uint8Array(bytes), { maxEntries: 500, maxBytes: 32 * 1024 * 1024, label: f.name });
+        } catch (e) {
+          throw new HttpError(400, e instanceof ZipError ? e.message : `${f.name} 不是有效的 zip 文件`);
+        }
         for (const [path, data] of Object.entries(entries)) {
           const p = path.replace(/\\/g, '/').replace(/^\.\//, '');
           if (p.endsWith('/')) continue;

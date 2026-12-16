@@ -10,12 +10,11 @@ import { renderPrompt, systemAppend } from './prompt.ts';
 import { repoName, type TreeOutcome } from './workspace.ts';
 import { runtimeKind } from './catalog.ts';
 import type { GroupToolServer } from './mcp-http.ts';
-import type { AgentHost, BranchQuery, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
+import type { AgentHost, BranchQuery, DiffQuery, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
 import { samePath } from '../git/worktree.ts';
 import { LocalHost } from './local-host.ts';
 import { catalogLookup, ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
 import { describeModel } from './model-meta.ts';
-import { larkCli } from './lark.ts';
 import type { Triage, TriageInput } from './triage.ts';
 
 // Mutable so tests can shorten the timings.
@@ -186,7 +185,7 @@ export class AgentRunner {
       // Another program now runs this member: its old conversation cannot be
       // continued, so it starts over with the recent chat history.
       this.store.setAgentSession(memberId, null);
-      this.store.setLastSeen(memberId, 0);
+      this.store.resetLastSeen(memberId, 0);
       this.post(agent.groupId, `ℹ ${agent.name} 改用 ${model.id}（${model.client}），开始新的会话。`);
     }
     this.store.updateAgentDef(memberId, snapshot, model, info.effort);
@@ -241,7 +240,7 @@ export class AgentRunner {
       // The owner reads everything new on its turn, listened-in messages included.
       if (owner && targets.some(t => t.id === owner.id)) this.cancelListen(gid);
       // A person asking an AI whose account was out of usage: try again now.
-      for (const a of targets) this.liftLimit(this.runtimeOf(a.id), a.id);
+      for (const a of targets) this.liftLimit(this.limitKey(a.id), a.id);
       for (const a of targets) this.wake(a.id);
       if (changed && !targets.length) this.hub.groupChanged(gid);
       return;
@@ -314,7 +313,7 @@ export class AgentRunner {
       .filter(m => m.kind === 'text' && m.status === 'done' && byId.get(m.senderId ?? '')?.kind === 'human' && !m.mentions.length);
     const last = fresh[fresh.length - 1];
     if (!last) return;
-    const seen = () => this.store.getAgent(owner.id).lastSeenId >= last.id;
+    const seen = () => this.store.getAgent(owner.id).lastSeenId >= this.store.messageSeq(last.id);
     if (seen()) return;                              // woken for something else since: it read them
     const group = this.store.getGroup(gid, '');
     if (!group.listen || overBudget(group)) return;
@@ -453,27 +452,34 @@ export class AgentRunner {
     return this.store.getAgent(memberId).runtime ?? 'claude-code';
   }
 
+  // Scope usage limits by (computer, runtime): one person's laptop hitting a
+  // Claude limit must not pause colleagues' computers or the Hub's own account.
+  private limitKey(memberId: string, runtime = this.runtimeOf(memberId)): string {
+    return `${this.store.nodeOfMember(memberId) ?? 'hub'}:${runtime}`;
+  }
+
   // Its runtime is out of usage: wait for the reset instead of failing again.
   private holdForLimit(memberId: string): boolean {
-    const l = this.limited.get(this.runtimeOf(memberId));
+    const l = this.limited.get(this.limitKey(memberId));
     if (!l) return false;
     l.waiting.add(memberId);
     return true;
   }
 
   // A turn ended because the account behind its runtime is out of usage. Hold
-  // every member on that runtime until the reset (keyed by the runtime string:
-  // claude-code:deepseek is another account than claude-code), tell each group once.
+  // every member sharing that computer + runtime until the reset (keyed by
+  // `<node|hub>:<runtime>`), tell each group once.
   private limitReached(agent: AgentRow, err: string, limit: UsageLimit): void {
     const runtime = agent.runtime ?? 'claude-code';
+    const key = this.limitKey(agent.id, runtime);
     const until = limit.resetsAt ? Math.max(limit.resetsAt, Date.now()) + LIMITS.usageLimitMarginMs : Date.now() + LIMITS.usageLimitRetryMs;
-    let l = this.limited.get(runtime);
+    let l = this.limited.get(key);
     if (!l || l.until < until) {
       if (l) clearTimeout(l.timer);
-      const timer = setTimeout(() => this.liftLimit(runtime), until - Date.now());
+      const timer = setTimeout(() => this.liftLimit(key), until - Date.now());
       timer.unref?.();
       l = { until, waiting: l?.waiting ?? new Set(), told: l?.told ?? new Set(), timer };
-      this.limited.set(runtime, l);
+      this.limited.set(key, l);
     }
     l.waiting.add(agent.id);
     const gid = agent.groupId;
@@ -482,20 +488,20 @@ export class AgentRunner {
     const when = limit.resetsAt
       ? `预计 ${fmtClock(until)} 恢复，到时自动继续（这期间服务重启的话，发一条消息即可）`
       : `${fmtAge(until - Date.now())}后自动再试`;
-    // The owner on another account can hand the work to someone else.
+    // The owner on another account (or another computer) can hand the work to someone else.
     const owner = this.store.owner(gid);
-    const ownerElsewhere = owner && owner.id !== agent.id && this.runtimeOf(owner.id) !== runtime ? owner : null;
+    const ownerElsewhere = owner && owner.id !== agent.id && this.limitKey(owner.id) !== key ? owner : null;
     this.tellCreators(gid, `⏸ ${agent.name} 的账号额度用完了（${err.slice(0, 120)}），${when}。想马上再试就发一条消息 @ 它。${ownerElsewhere ? `已请群主 ${ownerElsewhere.name} 看要不要换人接手。` : ''}`);
     if (ownerElsewhere && this.countRound(gid)) this.wake(ownerElsewhere.id);
   }
 
   // The reset time came, or a person asked again: wake whoever was held
   // (except `wokenAnyway`, about to be woken by the caller).
-  private liftLimit(runtime: string, wokenAnyway?: string): void {
-    const l = this.limited.get(runtime);
+  private liftLimit(key: string, wokenAnyway?: string): void {
+    const l = this.limited.get(key);
     if (!l) return;
     clearTimeout(l.timer);
-    this.limited.delete(runtime);
+    this.limited.delete(key);
     for (const id of l.waiting) {
       if (id === wokenAnyway) continue;
       try { this.wake(id); } catch { /* left the group meanwhile */ }
@@ -525,6 +531,10 @@ export class AgentRunner {
     const group = this.store.getGroup(groupId, '');
     const message = op.op === 'merge' ? `合并 ${q.branch} 到 ${op.into}\n\nAgentChat · 群聊「${group.name}」· ${by}` : '';
     return this.host.branchOp(q, op, by, message);
+  }
+
+  fileDiff(q: DiffQuery): Promise<{ diff: string; truncated: boolean } | null> {
+    return this.host.fileDiff(q);
   }
 
   // Free the disk a group's worktrees take; the group stays. Only members not
@@ -563,6 +573,46 @@ export class AgentRunner {
     // Woken while being cleaned: take the turn now.
     for (const id of ids) if (this.queued.delete(id)) this.wake(id);
     return out;
+  }
+
+  // Remove one AI member from a group: refuse while busy, expire its pending
+  // approvals, remove its worktrees (keeping unmerged branches), then delete the member record.
+  async removeMember(groupId: string, memberId: string, actor: Member): Promise<{ notices: Message[]; keptBranches: string[] }> {
+    if (this.running.has(memberId) || this.starting.has(memberId) || this.cleaning.has(memberId) || this.compacting.has(memberId)) {
+      throw new HttpError(409, '这个 AI 正在工作、压缩或清理中，先停止它再移出');
+    }
+    this.closing.add(memberId);
+    this.queued.delete(memberId);
+    this.listening.delete(memberId);
+    try {
+      for (const card of this.store.pendingApprovalsIn(groupId)) {
+        if (card.meta.approval?.memberId !== memberId) continue;
+        const id = card.meta.approval.id;
+        const answer = this.approvals.get(id);
+        this.approvals.delete(id);
+        const auditId = this.approvalAudit.get(id);
+        this.approvalAudit.delete(id);
+        const m = this.store.decideApproval(id, 'expired');
+        if (m) {
+          if (auditId) this.store.settleAudit(auditId, 'expired', null);
+          this.hub.messageChanged(m);
+          this.hub.notificationsRead(this.store.markNotificationsRead({ messageId: m.id }));
+        }
+        answer?.(false);
+      }
+      const trees = this.store.listWorktrees(groupId).filter(t => t.memberId === memberId);
+      const removed = trees.length ? await this.host.removeTrees(groupId, trees) : [];
+      const keptBranches = removed.filter(r => r.branchKept || !r.removed).map(r => `${repoName(r.repo)}：${r.branch}`);
+      const notices = this.store.removeAgentMember(groupId, memberId, actor);
+      return { notices, keptBranches };
+    } finally {
+      this.closing.delete(memberId);
+      this.failures.delete(memberId);
+      this.capNoticed.delete(memberId);
+      this.unavailableNoticed.delete(memberId);
+      this.conflictTries.delete(memberId);
+      for (const l of this.limited.values()) l.waiting.delete(memberId);
+    }
   }
 
   // Delete a group: stop its AI members, refuse what waits on a person, let
@@ -663,7 +713,14 @@ export class AgentRunner {
   // requests: the policy (read live), the audit log, and people's approval.
   private permits(groupId: string, memberId: string): PermitHooks {
     return {
-      policy: async () => ({ tier: this.tierFor(groupId, memberId), rules: this.store.listRules(groupId) }),
+      policy: async () => {
+        // Group-wide "always allow" rules are set by Hub creators; they apply
+        // only when this AI's approvers are Hub creators (never bypassing
+        // another member's personal AI or def-based group owner).
+        const approvers = this.store.approversFor(groupId, memberId);
+        const rules = approvers.length > 0 && approvers.every(uid => this.store.isOwnerUser(uid)) ? this.store.listRules(groupId) : [];
+        return { tier: this.tierFor(groupId, memberId), rules };
+      },
       audit: async e => this.store.audit(groupId, e),
       ask: (req, detail, reason, kind, rule, auditId) => this.askApproval(groupId, memberId, req, detail, reason, kind, rule, auditId),
     };
@@ -675,7 +732,7 @@ export class AgentRunner {
     const agent = this.store.getAgent(memberId);
     if (this.running.has(memberId) || this.starting.has(memberId)) throw new HttpError(409, `${agent.name} 正在工作，先停止它`);
     this.store.setAgentSession(memberId, null);
-    this.store.setLastSeen(memberId, 0);
+    this.store.resetLastSeen(memberId, 0);
     this.store.setContext(memberId, null);
     return this.store.systemNotice(agent.groupId, `${by.name} 让 ${agent.name} 重新开始会话：下一轮从最近的群消息和任务看板开始`);
   }
@@ -871,8 +928,8 @@ export class AgentRunner {
 
     const fresh = agent.lastSeenId === 0 || !agent.sessionId;
     const since = fresh ? 0 : agent.lastSeenId;
-    const fetched = this.store.messagesAfter(groupId, since, fresh ? LIMITS.historyOnJoin : LIMITS.historyMax);
-    const omitted = Math.max(0, this.store.countChatAfter(groupId, since) - fetched.length);
+    const { messages: fetched, maxSeq } = this.store.messagesAfterSeq(groupId, since, fresh ? LIMITS.historyOnJoin : LIMITS.historyMax);
+    const omitted = Math.max(0, this.store.countChatAfterSeq(groupId, since) - fetched.length);
     const history = fetched.filter(m => m.senderId !== memberId || fresh);
     if (!history.length) return;
     // Which newer group tools this member can call this turn. Codex threads keep
@@ -926,7 +983,6 @@ export class AgentRunner {
 
     // The group was deleted while this turn was being set up.
     if (this.closing.has(memberId)) { prepared.release(); return; }
-    const lastId = history[history.length - 1]!.id;
     const turnStart = Date.now();
     const abort = new AbortController();
     const reply = this.store.startAgentMessage(groupId, memberId);
@@ -934,7 +990,7 @@ export class AgentRunner {
     this.running.set(memberId, run);
     started();
     this.store.setAgentState(memberId, 'busy');
-    this.store.setLastSeen(memberId, lastId);
+    this.store.setLastSeen(memberId, maxSeq);
     this.hub.groupChanged(groupId, [reply]);
 
     const msg: Message = { ...reply };
@@ -952,7 +1008,7 @@ export class AgentRunner {
     let usageLimit: UsageLimit | undefined;
     let savedAt = Date.now();
     const flush = () => {
-      if (!dirty) return;
+      if (!dirty || msg.status !== 'streaming') return;
       dirty = false;
       msg.body = compose(segment || lastSegment);
       msg.meta = { ...msg.meta, tools: [...tools] };
@@ -978,14 +1034,16 @@ export class AgentRunner {
         return '问题会附在你这条回复下面，并通知对方；回答会作为一条新消息 @ 你。现在在回复里说明背景，然后结束本轮。';
       },
       owner: isOwner ? this.ownerActions(groupId, me, workspace) : undefined,
-      // Feishu: lark-cli run here, as the user (see lark.ts), after the usual command approval.
-      lark: {
+      // Feishu: lark-cli runs on the computer hosting this turn (with that user's login and cwd).
+      lark: dirs.lark && prepared.runLark ? {
         cwd: dirs.cwd,
         signal: abort.signal,
         approve: req => prepared.approve({ ...req, signal: abort.signal }),
-      },
+        exec: args => prepared.runLark!(args, abort.signal),
+      } : undefined,
     });
     const skillRoot = dirs.skillRoot;
+    const activeSkills = dirs.skills ?? skills;
     const textFailures: string[] = [];
 
     try {
@@ -997,7 +1055,7 @@ export class AgentRunner {
           dirLines: dirs.lines, conflicts: dirs.conflicts, usesWorktrees: dirs.usesWorktrees, permission: this.tierFor(groupId, memberId),
           tasks: group.tasks, history, fresh,
           updatedInstructions: def?.instructionsChanged && !fresh ? def.snapshot.instructions : undefined,
-          skillList: skills.length && !skillRoot ? skills : undefined,
+          skillList: activeSkills.length && !skillRoot ? activeSkills : undefined,
           owner: isOwner ? {
             invite: group.ownerInvite, create: group.ownerCreate,
             invitable: group.ownerInvite === 'deny' ? [] : this.invitable(groupId, workspace).map(a => `- ${a.name}（${a.id}，${DEF_SCOPE_LABEL[a.scope]}）：${a.description || '（没有说明）'}（${a.model}${a.effort ? ' · ' + a.effort : ''}${a.access === 'read' ? '，只读' : ''}）`),
@@ -1007,7 +1065,7 @@ export class AgentRunner {
           omitted,
           canReadFull, canAsk, goal: group.goal, decisions: group.decisions,
           collab: group.mode === 'collab' ? { phase: group.phase, docs: group.docs, where: this.whereMembers(members) } : undefined,
-          lark: !larkCli() ? undefined : kind !== 'codex' || codexRev(4) ? 'tool' : 'restart',
+          lark: !dirs.lark ? undefined : kind !== 'codex' || codexRev(4) ? 'tool' : 'restart',
         }),
         systemAppend: systemAppend(agent.name, def?.snapshot, kind),
         resumeId: agent.sessionId,
@@ -1080,6 +1138,7 @@ export class AgentRunner {
             break;
         }
       }
+      clearInterval(timer);
       if (msg.status === 'streaming') {
         msg.status = abort.signal.aborted ? 'error' : 'done';
         msg.body = compose(segment || lastSegment);
@@ -1145,7 +1204,9 @@ export class AgentRunner {
       prepared.release();
       this.running.delete(memberId);
       this.store.setAgentState(memberId, 'idle');
-      this.store.setLastSeen(memberId, saved.id);
+      // Keep last_seen_id at the watermark read when this turn started (maxSeq):
+      // advancing to saved.seq would skip messages that arrived while this turn
+      // was running (their seq < saved.seq). Own replies are filtered on read.
       this.hub.messageChanged(saved);
       // The agent sees why next turn.
       if (textFailures.length) this.post(groupId, `⚠ ${agent.name} 的群工具调用没有成功：${textFailures.join('；')}`);

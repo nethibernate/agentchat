@@ -7,6 +7,7 @@ import type { Hub } from '../hub.ts';
 import { HttpError, type Store } from '../store.ts';
 import { NODE_PROTOCOL, Peer, type Wire } from './peer.ts';
 import type { NodeRegistry } from './remote-host.ts';
+import { attachHeartbeat } from '../ws-heartbeat.ts';
 
 // "My computers": pair a computer with a one-time code, list and remove
 // them, and the socket a paired computer keeps open to the Hub.
@@ -18,9 +19,9 @@ export const normalizeCode = (c: string) => c.toUpperCase().replace(/[^A-Z0-9]/g
 
 export function registerNodeRoutes(app: FastifyInstance, ctx: {
   store: Store; nodes: NodeRegistry; hub: Hub; requireUser: (req: FastifyRequest) => User;
-  userOf: (id: string) => UserInfo | undefined; throttle: Throttle;
+  userOf: (id: string) => UserInfo | undefined; throttle: Throttle; heartbeatMs?: number;
 }) {
-  const { store, nodes, hub, requireUser, userOf, throttle } = ctx;
+  const { store, nodes, hub, requireUser, userOf, throttle, heartbeatMs } = ctx;
 
   app.get('/api/nodes', async req => ({ nodes: store.listNodes(requireUser(req).id) }));
 
@@ -71,10 +72,13 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
     const node = token ? store.nodeForToken(token) : null;
     if (!node) return socket.close(4401, 'unauthorized');
     if (userOf(node.userId)?.disabled) return socket.close(4403, 'user disabled');
+    attachHeartbeat(socket, heartbeatMs);
     const peer = new Peer(socket as unknown as Wire);
     // The node says hello first; until then it gets nothing else.
     let ready = false;
     const timer = setTimeout(() => { if (!ready) peer.close(4408, 'no hello'); }, 10_000);
+    timer.unref?.();
+    peer.onClose(() => clearTimeout(timer));
     peer.handle('hello', (p: { protocol?: unknown; kinds?: unknown }) => {
       if (ready) throw new Error('已经连上了');
       if (p.protocol !== NODE_PROTOCOL) {

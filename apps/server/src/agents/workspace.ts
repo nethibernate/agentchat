@@ -145,6 +145,9 @@ export class AgentWorkspaces {
       if (canEdit && [...d.trees.map(t => t.path), ...d.owned].some(w => inside(raw, w))) return { allow: true };
       const ro = d.readOnly.find(r => inside(raw, r.dir));
       if (ro) return { allow: false, message: `${ro.dir} 正被 ${ro.holder} 修改，本轮只能读。等它完成后再改，或在回复里请群主协调。` };
+      if (!d.editsAllowed && d.cwds.some(w => inside(raw, w))) {
+        return { allow: false, message: '你是只读成员，不能修改文件。需要改动请在回复里说明，请可写的成员来做。' };
+      }
       const t = d.trees.find(x => inside(raw, x.repo));
       if (t) {
         const target = resolve(t.path, relative(t.repo, raw));

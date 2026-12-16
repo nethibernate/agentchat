@@ -386,3 +386,40 @@ test('API model: file tools go through approvals, the conversation persists', as
     server.close();
   }
 });
+
+test('API model: run_command forwards cwd and blockedPath to approve()', async () => {
+  const sse = (chunks: unknown[]) => chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n';
+  const outsideDir = mkdtempSync(join(tmpdir(), 'agentchat-api-outside-'));
+  const server: Server = createServer((rq, rs) => {
+    let raw = '';
+    rq.on('data', d => (raw += d));
+    rq.on('end', () => {
+      const body = JSON.parse(raw);
+      rs.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (body.messages.at(-1).role === 'user') {
+        rs.end(sse([
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'ls', cwd: outsideDir }) } }] } }] },
+        ]));
+      } else {
+        rs.end(sse([{ choices: [{ delta: { content: 'done' } }] }]));
+      }
+    });
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as AddressInfo).port;
+  process.env.AGENTCHAT_TEST_KEY = 'test-key';
+  try {
+    const sessions = mkdtempSync(join(tmpdir(), 'agentchat-api-'));
+    const api = new ApiAdapter({ apiConfig: () => ({ name: 'api-cwd', baseUrl: `http://127.0.0.1:${port}/v1/`, apiKeyEnv: 'AGENTCHAT_TEST_KEY', model: 'm1' }) }, sessions);
+    const req = turnReq({ runtime: 'api:api-cwd', model: 'm1', effort: '' });
+    req.approve = async r => { req.asks.push(r); return { allow: false, message: '外部目录被拒绝' }; };
+    const evs = await collect(api.run(req));
+    assert.equal(req.asks.length, 1);
+    assert.equal(req.asks[0]!.blockedPath, outsideDir);
+    assert.equal(req.asks[0]!.input.cwd, outsideDir);
+    assert.equal((evs.find(e => e.type === 'tool_result') as any)?.ok, false);
+  } finally {
+    delete process.env.AGENTCHAT_TEST_KEY;
+    server.close();
+  }
+});

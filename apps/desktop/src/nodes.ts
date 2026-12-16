@@ -10,7 +10,7 @@ import { resourceEnv } from './server.ts';
 // the group run here, on this person's folders. Same code and same node.json
 // as `npm run node`, one utility process and one folder per Hub.
 
-interface NodeFile { hub: string; token: string; nodeId: string; name: string; allowedDirs: string[] }
+interface NodeFile { hub: string; token: string; nodeId: string; name: string; allowedDirs: string[]; ceiling?: string }
 export type NodeState =
   | { state: 'connecting' } | { state: 'online'; user: string; name: string; kinds: string[] }
   | { state: 'offline'; error?: string } | { state: 'refused'; why: string; error: string };
@@ -88,7 +88,7 @@ export const nodes = {
     const old = read(origin);
     stop(origin);
     refused.delete(origin);
-    writeJson(file(origin), { hub: origin, token: body.token, nodeId: body.node.id, name: body.node.name, allowedDirs: old?.allowedDirs ?? [] });
+    writeJson(file(origin), { hub: origin, token: body.token, nodeId: body.node.id, name: body.node.name, allowedDirs: old?.allowedDirs ?? [], ...(old?.ceiling ? { ceiling: old.ceiling } : {}) });
     start(origin);
     changed();
     return nodes.status(origin);

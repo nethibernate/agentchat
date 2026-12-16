@@ -8,6 +8,7 @@ import WebSocket from 'ws';
 import { FakeAdapter, callTool, reply, type Script } from '../src/agents/fake.ts';
 import type { TurnRequest } from '../src/agents/adapter.ts';
 import { NodeAgent } from '../src/node/client.ts';
+import { ModelCatalog } from '../src/agents/catalog.ts';
 import { Peer, type Wire } from '../src/node/peer.ts';
 import { agentHarness } from './harness.ts';
 import type { Client } from './helpers.ts';
@@ -59,7 +60,7 @@ async function computer(p: Person, repoName: string): Promise<Computer> {
   const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${claim.token}` } });
   await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
   const fake = new FakeAdapter((req, i) => scripts[p.name]!(req, i));
-  const agent = new NodeAgent({ adapters: { 'claude-code': fake }, dataDir: home, worktreeRoot: join(home, 'wt'), allowedDirs: () => [dir] });
+  const agent = new NodeAgent({ adapters: { 'claude-code': fake }, dataDir: home, worktreeRoot: join(home, 'wt'), allowedDirs: () => [dir], catalog: new ModelCatalog({ detect: false }) });
   const hello = await agent.attach(new Peer(ws as unknown as Wire), `${p.name}-pc`);
   assert.equal(hello.user, p.name);
   return { fake, repo: dir, ws, nodeId: claim.node.id };

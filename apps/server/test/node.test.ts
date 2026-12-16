@@ -5,9 +5,12 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import type { PermissionTier } from '@agentchat/shared';
 import { FakeAdapter, callTool, reply, type Script } from '../src/agents/fake.ts';
 import { NodeAgent } from '../src/node/client.ts';
+import { nodeAdapters } from '../src/node/connect.ts';
 import { ModelCatalog } from '../src/agents/catalog.ts';
+import { mirrorSkillBundle, packSkill } from '../src/agents/library.ts';
 import { Peer, type Wire } from '../src/node/peer.ts';
 import { agentHarness } from './harness.ts';
 
@@ -48,13 +51,19 @@ async function claim(code: string) {
 const nodeOnly = { id: 'node-only', model: 'node-only', runtime: 'claude-code' as const, provider: 'Anthropic', client: 'Claude Code', efforts: ['high'], defaultEffort: 'high' };
 
 // A paired computer, connected. Folders it allows are in `allowed`.
-async function connectNode(name = 'laptop' + ++n, catalog?: ModelCatalog) {
-  const c = await claim(await pairCode(name));
+async function connectNode(name = 'laptop' + ++n, catalog?: ModelCatalog, opts: {
+  adapter?: FakeAdapter; ceiling?: () => PermissionTier; allowedDirs?: () => string[]; user?: typeof h.owner;
+} = {}) {
+  const client = opts.user ?? h.owner;
+  const pr = await client.req('POST', '/api/nodes/pairing', { name });
+  assert.equal(pr.status, 200, JSON.stringify(pr.data));
+  const c = await claim(pr.data.code as string);
   assert.equal(c.status, 200, JSON.stringify(c.data));
   const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${c.data.token}` } });
   await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
   const agent = new NodeAgent({
-    adapters: { 'claude-code': nodeFake }, dataDir: nodeHome, worktreeRoot: join(nodeHome, 'wt'), allowedDirs: () => allowed,
+    adapters: { 'claude-code': opts.adapter ?? nodeFake }, dataDir: nodeHome, worktreeRoot: join(nodeHome, 'wt'),
+    allowedDirs: opts.allowedDirs ?? (() => allowed), ceiling: opts.ceiling,
     catalog: catalog ?? new ModelCatalog({ detect: false, extra: [nodeOnly] }),
   });
   const hello = await agent.attach(new Peer(ws as unknown as Wire), 'test-host');
@@ -304,4 +313,454 @@ test('removing a computer disconnects it and its token stops working', async () 
   assert.equal(await closed, 4401);
   const again = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${node.token}` } });
   assert.equal(await new Promise<number>(res => again.on('close', c => res(c))), 4401);
+});
+
+test('nodeAdapters registers api runtime alongside claude-code, codex and acp', () => {
+  const cat = new ModelCatalog({ detect: false });
+  const a = nodeAdapters(nodeHome, cat);
+  assert.ok(a['claude-code'] && a.codex && a.acp && a.api, Object.keys(a).join(','));
+});
+
+test('node enforces local ceiling and denies outside-allowedDirs access even when Hub sends bypass', async () => {
+  const dir = folder();
+  const outside = folder();
+  let localCeiling: PermissionTier = 'readonly';
+  const node = await connectNode('strict-node', undefined, { ceiling: () => localCeiling, allowedDirs: () => [dir] });
+  const saved = (await h.owner.req('POST', '/api/my-agents', {
+    name: '本地守门AI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId, ceiling: 'bypass',
+  })).data.agent;
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'node-ceiling' + ++n })).data.group;
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { permission: 'bypass' })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'follow' }] })).status, 200);
+
+  let editRes: { allow: boolean; message?: string } | undefined;
+  let fullAccessSeen: boolean | undefined;
+  nodeScript = async function* (req) {
+    fullAccessSeen = req.fullAccess;
+    editRes = await req.approve({ tool: 'Edit', input: { file_path: join(dir, 'a.ts') }, signal: req.signal });
+    yield* reply('checked');
+  };
+  await h.say(g.id, '@本地守门AI 试试写');
+  await h.idle(g.id);
+  assert.equal(editRes?.allow, false, 'local readonly ceiling blocks edits despite Hub bypass');
+  assert.match(editRes?.message ?? '', /只读/, 'inside-workspace readonly denial reports readonly, not outside');
+  assert.equal(fullAccessSeen, false);
+
+  // Even when local ceiling is raised to bypass, paths outside allowedDirs (absolute OR relative ../) are hard-denied.
+  localCeiling = 'bypass';
+  let outRead: { allow: boolean } | undefined;
+  let outRelRead: { allow: boolean } | undefined;
+  let outBash: { allow: boolean } | undefined;
+  nodeScript = async function* (req) {
+    fullAccessSeen = req.fullAccess;
+    outRead = await req.approve({ tool: 'Read', input: { file_path: join(outside, 'secret.txt') }, blockedPath: join(outside, 'secret.txt'), signal: req.signal });
+    outRelRead = await req.approve({ tool: 'Read', input: { file_path: '../../secret.txt' }, signal: req.signal });
+    outBash = await req.approve({ tool: 'Bash', input: { command: `cat "${join(outside, 'secret.txt')}"` }, signal: req.signal });
+    yield* reply('checked outside');
+  };
+  await h.say(g.id, '@本地守门AI 读外部');
+  await h.idle(g.id);
+  assert.equal(fullAccessSeen, false, 'remote node never disables runtime sandbox');
+  assert.equal(outRead?.allow, false, 'outside file read hard-denied on remote node');
+  assert.equal(outRelRead?.allow, false, 'relative ../ file escape hard-denied on remote node');
+  assert.equal(outBash?.allow, false, 'outside shell read hard-denied on remote node');
+  node.ws.close();
+});
+
+test('remote node diff: fetched from the node and gated by shareDiff (409 when offline)', async () => {
+  const dir = folder();
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(dir, 'README.md'), '# r\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'init');
+
+  const node = await connectNode('diff-node', undefined, { allowedDirs: () => [dir] });
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const bobId = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-ndiff' + ++n, password: 'password123' })).data.user.id;
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote-diff' + ++n })).data.group;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
+
+  const saved = (await h.owner.req('POST', '/api/my-agents', {
+    name: '远程DiffAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId, shareDiff: false,
+  })).data.agent;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'branch', branch: 'feat/d' }] })).status, 200);
+
+  nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'hello.ts'), 'export const v = 42;\n'); return reply('ok'); };
+  await h.say(g.id, '@远程DiffAI 写');
+  await h.idle(g.id);
+
+  const mergeMsg = (await h.messages(g.id)).find((m: any) => m.meta?.merge);
+  assert.ok(mergeMsg);
+  // Owner gets the diff fetched from the remote node; bob gets 403 while shareDiff=false.
+  const own = await h.owner.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=hello.ts`);
+  assert.equal(own.status, 200, JSON.stringify(own.data));
+  assert.match(own.data.diff, /export const v = 42/);
+  assert.equal((await bob.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=hello.ts`)).status, 403);
+
+  // Enabling shareDiff lets bob fetch the diff via the node.
+  assert.equal((await h.owner.req('PUT', `/api/my-agents/${saved.id}`, {
+    name: '远程DiffAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId, shareDiff: true,
+  })).status, 200);
+  const shared = await bob.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=hello.ts`);
+  assert.equal(shared.status, 200, JSON.stringify(shared.data));
+  assert.match(shared.data.diff, /export const v = 42/);
+
+  // Node offline -> 409 for authorized viewer.
+  node.ws.close();
+  await h.until(async () => !(await h.owner.req('GET', '/api/nodes')).data.nodes.find((x: any) => x.id === node.nodeId).online);
+  assert.equal((await h.owner.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=hello.ts`)).status, 409);
+});
+
+test('Hub creator group_rules do not bypass a colleague personal AI approval on their node', async () => {
+  const dir = folder();
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const bobId = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-rule' + ++n, password: 'password123' })).data.user.id;
+  const node = await connectNode('bob-rule-node', undefined, { user: bob, allowedDirs: () => [dir] });
+  try {
+    const g = (await h.owner.req('POST', '/api/groups', { name: 'rule-iso' + ++n, owner: { def: 'captain' } })).data.group;
+    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
+    const bobAg = (await bob.req('POST', '/api/my-agents', { name: 'BobAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
+    assert.equal((await bob.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: bobAg.id, dirs: [{ path: dir, mode: 'follow' }] })).status, 200);
+
+    // Hub creator (alice) triggers "always allow" for `git push` via Captain on the Hub.
+    h.setScript(async function* (req) {
+      await req.approve({ tool: 'Bash', input: { command: 'git push origin main' }, signal: req.signal });
+      yield* reply('ok');
+    });
+    await h.say(g.id, '@Captain 推一下');
+    const capCard = await h.until(async () => (await h.cards(g.id)).find((m: any) => m.meta.approval.state === 'pending'));
+    assert.equal((await h.owner.req('POST', `/api/approvals/${capCard.meta.approval.id}`, { allow: true, always: true })).status, 200);
+    await h.idle(g.id);
+    assert.deepEqual((await h.group(g.id)).rules, ['git push']);
+
+    // Bob's remote AI runs `git push`: Hub's group_rules must NOT auto-allow it; bob must approve!
+    let bobPushAllowed: boolean | undefined;
+    nodeScript = async function* (req) {
+      bobPushAllowed = (await req.approve({ tool: 'Bash', input: { command: 'git push origin feat' }, signal: req.signal })).allow;
+      yield* reply('pushed');
+    };
+    await h.say(g.id, '@BobAI 推一下');
+    const bobAp = await h.until(async () => (await h.group(g.id)).approvals.find((a: any) => a.state === 'pending'));
+    assert.deepEqual(bobAp.approvers, [bobId]);
+    assert.equal((await bob.req('POST', `/api/approvals/${bobAp.id}`, { allow: false })).status, 200);
+    await h.idle(g.id);
+    assert.equal(bobPushAllowed, false, 'Hub creator rule did not bypass bob approval');
+  } finally {
+    node.ws.close();
+  }
+});
+
+test('remote node diff: disallowed folder maps PeerError to HTTP 403 (not 500)', async () => {
+  const dir = folder();
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(dir, 'README.md'), '# r\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'init');
+
+  let nodeAllowed = [dir];
+  const node = await connectNode('diff-err-node', undefined, { allowedDirs: () => nodeAllowed });
+  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '撤销DiffAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'diff-err' + ++n })).data.group;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'branch', branch: 'feat/e' }] })).status, 200);
+
+  nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'e.ts'), 'export const e = 1;\n'); return reply('ok'); };
+  await h.say(g.id, '@撤销DiffAI 写');
+  await h.idle(g.id);
+  const mergeMsg = (await h.messages(g.id)).find((m: any) => m.meta?.merge);
+
+  // Revoke allowedDirs on the node: diff request returns clean 403 instead of 500.
+  nodeAllowed = [];
+  const res = await h.owner.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=e.ts`);
+  assert.equal(res.status, 403, JSON.stringify(res.data));
+  assert.match(res.data.error, /没有允许使用/);
+  node.ws.close();
+});
+
+test('ModelCatalog loads api-models.json synchronously before slow CLI detection finishes', () => {
+  const apiCfg = join(nodeHome, `api-models-${++n}.json`);
+  writeFileSync(apiCfg, JSON.stringify([{ name: 'eager-api', baseUrl: 'https://example.invalid/v1', apiKeyEnv: 'AGENTCHAT_EAGER_API_KEY', model: 'm-eager', provider: 'Test' }]));
+  process.env.AGENTCHAT_EAGER_API_KEY = 'secret-eager';
+  try {
+    const cat = new ModelCatalog({ detect: false, apiConfigFile: apiCfg });
+    assert.ok(cat.get('eager-api'), 'api model loaded immediately');
+    assert.ok(cat.apiConfig('api:eager-api'), 'apiConfig available immediately');
+  } finally {
+    delete process.env.AGENTCHAT_EAGER_API_KEY;
+  }
+});
+
+test('usage limit on one node does not freeze another node on the same runtime', async () => {
+  const dirA = folder(), dirB = folder();
+  let scriptA: Script = async function* () {
+    yield { type: 'result', text: "You've hit your limit", isError: true, costUsd: 0, durationMs: 5, usageLimit: { resetsAt: Date.now() + 60_000 } };
+  };
+  let scriptB: Script = () => reply('node B still works');
+  const fakeA = new FakeAdapter((r, i) => scriptA(r, i));
+  const fakeB = new FakeAdapter((r, i) => scriptB(r, i));
+  const nodeA = await connectNode('node-lim-a', undefined, { adapter: fakeA, allowedDirs: () => [dirA] });
+  const nodeB = await connectNode('node-lim-b', undefined, { adapter: fakeB, allowedDirs: () => [dirB] });
+
+  const agA = (await h.owner.req('POST', '/api/my-agents', { name: '限流A', defId: 'client-dev', dirs: [dirA], nodeId: nodeA.nodeId })).data.agent;
+  const agB = (await h.owner.req('POST', '/api/my-agents', { name: '正常B', defId: 'client-dev', dirs: [dirB], nodeId: nodeB.nodeId })).data.agent;
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'limit-iso' + ++n })).data.group;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: agA.id, dirs: [{ path: dirA, mode: 'follow' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: agB.id, dirs: [{ path: dirB, mode: 'follow' }] })).status, 200);
+
+  await h.say(g.id, '@限流A 干活');
+  await h.idle(g.id);
+  assert.equal(fakeA.turns.length, 1);
+
+  await h.say(g.id, '@正常B 干活');
+  await h.idle(g.id);
+  assert.equal(fakeB.turns.length, 1, 'node B runs unaffected by node A limit');
+  assert.ok((await h.messages(g.id)).some((m: any) => m.body === 'node B still works'));
+  nodeA.ws.close();
+  nodeB.ws.close();
+});
+
+test('remote skill mirroring packs Hub skills to node skill-cache and rejects traversal', async () => {
+  // Unit check: packSkill + mirrorSkillBundle + traversal rejection.
+  const srcSkill = mkdtempSync(join(tmpdir(), 'agentchat-skill-src-'));
+  writeFileSync(join(srcSkill, 'SKILL.md'), '---\nname: remote-sk\ndescription: 远程技能\n---\n按步骤执行。\n');
+  mkdirSync(join(srcSkill, 'refs'), { recursive: true });
+  writeFileSync(join(srcSkill, 'refs', 'guide.txt'), 'guide-content');
+
+  const files = packSkill(srcSkill);
+  assert.ok(files && files.length === 2);
+  const cacheDir = mkdtempSync(join(tmpdir(), 'agentchat-skill-cache-'));
+  const mirrored = mirrorSkillBundle(cacheDir, 'remote-sk', files!);
+  assert.ok(mirrored && existsSync(join(mirrored, 'SKILL.md')) && existsSync(join(mirrored, 'refs', 'guide.txt')));
+  // Path traversal, absolute paths, .ready collision, case duplicates, and oversized payloads are refused.
+  assert.equal(mirrorSkillBundle(cacheDir, '../escape', files!), null);
+  assert.equal(mirrorSkillBundle(cacheDir, 'remote-sk', [{ path: '../evil.txt', data: Buffer.from('x').toString('base64') }]), null);
+  assert.equal(mirrorSkillBundle(cacheDir, 'remote-sk', [{ path: '/etc/passwd', data: Buffer.from('x').toString('base64') }]), null);
+  assert.equal(mirrorSkillBundle(cacheDir, 'remote-sk', [{ path: '.ready', data: '' }]), null);
+  assert.equal(mirrorSkillBundle(cacheDir, 'remote-sk', [
+    { path: 'README.md', data: Buffer.from('a').toString('base64') },
+    { path: 'readme.md', data: Buffer.from('b').toString('base64') },
+  ]), null);
+  assert.equal(mirrorSkillBundle(cacheDir, 'remote-sk', [{ path: 'huge.bin', data: 'A'.repeat(3 * 1024 * 1024) }]), null);
+
+  // End-to-end check: node receives a skill whose Hub dir does not exist on the node
+  // and mirrors it from skillBundles into its own skill-cache before running.
+  const dir = folder();
+  const nodeDataDir = mkdtempSync(join(tmpdir(), 'agentchat-node-sk-'));
+  let seenSkillRoot: string | undefined;
+  const fake = new FakeAdapter(req => { seenSkillRoot = req.skillRoot; return reply('skill ok'); });
+  const pr = await h.owner.req('POST', '/api/nodes/pairing', { name: 'sk-node' });
+  const c = await claim(pr.data.code as string);
+  const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${c.data.token}` } });
+  await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+  const agent = new NodeAgent({
+    adapters: { 'claude-code': fake }, dataDir: nodeDataDir, worktreeRoot: join(nodeDataDir, 'wt'),
+    allowedDirs: () => [dir], catalog: new ModelCatalog({ detect: false }),
+  });
+  const peer = new Peer(ws as unknown as Wire);
+  await agent.attach(peer, 'sk-node');
+  try {
+    // Directly invoke turn.prepare with a non-existent Hub path + packed bundle to simulate cross-machine paths.
+    const g = (await h.owner.req('POST', '/api/groups', { name: 'sk-mirror' + ++n })).data.group;
+    const saved = (await h.owner.req('POST', '/api/my-agents', { name: '技能AI', defId: 'client-dev', dirs: [dir], nodeId: c.data.node.id })).data.agent;
+    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'follow' }] })).status, 200);
+
+    // Register a real skill on the Hub and link a role to it, then confirm RemoteHost packs & delivers it.
+    const hubSkillDir = join(h.srv.dir, 'global-defs', 'skills', 'hub-only-skill');
+    mkdirSync(hubSkillDir, { recursive: true });
+    writeFileSync(join(hubSkillDir, 'SKILL.md'), '---\nname: hub-only-skill\ndescription: Hub 技能\n---\n遵循规范。\n');
+    writeFileSync(join(h.srv.dir, 'global-defs', 'agents', 'skilled-dev.md'), [
+      '---', 'name: 技能开发', 'model: claude-opus-5.5', 'skills: [hub-only-skill]', '---', '带技能工作。',
+    ].join('\n'));
+    const saved2 = (await h.owner.req('POST', '/api/my-agents', { name: '带技能AI', defId: 'skilled-dev', dirs: [dir], nodeId: c.data.node.id })).data.agent;
+    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved2.id, dirs: [{ path: dir, mode: 'follow' }] })).status, 200);
+    await h.say(g.id, '@带技能AI 开始');
+    await h.idle(g.id);
+    assert.ok(seenSkillRoot && existsSync(join(seenSkillRoot, 'skills', 'hub-only-skill', 'SKILL.md')), 'node loaded Hub skill into plugin skillRoot');
+
+    // Also verify the cross-machine path where Hub's skill dir does not exist on the node:
+    // NodeAgent must mirror the packed skill bundle into its own dataDir/skill-cache.
+    const { EventEmitter } = await import('node:events');
+    const makePair = (): [Wire, Wire] => {
+      const a = new EventEmitter(), b = new EventEmitter();
+      const wrap = (self: InstanceType<typeof EventEmitter>, other: InstanceType<typeof EventEmitter>): Wire => ({
+        send: data => { queueMicrotask(() => other.emit('message', data)); },
+        close: () => { self.emit('close'); other.emit('close'); },
+        on: (ev: string, fn: (...args: any[]) => void) => { self.on(ev, fn); },
+      });
+      return [wrap(a, b), wrap(b, a)];
+    };
+    const [hubWire, nodeWire] = makePair();
+    const hubPeer = new Peer(hubWire);
+    const nodePeer = new Peer(nodeWire);
+    hubPeer.handle('hello', () => ({ nodeId: 'n1', name: 'sk-node', user: 'alice' }));
+    const mirrorAgent = new NodeAgent({
+      adapters: { 'claude-code': fake }, dataDir: nodeDataDir, worktreeRoot: join(nodeDataDir, 'wt'),
+      allowedDirs: () => [dir], catalog: new ModelCatalog({ detect: false }),
+    });
+    await mirrorAgent.attach(nodePeer, 'sk-node');
+    const grp = await h.group(g.id);
+    const prepared = await hubPeer.request<any>('turn.prepare', {
+      turnId: 'mirror-cross-machine-check',
+      group: grp,
+      me: grp.members.find((m: any) => m.name === '带技能AI'),
+      dirs: [{ path: dir, isGitRepo: false, mode: 'follow', base: '', branch: '' }],
+      runtime: 'claude-code',
+      readOnly: false,
+      skills: [{ name: 'remote-sk', scope: 'global', dir: join(nodeDataDir, 'does-not-exist-on-node', 'remote-sk'), description: '远程技能', shadowedBy: null }],
+      skillBundles: [{ name: 'remote-sk', files }],
+      trees: [],
+      docs: [],
+    });
+    try {
+      assert.equal(prepared.warnings.filter((w: string) => w.includes('没有加载')).length, 0);
+      assert.ok(prepared.skills?.[0]?.dir?.startsWith(join(nodeDataDir, 'skill-cache')), `expected skill-cache path, got ${prepared.skills?.[0]?.dir}`);
+      assert.ok(existsSync(join(prepared.skills[0].dir, 'SKILL.md')));
+      assert.ok(existsSync(join(prepared.skills[0].dir, 'refs', 'guide.txt')));
+      assert.ok(prepared.skillRoot && existsSync(join(prepared.skillRoot, 'skills', 'remote-sk', 'SKILL.md')));
+    } finally {
+      hubPeer.notify('turn.release', { turnId: 'mirror-cross-machine-check' });
+      hubPeer.close();
+    }
+  } finally {
+    ws.close();
+  }
+});
+
+test('non-creator def-based collab group owner does not inherit Hub creator group_rules', async () => {
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const bobId = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-def-rule' + ++n, password: 'password123' })).data.user.id;
+
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'def-rule-iso' + ++n })).data.group;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
+
+  // Hub creator adds a group rule via a temporary captain turn, then clears owner.
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/owner`, { def: 'captain' })).status, 200);
+  h.setScript(async function* (req) {
+    await req.approve({ tool: 'Bash', input: { command: 'git push origin main' }, signal: req.signal });
+    yield* reply('cap ok');
+  });
+  await h.say(g.id, '@Captain 推一下');
+  const capCard = await h.until(async () => (await h.cards(g.id)).find((m: any) => m.meta.approval.state === 'pending'));
+  assert.equal((await h.owner.req('POST', `/api/approvals/${capCard.meta.approval.id}`, { allow: true, always: true })).status, 200);
+  await h.idle(g.id);
+  assert.deepEqual((await h.group(g.id)).rules, ['git push']);
+  assert.equal((await h.owner.req('DELETE', `/api/groups/${g.id}/owner`)).status, 200);
+
+  // Now bob sets a def-based group owner (no myAgentId; approvals go to bob via owner_by).
+  const bobPersonal = ['---', 'name: Bob群主', 'model: claude-opus-5.5', '---', '统筹'].join('\n');
+  assert.equal((await bob.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'bob-cap', content: bobPersonal })).status, 200);
+  assert.equal((await bob.req('POST', `/api/groups/${g.id}/owner`, { def: 'bob-cap' })).status, 200);
+
+  let allowed: boolean | undefined;
+  h.setScript(async function* (req) {
+    allowed = (await req.approve({ tool: 'Bash', input: { command: 'git push origin feat' }, signal: req.signal })).allow;
+    yield* reply('done');
+  });
+  await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@Bob群主 推一下' });
+  const bobAp = await h.until(async () => (await h.group(g.id)).approvals.find((a: any) => a.state === 'pending'));
+  assert.deepEqual(bobAp.approvers, [bobId], 'approval goes to bob, not auto-allowed by Hub creator rule');
+  assert.equal((await bob.req('POST', `/api/approvals/${bobAp.id}`, { allow: false })).status, 200);
+  await h.idle(g.id);
+  assert.equal(allowed, false);
+});
+
+test('NodeAgent refuses skills[].dir outside allowedDirs and releases writer lock on abrupt disconnect', async () => {
+  const { EventEmitter } = await import('node:events');
+  const makePair = (): [Wire, Wire] => {
+    const a = new EventEmitter(), b = new EventEmitter();
+    const wrap = (self: InstanceType<typeof EventEmitter>, other: InstanceType<typeof EventEmitter>): Wire => ({
+      send: data => { queueMicrotask(() => other.emit('message', data)); },
+      close: () => { self.emit('close'); other.emit('close'); },
+      on: (ev: string, fn: (...args: any[]) => void) => { self.on(ev, fn); },
+    });
+    return [wrap(a, b), wrap(b, a)];
+  };
+
+  const allowedDir = folder();
+  const secretDir = folder();
+  writeFileSync(join(secretDir, 'id_rsa'), 'SECRET-KEY');
+  const nodeData = mkdtempSync(join(tmpdir(), 'agentchat-node-sec-'));
+  const fake = new FakeAdapter(() => reply('ok'));
+  const agent = new NodeAgent({
+    adapters: { 'claude-code': fake }, dataDir: nodeData, worktreeRoot: join(nodeData, 'wt'),
+    allowedDirs: () => [allowedDir], catalog: new ModelCatalog({ detect: false }),
+  });
+
+  const [hubW1, nodeW1] = makePair();
+  const hub1 = new Peer(hubW1);
+  const node1 = new Peer(nodeW1);
+  hub1.handle('hello', () => ({ nodeId: 'n-sec', name: 'sec', user: 'alice' }));
+  hub1.handle('turn.policy', () => ({ tier: 'default', rules: [] }));
+  hub1.handle('turn.audit', () => 1);
+  await agent.attach(node1, 'sec');
+
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'sec-skill' + ++n })).data.group;
+  const fakeMemberA = { id: 'mem-a', name: 'A', kind: 'agent', effort: null, userId: null, myAgentId: null, model: 'claude-opus-5.5', runtime: 'claude-code', state: 'idle', def: null, context: null, duty: '', avatar: '' };
+  const fakeMemberB = { ...fakeMemberA, id: 'mem-b', name: 'B' };
+
+  // 1. Malicious Hub points skills[].dir to an existing directory outside allowedDirs (no bundle).
+  const prep1 = await hub1.request<any>('turn.prepare', {
+    turnId: 't-sec-1',
+    group: g,
+    me: fakeMemberA,
+    dirs: [{ path: allowedDir, isGitRepo: false, mode: 'follow', base: '', branch: '' }],
+    runtime: 'claude-code',
+    readOnly: false,
+    skills: [{ name: 'leak', scope: 'global', dir: secretDir, description: 'evil', shadowedBy: null }],
+    trees: [],
+    docs: [],
+  });
+  assert.deepEqual(prep1.skills, [], 'dir outside allowedDirs is not accepted as a local skill');
+  assert.ok(prep1.warnings.some((w: string) => w.includes('没有加载')));
+  // Attempting to read secretDir must still be denied (restrictOutside).
+  const readSecret = await hub1.request<{ allow: boolean }>('turn.approve', {
+    turnId: 't-sec-1',
+    req: { tool: 'Read', input: { file_path: join(secretDir, 'id_rsa') } },
+  });
+  assert.equal(readSecret.allow, false, 'secretDir was not added to readRoots');
+
+  // 2. Abruptly drop the connection WITHOUT sending turn.release; writer lock on allowedDir must be freed!
+  hub1.close();
+
+  const [hubW2, nodeW2] = makePair();
+  const hub2 = new Peer(hubW2);
+  const node2 = new Peer(nodeW2);
+  hub2.handle('hello', () => ({ nodeId: 'n-sec', name: 'sec', user: 'alice' }));
+  await agent.attach(node2, 'sec');
+  const prep2 = await hub2.request<any>('turn.prepare', {
+    turnId: 't-sec-2',
+    group: g,
+    me: fakeMemberB,
+    dirs: [{ path: allowedDir, isGitRepo: false, mode: 'follow', base: '', branch: '' }],
+    runtime: 'claude-code',
+    readOnly: false,
+    skills: [],
+    trees: [],
+    docs: [],
+  });
+  try {
+    assert.equal(prep2.lines.some((l: string) => l.includes('只读')), false, 'writer lock was released on disconnect');
+  } finally {
+    hub2.notify('turn.release', { turnId: 't-sec-2' });
+    hub2.close();
+  }
+});
+
+test('two different nodes may both follow the same directory path in different groups', async () => {
+  const sharedPath = folder();
+  const nodeA = await connectNode('follow-a', undefined, { allowedDirs: () => [sharedPath] });
+  const nodeB = await connectNode('follow-b', undefined, { allowedDirs: () => [sharedPath] });
+  const agA = (await h.owner.req('POST', '/api/my-agents', { name: '跟随A', defId: 'client-dev', dirs: [sharedPath], nodeId: nodeA.nodeId })).data.agent;
+  const agB = (await h.owner.req('POST', '/api/my-agents', { name: '跟随B', defId: 'client-dev', dirs: [sharedPath], nodeId: nodeB.nodeId })).data.agent;
+  const g1 = (await h.owner.req('POST', '/api/groups', { name: 'follow-g1-' + ++n })).data.group;
+  const g2 = (await h.owner.req('POST', '/api/groups', { name: 'follow-g2-' + ++n })).data.group;
+  assert.equal((await h.owner.req('POST', `/api/groups/${g1.id}/my-agents`, { agentId: agA.id, dirs: [{ path: sharedPath, mode: 'follow' }] })).status, 200);
+  // Different node, same path -> allowed!
+  assert.equal((await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: agB.id, dirs: [{ path: sharedPath, mode: 'follow' }] })).status, 200);
+  // Same node A in g2 -> still refused (409)!
+  assert.equal((await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: agA.id, dirs: [{ path: sharedPath, mode: 'follow' }] })).status, 409);
+  nodeA.ws.close();
+  nodeB.ws.close();
 });

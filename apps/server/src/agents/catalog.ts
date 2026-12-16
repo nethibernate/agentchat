@@ -74,8 +74,10 @@ export class ModelCatalog {
     const ds = deepseek();
     this.models = [...AGENT_MODELS, ...ds.models, ...(opts.extra ?? [])];
     this.runtimes = [{ runtime: 'claude-code', label: 'Claude Code', available: true }, ...ds.runtimes];
+    // Load api-models.json synchronously right away so api:* models are usable
+    // immediately without waiting for slow CLI probes (Codex / Kiro / Antigravity).
+    this.loadApiConfig(opts.detect);
     this.ready = opts.detect ? this.refresh().catch(() => {}) : Promise.resolve();
-    if (!opts.detect) this.loadApiConfig(false);
   }
 
   // Models carry their tags (defaults + your edits) and whether the owner may use them.

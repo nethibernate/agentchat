@@ -8,8 +8,8 @@ import { desktop } from './desktop.ts';
 export type { UserInfo } from '@agentchat/shared';
 
 export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents' | 'collab';
-// The side panel next to the chat: a turn's steps, a member's turns, or a merge's changes.
-export type SideView = ProcessView | DiffView;
+// The side panel next to the chat: a turn's steps, a member's turns, a merge's changes, or message search.
+export type SideView = ProcessView | DiffView | { kind: 'search' };
 
 export interface Toast {
   id: number;
@@ -27,6 +27,8 @@ interface State {
   nodes: NodeInfo[];                      // my computers (M12c)
   nodeCatalogs: Record<string, Catalog | null>; // what each of my computers can run, as it last said
   messages: Record<string, Message[]>; // by group id, ascending
+  hasMore: Record<string, boolean>;    // whether older history may exist for each group
+  loadingOlder: Record<string, boolean>;
   activeWs: string | null;
   activeGroup: string | null;
   online: boolean;
@@ -54,7 +56,7 @@ export const COLLAB = 'collab';
 export const spaceOf = (g: Group) => g.workspaceId ?? COLLAB;
 
 let state: State = {
-  me: null, workspaces: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {},
+  me: null, workspaces: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {}, hasMore: {}, loadingOlder: {},
   activeWs: null, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
   catalog: { models: AGENT_MODELS, runtimes: [], loaded: false },
   drafts: {}, composerFocus: 0,
@@ -180,9 +182,80 @@ export const actions = {
     const hasCollab = g.groups.some(x => x.mode === 'collab');
     const activeWs = w.workspaces.some(x => x.id === state.activeWs) || (state.activeWs === COLLAB && hasCollab) ? state.activeWs
       : w.workspaces[0]?.id ?? (hasCollab ? COLLAB : null);
-    set({ workspaces: w.workspaces, groups: g.groups, users: u.users, activeWs, messages: {}, notifications: n.notifications, unreadNotes: n.unread });
-    if (state.activeGroup) await actions.openGroup(state.activeGroup);
+    // Keep only the active group's cached messages so reconnects do not flash or
+    // lose scroll position; inactive groups are cleared so opening them fetches fresh.
+    const keepId = state.activeGroup && g.groups.some(x => x.id === state.activeGroup) ? state.activeGroup : null;
+    const messages = keepId && state.messages[keepId] ? { [keepId]: state.messages[keepId]! } : {};
+    const hasMore = keepId && state.hasMore[keepId] !== undefined ? { [keepId]: state.hasMore[keepId]! } : {};
+    set({ workspaces: w.workspaces, groups: g.groups, users: u.users, activeWs, messages, hasMore, loadingOlder: {}, notifications: n.notifications, unreadNotes: n.unread });
+    if (keepId) await actions.syncGroup(keepId);
+    else if (state.activeGroup) set({ activeGroup: null });
     if (!state.catalog.loaded) void actions.loadCatalog();
+  },
+
+  async syncGroup(id: string) {
+    const list = state.messages[id];
+    if (!list?.length) {
+      const { messages } = await api<{ messages: Message[] }>('GET', `/api/groups/${id}/messages?limit=100`);
+      set({ messages: { ...state.messages, [id]: messages }, hasMore: { ...state.hasMore, [id]: messages.length >= 100 } });
+      actions.markRead(id);
+      return;
+    }
+    const lastId = list[list.length - 1]!.id;
+    const streamingBefore = new Set(list.filter(m => m.status === 'streaming').map(m => m.id));
+    // Re-fetch both in-flight streaming replies and pending ask_human cards
+    // (whose status is already 'done' but meta.question.state may settle offline).
+    const mutableIds = list.filter(m => m.status === 'streaming' || m.meta.question?.state === 'pending').map(m => m.id);
+    const minMutable = mutableIds.length ? Math.min(...mutableIds) : null;
+    // If an old streaming/pending message sits >180 messages back, catch up from
+    // lastId instead of blowing the 200-item window into a truncated tail wipe.
+    const coverMutable = minMutable !== null && lastId - (minMutable - 1) < 180;
+    const after = coverMutable ? minMutable! - 1 : lastId;
+    const { messages: fetched, truncated } = await api<{ messages: Message[]; truncated?: boolean }>('GET', `/api/groups/${id}/messages?after=${after}&limit=200`);
+    if (truncated) {
+      const { messages } = await api<{ messages: Message[] }>('GET', `/api/groups/${id}/messages?limit=100`);
+      set({ messages: { ...state.messages, [id]: messages }, hasMore: { ...state.hasMore, [id]: messages.length >= 100 } });
+      actions.markRead(id);
+      return;
+    }
+    const cur = state.messages[id] ?? [];
+    const curById = new Map(cur.map(m => [m.id, m]));
+    const resolved = fetched.map(m => {
+      const live = curById.get(m.id);
+      if (!live) return m;
+      if (m.status === 'streaming' && live.status !== 'streaming') return live;
+      if (m.status === 'streaming' && live.status === 'streaming' && live.body.length > m.body.length) return live;
+      if (m.meta.question?.state === 'pending' && live.meta.question && live.meta.question.state !== 'pending') return live;
+      return m;
+    });
+    const resolvedIds = new Set(resolved.map(m => m.id));
+    // Only drop streaming messages that were within the fetched range (id > after)
+    // and disappeared on the server (e.g. owner [[PASS]]).
+    const kept = cur.filter(m => !resolvedIds.has(m.id) && !(m.id > after && streamingBefore.has(m.id)));
+    const merged = [...kept, ...resolved].sort((a, b) => a.id - b.id);
+    set({ messages: { ...state.messages, [id]: merged } });
+    actions.markRead(id);
+  },
+
+  async loadOlder(id: string) {
+    if (state.loadingOlder[id] || state.hasMore[id] === false) return;
+    const list = state.messages[id];
+    if (!list?.length) return;
+    const oldest = list[0]!.id;
+    set({ loadingOlder: { ...state.loadingOlder, [id]: true } });
+    try {
+      const { messages: older } = await api<{ messages: Message[] }>('GET', `/api/groups/${id}/messages?before=${oldest}&limit=100`);
+      const cur = state.messages[id] ?? [];
+      const seen = new Set(cur.map(m => m.id));
+      const prepend = older.filter(m => !seen.has(m.id));
+      set({
+        messages: { ...state.messages, [id]: [...prepend, ...cur] },
+        hasMore: { ...state.hasMore, [id]: older.length >= 100 },
+        loadingOlder: { ...state.loadingOlder, [id]: false },
+      });
+    } catch {
+      set({ loadingOlder: { ...state.loadingOlder, [id]: false } });
+    }
   },
 
   async loadCatalog() {
@@ -193,8 +266,10 @@ export const actions = {
   // A group was deleted (here or by someone else): forget it and its notifications.
   removeGroup(id: string) {
     const { [id]: _gone, ...messages } = state.messages;
+    const { [id]: _hm, ...hasMore } = state.hasMore;
+    const { [id]: _lo, ...loadingOlder } = state.loadingOlder;
     set({
-      groups: state.groups.filter(g => g.id !== id), messages,
+      groups: state.groups.filter(g => g.id !== id), messages, hasMore, loadingOlder,
       notifications: state.notifications.filter(n => n.groupId !== id),
       toasts: state.toasts.filter(t => t.groupId !== id),
       tabs: state.tabs.filter(t => t !== id),
@@ -233,7 +308,7 @@ export const actions = {
     set({ activeGroup: id, activeWs: spaceOf(g), inbox: false, tabs, inspectorOpen: false, side: state.activeGroup === id ? state.side : null, toasts: state.toasts.filter(t => t.groupId !== id) });
     if (!state.messages[id]) {
       const { messages } = await api<{ messages: Message[] }>('GET', `/api/groups/${id}/messages?limit=100`);
-      set({ messages: { ...state.messages, [id]: messages } });
+      set({ messages: { ...state.messages, [id]: messages }, hasMore: { ...state.hasMore, [id]: messages.length >= 100 } });
     }
     actions.markRead(id);
   },

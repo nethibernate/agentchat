@@ -98,3 +98,82 @@ test('mentions match the longest member name only', async () => {
   assert.deepEqual(s.parseMentions('g', '@claude-opus，和 @kiro'), ['a', 'c']);
   assert.deepEqual(s.parseMentions('g', 'mail@kiroo'), []);
 });
+
+test('incremental message catch-up (?after=) and per-group substring search', async () => {
+  const wsId = (await owner.req('GET', '/api/workspaces')).data.workspaces[0].id;
+  const g = (await owner.req('POST', '/api/groups', { workspaceId: wsId, name: '搜索与增量' })).data.group;
+  const m1 = (await owner.req('POST', `/api/groups/${g.id}/messages`, { body: '第一条：登录接口报错 LoginError' })).data.message;
+  const m2 = (await owner.req('POST', `/api/groups/${g.id}/messages`, { body: '第二条：无关闲聊' })).data.message;
+  const m3 = (await owner.req('POST', `/api/groups/${g.id}/messages`, { body: '第三条：已修复 loginerror 问题' })).data.message;
+
+  // Incremental catch-up after m1 returns m2 and m3 in ascending order with truncated=false.
+  const inc = await owner.req('GET', `/api/groups/${g.id}/messages?after=${m1.id}&limit=10`);
+  assert.equal(inc.status, 200);
+  assert.deepEqual(inc.data.messages.map((m: any) => m.id), [m2.id, m3.id]);
+  assert.equal(inc.data.truncated, false);
+
+  // When more messages exist than limit, truncated is true so client falls back to tail fetch.
+  const cut = await owner.req('GET', `/api/groups/${g.id}/messages?after=${m1.id}&limit=1`);
+  assert.equal(cut.status, 200);
+  assert.deepEqual(cut.data.messages.map((m: any) => m.id), [m2.id]);
+  assert.equal(cut.data.truncated, true);
+
+  // Search matches case-insensitive English and Chinese substrings, newest first.
+  const en = await owner.req('GET', `/api/groups/${g.id}/messages/search?q=loginerror`);
+  assert.equal(en.status, 200);
+  assert.deepEqual(en.data.messages.map((m: any) => m.id), [m3.id, m1.id]);
+
+  const zh = await owner.req('GET', `/api/groups/${g.id}/messages/search?q=${encodeURIComponent('登录接口')}`);
+  assert.equal(zh.status, 200);
+  assert.deepEqual(zh.data.messages.map((m: any) => m.id), [m1.id]);
+});
+
+test('attachHeartbeat terminates an unresponsive socket after missing pong', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { attachHeartbeat } = await import('../src/ws-heartbeat.ts');
+  class FakeSock extends EventEmitter {
+    OPEN = 1;
+    readyState = 1;
+    pings = 0;
+    terminated = false;
+    ping() { this.pings++; }
+    terminate() { this.terminated = true; this.readyState = 3; this.emit('close'); }
+  }
+  const sock = new FakeSock();
+  attachHeartbeat(sock as any, 20);
+  await new Promise(r => setTimeout(r, 85));
+  assert.ok(sock.pings >= 1, 'sent at least one ping');
+  assert.equal(sock.terminated, true, 'terminated unresponsive socket');
+});
+
+test('saveStreaming strips costUsd and finishMessage credits spent_usd accurately and idempotently', async () => {
+  const { Store } = await import('../src/store.ts');
+  const { openDb } = await import('../src/db.ts');
+  const db = openDb(':memory:');
+  db.prepare(`INSERT INTO users (id, name, role, password_hash, created_at) VALUES ('u','u','owner',NULL,0)`).run();
+  db.prepare(`INSERT INTO workspaces VALUES ('w','w','u',0)`).run();
+  db.prepare(`INSERT INTO groups (id, workspace_id, name, created_at) VALUES ('g','w','g',0)`).run();
+  db.prepare(`INSERT INTO members (id, group_id, kind, name) VALUES ('a','g','agent','A')`).run();
+  const s = new Store(db);
+
+  const m = s.startAgentMessage('g', 'a');
+  // Even if a caller passes costUsd in meta during streaming, saveStreaming strips it
+  // and finishMessage always credits the full amount when leaving streaming.
+  s.saveStreaming({ ...m, body: 'partial', meta: { costUsd: 0.42 } });
+  assert.equal(s.groupSpent('g'), 0);
+  assert.equal(s.memberSpent('a'), 0);
+
+  const done = s.finishMessage({ ...m, body: 'final', status: 'done', meta: { costUsd: 0.42 } });
+  assert.equal(done.status, 'done');
+  assert.equal(s.groupSpent('g'), 0.42);
+  assert.equal(s.memberSpent('a'), 0.42);
+
+  // Idempotent on repeat finishMessage calls with the same costUsd.
+  s.finishMessage({ ...done, meta: { ...done.meta, costUsd: 0.42 } });
+  assert.equal(s.groupSpent('g'), 0.42);
+  assert.equal(s.memberSpent('a'), 0.42);
+
+  // Unlisted spend (e.g. [[PASS]] / triage) adds on top of groupSpent.
+  s.addUnlistedSpend('g', 0.08);
+  assert.ok(Math.abs(s.groupSpent('g') - 0.5) < 1e-9);
+});

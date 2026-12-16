@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { Group, Member, Message } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, clientOf, useStore } from './store.ts';
@@ -19,30 +19,103 @@ const sysKind = (body: string) => /^[⚠⏸⏳⏰]/u.test(body) ? 'alert' : body
 const SYS_ICON: Record<string, string> = { alert: 'alert', ok: 'check', merge: 'merge', decision: 'pin' };
 const stripMark = (body: string) => body.replace(/^(?:[⚠⏸⏳⏰✅🔀📌👑🎯]️?\s*)/u, '');
 
-function Body({ m, g, text }: { m: Message; g: Group; text?: string }) {
-  const names = g.members.filter(x => m.mentions.includes(x.id)).map(x => x.name);
-  return <RichText text={text ?? m.body} mentions={names} />;
+const EMPTY_NAMES: string[] = [];
+
+function Body({ text, names }: { text: string; names: string[] }) {
+  return <RichText text={text} mentions={names} />;
 }
 
-export function Messages({ g, messages }: { g: Group; messages: Message[] | undefined }) {
+export function Messages({ g, messages, jumpId }: { g: Group; messages: Message[] | undefined; jumpId?: { id: number; seq: number } | null }) {
   const me = useStore(s => s.me)!;
+  useStore(s => s.catalog); // re-compute client labels once async model catalog loads
+  const hasMore = useStore(s => s.hasMore[g.id] ?? false);
+  const loadingOlder = useStore(s => s.loadingOlder[g.id] ?? false);
   const { messages: style } = useLayout();
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const lastLen = messages?.[messages.length - 1]?.body.length ?? 0;
-  useLayoutEffect(() => { if (stick.current) box.current?.scrollTo(0, box.current.scrollHeight); }, [messages?.length, lastLen, g.id]);
-  useEffect(() => { stick.current = true; }, [g.id]);
-  const onScroll = () => { const b = box.current!; stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 60; };
+  const anchorRef = useRef<{ id: number; offset: number } | null>(null);
+  const [highlightId, setHighlightId] = useState<number | null>(null);
   const shown = messages?.filter(m => !m.meta.approval) ?? [];
+  const firstId = shown[0]?.id ?? null;
+  const lastLen = shown[shown.length - 1]?.body.length ?? 0;
+
+  // Preserve visual position of the previous first message when older history is
+  // prepended (immune to concurrent bottom streaming or .load-older unmounting);
+  // otherwise stay pinned to the bottom whenever the user was already there.
+  useLayoutEffect(() => {
+    const b = box.current;
+    if (!b) return;
+    const anchor = anchorRef.current;
+    if (anchor && firstId !== null && firstId < anchor.id) {
+      const el = b.querySelector<HTMLElement>(`[data-msg-id="${anchor.id}"]`);
+      if (el) b.scrollTop = el.offsetTop - anchor.offset;
+      anchorRef.current = null;
+    } else if (stick.current) {
+      b.scrollTo(0, b.scrollHeight);
+    }
+  }, [shown.length, firstId, lastLen, g.id]);
+
+  useEffect(() => {
+    stick.current = true;
+    anchorRef.current = null;
+    setHighlightId(null);
+  }, [g.id]);
+
+  useEffect(() => {
+    if (!jumpId) return;
+    const el = box.current?.querySelector<HTMLElement>(`[data-msg-id="${jumpId.id}"]`);
+    if (!el) return;
+    stick.current = false;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightId(jumpId.id);
+    const t = setTimeout(() => setHighlightId(cur => (cur === jumpId.id ? null : cur)), 2400);
+    return () => clearTimeout(t);
+  }, [jumpId]);
+
+  const loadOlder = () => {
+    const b = box.current;
+    if (b && firstId !== null) {
+      const el = b.querySelector<HTMLElement>(`[data-msg-id="${firstId}"]`);
+      if (el) anchorRef.current = { id: firstId, offset: el.offsetTop - b.scrollTop };
+    }
+    void actions.loadOlder(g.id);
+  };
+
+  const onScroll = () => {
+    const b = box.current!;
+    stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 60;
+    if (b.scrollTop < 80 && hasMore && !loadingOlder && shown.length > 0) loadOlder();
+  };
+
+  const membersById = new Map(g.members.map(x => [x.id, x]));
   return (
     <>
       <section className={`messages layout-${style}`} ref={box} onScroll={onScroll}>
         {!messages && <div className="sys">加载中…</div>}
+        {messages && hasMore && (
+          <div className="load-older">
+            <button className="link-btn" disabled={loadingOlder} onClick={loadOlder}>
+              {loadingOlder ? '正在加载更早的消息…' : '加载更早的消息'}
+            </button>
+          </div>
+        )}
         {shown.map((m, i) => {
           const prev = shown[i - 1];
           // In columns: a follow-up from the same sender within 3 minutes hides the name and time.
           const cont = !!prev && prev.kind === 'text' && m.kind === 'text' && prev.senderId === m.senderId && m.createdAt - prev.createdAt < 180_000;
-          return <MessageView key={m.id} m={m} g={g} cont={cont} mine={g.members.find(x => x.id === m.senderId)?.userId === me.id} />;
+          const sender = m.senderId ? membersById.get(m.senderId) : undefined;
+          const names = m.mentions.length ? m.mentions.map(id => membersById.get(id)?.name).filter((n): n is string => !!n) : EMPTY_NAMES;
+          return (
+            <MessageView
+              key={m.id} m={m} g={g} style={style} cont={cont}
+              mine={sender?.userId === me.id}
+              sender={sender}
+              clientLabel={sender?.kind === 'agent' ? clientOf(sender) : ''}
+              isOwnerMsg={!!sender?.id && sender.id === g.ownerId}
+              names={names}
+              hit={highlightId === m.id}
+            />
+          );
         })}
       </section>
       <QuoteButton g={g} messages={messages} box={box} />
@@ -50,24 +123,44 @@ export function Messages({ g, messages }: { g: Group; messages: Message[] | unde
   );
 }
 
-function MessageView({ m, g, mine, cont }: { m: Message; g: Group; mine: boolean; cont: boolean }) {
-  const { messages: style } = useLayout();
+const FALLBACK_SENDER: Member = {
+  id: '', name: '已退出成员', kind: 'human', effort: null, userId: null, myAgentId: null,
+  model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '',
+};
+
+interface MessageViewProps {
+  m: Message;
+  g: Group;
+  style: string;
+  mine: boolean;
+  cont: boolean;
+  sender?: Member;
+  clientLabel: string;
+  isOwnerMsg: boolean;
+  names: string[];
+  hit: boolean;
+}
+
+const sameSender = (a?: Member, b?: Member) =>
+  a === b || (!!a && !!b && a.id === b.id && a.name === b.name && a.kind === b.kind && a.avatar === b.avatar && a.effort === b.effort && a.model === b.model && a.runtime === b.runtime && a.def?.modelId === b.def?.modelId && a.def?.access === b.def?.access);
+
+const sameStrings = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender: rawSender, clientLabel, isOwnerMsg, names, hit }: MessageViewProps) {
   if (m.kind === 'system') {
     if (m.meta.merge?.files.length) {
-      return <div className="sys-merge"><MergeCard m={m} g={g} onOpen={file => actions.showSide({ kind: 'diff', id: m.id, file })} /></div>;
+      return <div className={`sys-merge${hit ? ' hit' : ''}`} data-msg-id={m.id}><MergeCard m={m} g={g} onOpen={file => actions.showSide({ kind: 'diff', id: m.id, file })} /></div>;
     }
     const kind = sysKind(m.body);
     return (
-      <div className={`sys ${kind}`}>
+      <div className={`sys ${kind}${hit ? ' hit' : ''}`} data-msg-id={m.id}>
         {style === 'columns' && <><span className="t">{time(m.createdAt)}</span><span className="who">—</span></>}
-        <span className="sys-body">{SYS_ICON[kind] && <Icon name={SYS_ICON[kind]!} />}<Body m={m} g={g} text={stripMark(m.body)} /></span>
+        <span className="sys-body">{SYS_ICON[kind] && <Icon name={SYS_ICON[kind]!} />}<Body text={stripMark(m.body)} names={names} /></span>
       </div>
     );
   }
-  const sender: Member = g.members.find(x => x.id === m.senderId)
-    ?? { id: '', name: '已退出成员', kind: 'human', effort: null, userId: null, myAgentId: null, model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '' };
+  const sender = rawSender ?? FALLBACK_SENDER;
   const isAgent = sender.kind === 'agent';
-  const isOwnerMsg = !!sender.id && sender.id === g.ownerId;
   const streaming = m.status === 'streaming';
   // The owner listening in is about to pass: that reply never stays, so don't flash it.
   if (streaming && isOwnerMsg && m.body.trim() && '[[PASS]]'.startsWith(m.body.trim())) return null;
@@ -83,7 +176,7 @@ function MessageView({ m, g, mine, cont }: { m: Message; g: Group; mine: boolean
     <>
       {(m.body || !streaming) && (
         <div className="bubble" data-quote={m.status === 'done' ? m.id : undefined}>
-          <Body m={m} g={g} />{streaming && <span className="caret" />}
+          <Body text={m.body} names={names} />{streaming && <span className="caret" />}
         </div>
       )}
       {streaming && !m.body && <div className="typing"><i /><i /><i /> 思考中</div>}
@@ -92,11 +185,11 @@ function MessageView({ m, g, mine, cont }: { m: Message; g: Group; mine: boolean
       {m.status === 'error' && <div className="msg-error"><Icon name="alert" />{m.meta.error ?? '出错了'}</div>}
     </>
   );
-  const cls = `msg ${mine ? 'mine' : ''} ${isAgent ? 'agent' : 'human'} ${m.status} ${isOwnerMsg ? 'owner-msg' : ''} ${cont ? 'cont' : ''}`;
+  const cls = `msg ${mine ? 'mine' : ''} ${isAgent ? 'agent' : 'human'} ${m.status} ${isOwnerMsg ? 'owner-msg' : ''} ${cont ? 'cont' : ''} ${hit ? 'hit' : ''}`;
 
   if (style === 'columns') {
     return (
-      <div className={cls}>
+      <div className={cls} data-msg-id={m.id}>
         <span className="t">{time(m.createdAt)}</span>
         <span className={`who av-ink-${avatarHue(sender.name)}`}>
           <Avatar m={sender} size="sm" />
@@ -107,13 +200,13 @@ function MessageView({ m, g, mine, cont }: { m: Message; g: Group; mine: boolean
     );
   }
   return (
-    <div className={cls}>
+    <div className={cls} data-msg-id={m.id}>
       <Avatar m={sender} owner={isOwnerMsg} />
       <div className="msg-main">
         <div className="msg-meta">
           <b className="name">{mine ? '你' : sender.name}</b>
           {isOwnerMsg && <span className="tag owner">群主</span>}
-          {isAgent && sender.effort && style === 'document' && <span className="tag">{clientOf(sender)} · {sender.effort}</span>}
+          {isAgent && sender.effort && style === 'document' && <span className="tag">{clientLabel} · {sender.effort}</span>}
           {isAgent && sender.effort && style !== 'document' && <span className="tag">{sender.effort}</span>}
           <span className="when">{time(m.createdAt)}</span>
           {meta}
@@ -122,7 +215,13 @@ function MessageView({ m, g, mine, cont }: { m: Message; g: Group; mine: boolean
       </div>
     </div>
   );
-}
+}, (a, b) => {
+  if (a.m !== b.m || a.mine !== b.mine || a.cont !== b.cont || a.style !== b.style || a.isOwnerMsg !== b.isOwnerMsg || a.hit !== b.hit || a.clientLabel !== b.clientLabel) return false;
+  if (!sameSender(a.sender, b.sender) || !sameStrings(a.names, b.names)) return false;
+  // Interactive cards depend on live group members/state.
+  if (a.m.meta.question?.state === 'pending' || a.m.meta.merge?.files.length) return a.g === b.g;
+  return true;
+});
 
 const me = (_: Member) => '你';
 const avatarHue = (s: string) => [...s].reduce((n, c) => n + c.charCodeAt(0), 0) % 8;

@@ -244,3 +244,69 @@ test('each step keeps its timing and the start of its result; failures keep more
   assert.equal(bash.result.split('\n').length, 21, 'a failure keeps 20 lines (+ …)');
   assert.ok(bash.result.startsWith('退出码 1\nline 1'));
 });
+
+test('concurrent replies finishing out of order: the faster agent still sees the slower agent handoff', async () => {
+  const g = await newGroup(['claude-opus-5.5', 'claude-sonnet-5.5']);
+  let releaseOpus!: () => void;
+  const opusWait = new Promise<void>(r => { releaseOpus = r; });
+  let sonnetTurns = 0;
+  let sonnetSecondPrompt = '';
+  script = async function* (req) {
+    if (req.model === 'claude-opus-5-5') {
+      await opusWait;
+      yield* reply('方案写好了，@claude-sonnet-5.5 请评审');
+    } else {
+      sonnetTurns++;
+      if (sonnetTurns === 1) {
+        // Finishes first while opus is still streaming an earlier message ID!
+        yield* reply('先收到 @alice');
+        setTimeout(() => releaseOpus(), 30);
+      } else {
+        sonnetSecondPrompt = req.prompt;
+        yield* reply('评审完成 @alice');
+      }
+    }
+  };
+  await say(g.id, '@claude-opus-5.5 @claude-sonnet-5.5 各自准备');
+  await idle(g.id);
+  assert.equal(sonnetTurns, 2, 'sonnet was woken by opus handoff');
+  assert.match(sonnetSecondPrompt, /方案写好了/, 'sonnet did not skip opus reply with an earlier message id');
+});
+
+test('a long-running streaming peer does not stall other agents cursors or replay old messages', async () => {
+  const g = await newGroup(['claude-opus-5.5', 'claude-sonnet-5.5']);
+  let releaseOpus!: () => void;
+  const opusWait = new Promise<void>(r => { releaseOpus = r; });
+  const sonnetPrompts: string[] = [];
+  script = async function* (req) {
+    if (req.model === 'claude-opus-5-5') {
+      await opusWait;
+      yield* reply('长任务结束 @claude-sonnet-5.5 请收尾');
+    } else {
+      sonnetPrompts.push(req.prompt);
+      yield* reply(`收到第 ${sonnetPrompts.length} 轮 @alice`, 'sess-sonnet');
+    }
+  };
+  // Opus starts a long-running streaming turn first.
+  await say(g.id, '@claude-opus-5.5 跑一个很慢的任务');
+  await until(async () => fake.turns.some((t: any) => t.model === 'claude-opus-5-5'));
+
+  // While opus is still streaming, alice and sonnet exchange two full turns.
+  await say(g.id, '@claude-sonnet-5.5 第一条独立消息');
+  await until(async () => sonnetPrompts.length === 1);
+  await until(async () => (await h.group(g.id)).members.find((m: any) => m.name === 'claude-sonnet-5.5').state === 'idle');
+
+  await say(g.id, '@claude-sonnet-5.5 第二条独立消息');
+  await until(async () => sonnetPrompts.length === 2);
+  await until(async () => (await h.group(g.id)).members.find((m: any) => m.name === 'claude-sonnet-5.5').state === 'idle');
+
+  assert.match(sonnetPrompts[1]!, /第二条独立消息/);
+  assert.doesNotMatch(sonnetPrompts[1]!, /第一条独立消息/, 'cursor advanced cleanly despite opus still streaming');
+
+  // Now opus finally finishes and hands off to sonnet: sonnet still receives it!
+  releaseOpus();
+  await idle(g.id);
+  assert.equal(sonnetPrompts.length, 3);
+  assert.match(sonnetPrompts[2]!, /长任务结束/);
+  assert.doesNotMatch(sonnetPrompts[2]!, /第二条独立消息/);
+});

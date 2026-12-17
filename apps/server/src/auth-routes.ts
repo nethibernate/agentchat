@@ -1,11 +1,15 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { isReservedName, NAME_RULE, type User } from '@agentchat/shared';
-import type { Auth } from './auth.ts';
+import { isReservedName, NAME_RULE, type SetupInfo, type User } from '@agentchat/shared';
+import { normalizePasscode, type Auth } from './auth.ts';
 import type { Hub } from './hub.ts';
 import type { LanShare } from './share.ts';
 import { HttpError } from './store.ts';
-import type { Throttle } from './throttle.ts';
+import { Throttle } from './throttle.ts';
+
+// Successful self-registrations per non-local IP per 10 minutes: allows normal
+// LAN team onboarding while stopping automated account spam / scrypt DoS.
+export const REG_OK_THROTTLE = { max: 8, windowMs: 10 * 60 * 1000 };
 
 // Authentication, invites, password reset links, account management, and LAN sharing routes.
 
@@ -18,6 +22,7 @@ export interface AuthRouteCtx {
   share: LanShare;
   throttle: Throttle;
   cookieName: string;
+  serverId: string;
   localIp: (ip: string) => boolean;
   checkThrottle: (keys: string[]) => void;
   setSession: (reply: FastifyReply, user: User) => void;
@@ -26,17 +31,107 @@ export interface AuthRouteCtx {
 }
 
 export function registerAuthRoutes(app: FastifyInstance, ctx: AuthRouteCtx) {
-  const { auth, hub, share, throttle, cookieName, localIp, checkThrottle, setSession, requireUser, requireOwner } = ctx;
+  const { auth, hub, share, throttle, cookieName, serverId, localIp, checkThrottle, setSession, requireUser, requireOwner } = ctx;
+  const regOkThrottle = new Throttle(REG_OK_THROTTLE);
 
   // ---- auth ----
-  app.get('/api/setup', async () => ({ needsSetup: !auth.hasOwner() }));
+  // Fail closed when behind a local reverse proxy (Nginx/Caddy): even if req.ip
+  // is 127.0.0.1, forwarding headers indicate a remote client unless explicitly allowed.
+  const hasProxyHeader = (req: FastifyRequest) =>
+    !!(req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.headers['forwarded']);
+  const isDirectLocal = (req: FastifyRequest) => localIp(req.ip) && !hasProxyHeader(req);
+  const allowSetupFrom = (req: FastifyRequest) =>
+    process.env.AGENTCHAT_ALLOW_REMOTE_SETUP === '1' || isDirectLocal(req);
+
+  app.get('/api/setup', async (req): Promise<SetupInfo> => ({
+    needsSetup: !auth.hasOwner(),
+    allowSetup: allowSetupFrom(req),
+    joinMode: auth.getJoinMode(),
+    serverId,
+  }));
 
   app.post('/api/setup', async (req, reply) => {
+    if (!allowSetupFrom(req)) {
+      throw new HttpError(403, '只能在服务器本机完成首次初始化；独立无界面部署请设置环境变量 AGENTCHAT_ALLOW_REMOTE_SETUP=1');
+    }
     if (auth.hasOwner()) throw new HttpError(409, '已经完成初始化');
     const body = z.object({ name, password }).parse(req.body);
     const user = auth.createUser(body.name, 'owner', body.password);
     setSession(reply, user);
     return { user };
+  });
+
+  // Self-service account creation (member role) governed by the server's joinMode.
+  // Supports open registration, shared team passcode, or one-time invite code/link.
+  app.post('/api/register', async (req, reply) => {
+    if (!auth.hasOwner()) {
+      throw new HttpError(409, '服务器尚未完成初始化，请先在服务器本机创建管理员账号');
+    }
+    const body = z.object({
+      name,
+      password,
+      passcode: z.string().max(64).optional(),
+      inviteCode: z.string().max(500).optional(),
+    }).parse(req.body);
+    const key = `register:${req.ip}`;
+    checkThrottle([key]);
+    const okKey = `register-ok:${req.ip}`;
+    const directLocal = isDirectLocal(req);
+    if (!directLocal) {
+      const wait = regOkThrottle.blockedFor(okKey);
+      if (wait > 0) throw new HttpError(429, `注册次数太多，请 ${Math.ceil(wait / 60000)} 分钟后再试`);
+    }
+    const rawInvite = body.inviteCode?.trim() ?? '';
+    const extractedInvite = rawInvite
+      ? (rawInvite.match(/\/join\/([\w-]+)/)?.[1] ?? rawInvite)
+      : '';
+    let user: User;
+    if (extractedInvite) {
+      const redeemed = auth.redeemInvite(extractedInvite, body.name, body.password);
+      if (!redeemed) {
+        throttle.fail(key);
+        throw new HttpError(410, '邀请码或邀请链接无效、已使用或已过期');
+      }
+      user = redeemed;
+    } else {
+      const mode = auth.getJoinMode();
+      if (mode === 'invite') {
+        throw new HttpError(403, '这个服务器开启了「仅限邀请」，需要向创建者获取邀请链接或邀请码');
+      }
+      if (mode === 'passcode') {
+        if (!body.passcode || !auth.verifyJoinPasscode(body.passcode)) {
+          throttle.fail(key);
+          throw new HttpError(403, '团队口令不对，请向创建者确认');
+        }
+      }
+      user = auth.createUser(body.name, 'member', body.password);
+    }
+    throttle.clear(key);
+    if (!directLocal) regOkThrottle.fail(okKey);
+    setSession(reply, user);
+    hub.broadcast({ type: 'users.changed' });
+    return { user };
+  });
+
+  app.get('/api/join-policy', async req => {
+    requireOwner(req);
+    return auth.getJoinPolicy();
+  });
+
+  app.put('/api/join-policy', async req => {
+    requireOwner(req);
+    const body = z.object({
+      mode: z.enum(['open', 'passcode', 'invite']),
+      passcode: z.string().trim().max(40).optional(),
+      regenerate: z.boolean().optional(),
+    }).parse(req.body);
+    if (body.mode === 'passcode' && body.passcode !== undefined) {
+      const norm = normalizePasscode(body.passcode);
+      if (norm.length < 4 || norm.length > 32) {
+        throw new HttpError(400, '团队口令需要包含 4–32 个字母或数字');
+      }
+    }
+    return auth.setJoinPolicy(body.mode, { passcode: body.passcode, regenerate: body.regenerate });
   });
 
   app.post('/api/login', async (req, reply) => {

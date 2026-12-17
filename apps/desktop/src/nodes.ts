@@ -10,7 +10,7 @@ import { resourceEnv } from './server.ts';
 // the group run here, on this person's folders. Same code and same node.json
 // as `npm run node`, one utility process and one folder per Hub.
 
-interface NodeFile { hub: string; token: string; nodeId: string; name: string; allowedDirs: string[]; ceiling?: string }
+interface NodeFile { hub: string; token: string; nodeId: string; name: string; userId?: string; allowedDirs: string[]; ceiling?: string }
 export type NodeState =
   | { state: 'connecting' } | { state: 'online'; user: string; name: string; kinds: string[] }
   | { state: 'offline'; error?: string } | { state: 'refused'; why: string; error: string };
@@ -18,8 +18,9 @@ export type NodeState =
 export interface NodeStatus {
   paired: boolean;
   suggestedName: string;
-  nodeId?: string; name?: string; allowedDirs?: string[];
-  state?: NodeState['state']; error?: string;
+  autoPairOff?: boolean;
+  nodeId?: string; name?: string; userId?: string; allowedDirs?: string[];
+  state?: NodeState['state']; refusedWhy?: string; error?: string;
 }
 
 const slug = (origin: string) => new URL(origin).host.replace(/[^\w.-]/g, '_');
@@ -69,26 +70,32 @@ export const nodes = {
 
   status(origin: string): NodeStatus {
     const f = read(origin);
-    const suggestedName = `${userInfo().username} 的 ${hostname()}`;
+    const suggestedName = `${userInfo().username} 的 ${hostname()}`.trim().slice(0, 60) || '我的电脑';
     if (!f) return { paired: false, suggestedName };
     const s = running.get(origin)?.state ?? refused.get(origin) ?? { state: 'offline' as const };
     return {
-      paired: true, suggestedName, nodeId: f.nodeId, name: f.name, allowedDirs: f.allowedDirs,
-      state: s.state, error: 'error' in s ? s.error : undefined,
+      paired: true, suggestedName, nodeId: f.nodeId, name: f.name, userId: f.userId, allowedDirs: f.allowedDirs,
+      state: s.state, refusedWhy: s.state === 'refused' ? s.why : undefined, error: 'error' in s ? s.error : undefined,
     };
   },
 
   // Trade a pairing code (made by this person on that Hub's page) for a token.
-  async pair(origin: string, code: string): Promise<NodeStatus> {
+  async pair(origin: string, code: string, userId?: string): Promise<NodeStatus> {
     const r = await fetch(`${origin}/api/nodes/claim`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }),
     });
     const body = await r.json().catch(() => ({})) as { token?: string; node?: { id: string; name: string }; error?: string };
     if (!r.ok || !body.token || !body.node) throw new Error(`连接失败：${body.error ?? r.status}`);
     const old = read(origin);
+    const sameUser = !old?.userId || !userId || old.userId === userId;
     stop(origin);
     refused.delete(origin);
-    writeJson(file(origin), { hub: origin, token: body.token, nodeId: body.node.id, name: body.node.name, allowedDirs: old?.allowedDirs ?? [], ...(old?.ceiling ? { ceiling: old.ceiling } : {}) });
+    writeJson(file(origin), {
+      hub: origin, token: body.token, nodeId: body.node.id, name: body.node.name,
+      ...(userId ? { userId } : {}),
+      allowedDirs: sameUser ? (old?.allowedDirs ?? []) : [],
+      ...(old?.ceiling ? { ceiling: old.ceiling } : {}),
+    });
     start(origin);
     changed();
     return nodes.status(origin);

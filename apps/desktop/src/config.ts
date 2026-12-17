@@ -5,7 +5,7 @@ import { paths } from './paths.ts';
 // The app's own settings, in its user-data folder: the collaboration spaces
 // this person joined (other people's Hubs) and which one was open last.
 
-export interface Space { origin: string; name: string }
+export interface Space { origin: string; name: string; autoPairOff?: boolean }
 export interface Settings { spaces: Space[]; last: string | null }  // last: an origin, null = this computer
 
 const file = () => join(paths.data(), 'spaces.json');
@@ -29,6 +29,12 @@ export const settings = {
     const s = settings.get();
     if (!s.spaces.some(x => x.origin === origin)) s.spaces.push({ origin, name: new URL(origin).host });
     s.last = origin;
+    settings.save(s);
+    return s;
+  },
+  setAutoPairOff(origin: string, off: boolean): Settings {
+    const s = settings.get();
+    s.spaces = s.spaces.map(x => (x.origin === origin ? { ...x, autoPairOff: off } : x));
     settings.save(s);
     return s;
   },

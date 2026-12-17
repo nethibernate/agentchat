@@ -13,7 +13,8 @@ export type SideView = ProcessView | DiffView | { kind: 'search' };
 
 export interface Toast {
   id: number;
-  groupId: string;
+  groupId?: string;
+  modal?: ModalKind;
   title: string;
   body: string;
   kind: 'info' | 'warn' | 'ok';
@@ -347,10 +348,11 @@ export const actions = {
     }
   },
 
-  // One toast per group: a newer event for the same group replaces the old one.
+  // One toast per group (or per title when not tied to a group).
   toast(t: Omit<Toast, 'id'>) {
     const id = ++toastSeq;
-    set({ toasts: [...state.toasts.filter(x => x.groupId !== t.groupId), { ...t, id }].slice(-4) });
+    const same = (x: Toast) => (t.groupId ? x.groupId === t.groupId : !x.groupId && x.title === t.title);
+    set({ toasts: [...state.toasts.filter(x => !same(x)), { ...t, id }].slice(-4) });
     setTimeout(() => actions.dismiss(id), TOAST_MS);
   },
 

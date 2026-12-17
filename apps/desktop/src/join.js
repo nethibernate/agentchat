@@ -1,43 +1,125 @@
-// The connect window: type a server address or paste an invite link, or pick
-// a server connected to before. Errors from a server that would not load land here too.
+// In-window server launcher: choose between this computer's local server
+// (started lazily on demand) or any remote AgentChat server.
 const q = new URLSearchParams(location.search);
 const $ = id => document.getElementById(id);
 const bridge = window.agentchat;
-const err = msg => { $('err').hidden = !msg; $('err').textContent = msg || ''; };
-err(q.get('error'));
+
+const showErr = msg => {
+  $('err').hidden = !msg;
+  $('err').textContent = msg || '';
+};
+showErr(q.get('error'));
 if (q.get('hub')) $('url').value = q.get('hub');
 
 let busy = false;
-const sync = () => { $('go').disabled = busy || !$('url').value.trim(); $('go').textContent = busy ? '连接中…' : '连接'; };
-$('url').addEventListener('input', sync);
-sync();
+let state = null;
+
+function setBusy(on, label) {
+  busy = on;
+  $('btn-local').disabled = on;
+  $('btn-local').textContent = on && label === 'local' ? '启动中…' : '进入本机';
+  $('go').disabled = on || !$('url').value.trim();
+  $('go').textContent = on && label === 'join' ? '连接中…' : '连接';
+  for (const b of document.querySelectorAll('#list button')) b.disabled = on;
+}
+
+$('url').addEventListener('input', () => {
+  if (!busy) $('go').disabled = !$('url').value.trim();
+});
+
+$('btn-local').addEventListener('click', async () => {
+  if (busy) return;
+  showErr('');
+  setBusy(true, 'local');
+  const res = await bridge.servers.open(null);
+  if (res?.error) {
+    setBusy(false);
+    showErr(res.error);
+  }
+});
 
 $('f').addEventListener('submit', async e => {
   e.preventDefault();
-  busy = true; sync(); err('');
-  const r = await bridge.join($('url').value);   // null: connected, and this window closes
-  busy = false; sync();
-  if (r) err(r);
+  if (busy || !$('url').value.trim()) return;
+  showErr('');
+  setBusy(true, 'join');
+  const err = await bridge.join($('url').value);
+  if (err) {
+    setBusy(false);
+    showErr(err);
+  }
 });
 
-const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
-const host = origin => { try { return new URL(origin).host; } catch { return origin; } };
+const el = (tag, props = {}, ...kids) => {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids);
+  return n;
+};
 
 function render(s) {
   if (!s) return;
+  state = s;
+  const tag = $('local-tag');
+  if (s.localRunning) {
+    tag.hidden = false;
+    tag.className = 'tag ok';
+    tag.textContent = '运行中';
+    $('local-sub').textContent = '本机服务已在后台运行，点击直接进入';
+  } else if (s.localInitialized) {
+    tag.hidden = s.last !== null;
+    tag.className = 'tag';
+    tag.textContent = '上次使用';
+    $('local-sub').textContent = '点击启动本机服务并进入（未退出会自动登录）';
+  } else {
+    tag.hidden = true;
+    $('local-sub').textContent = '首次使用：启动本机服务并创建管理员账号';
+  }
+
   const list = $('list');
   list.replaceChildren();
-  const row = (origin, name, sub, removable) => {
-    const on = s.current === origin;
-    const li = el('li', { className: on ? 'on' : '' },
-      el('div', { className: 'name', title: origin ?? s.local ?? '' }, name, el('div', { className: 'sub' }, sub)));
-    li.append(el('button', { textContent: on ? '回到它' : '切换', onclick: () => bridge.servers.open(origin) }));
-    if (removable) li.append(el('button', { className: 'x', textContent: '×', title: '从列表里去掉（离开这个服务器）', onclick: async () => render(await bridge.servers.leave(origin)) }));
-    list.append(li);
-  };
-  row(null, '本机', '这台电脑自己的 AgentChat', false);
+  $('saved-wrap').hidden = !s.spaces.length;
   for (const x of s.spaces) {
-    row(x.origin, x.name, `${x.origin}${x.paired ? (x.online ? ' · 这台电脑已连上' : ' · 这台电脑未连上') : ''}`, true);
+    const isLast = s.last === x.origin;
+    const nodeText = x.paired ? (x.online ? ' · 本机节点在线' : ' · 本机节点未连接') : '';
+    const title = el('b', {}, x.name);
+    if (isLast) title.append(el('span', { className: 'tag', textContent: '上次使用' }));
+    const openBtn = el('button', {
+      textContent: '连接',
+      onclick: async () => {
+        if (busy) return;
+        showErr('');
+        setBusy(true, 'remote');
+        openBtn.textContent = '连接中…';
+        const res = await bridge.servers.open(x.origin);
+        if (res?.error) {
+          openBtn.textContent = '连接';
+          setBusy(false);
+          showErr(res.error);
+        }
+      },
+    });
+    const rmBtn = el('button', {
+      className: 'x',
+      textContent: '×',
+      title: '从列表移除并断开这台服务器',
+      onclick: async () => {
+        if (busy) return;
+        setBusy(true, 'leave');
+        try {
+          render(await bridge.servers.leave(x.origin));
+        } catch {
+          setBusy(false);
+        }
+      },
+    });
+    list.append(el('li', {},
+      el('span', { className: `dot ${x.online ? 'on' : ''}`, title: x.online ? '本机节点在线' : '未连接节点' }),
+      el('div', { className: 'meta', title: x.origin }, title, el('small', { textContent: `${x.origin}${nodeText}` })),
+      openBtn,
+      rmBtn,
+    ));
   }
+  setBusy(false);
 }
+
 bridge.servers.list().then(render);

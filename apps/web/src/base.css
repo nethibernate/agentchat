@@ -249,6 +249,9 @@ kbd { font-family: var(--ac-font-mono); font-size: 10.5px; padding: 0 4px; borde
 .rail-btn span { display: none; }   /* the rail is narrow: icons only, the title says what each is */
 .rail-btn .ic { width: 20px; height: 20px; }
 .rail-btn:hover { background: var(--ac-hover); color: var(--ac-ink); }
+.rail-server { position: relative; }
+.rail-server .srv-dot { position: absolute; right: 6px; bottom: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--ac-ink-3); box-shadow: 0 0 0 2px var(--ac-rail-bg); }
+.rail-server .srv-dot.on { background: var(--ac-ok); }
 .me-wrap { position: relative; margin-top: 6px; }
 .me-btn .avatar { width: 28px; height: 28px; font-size: 12px; }
 .me-btn { border-radius: 50%; padding: 2px; display: grid; }
@@ -883,14 +886,23 @@ kbd { font-family: var(--ac-font-mono); font-size: 10.5px; padding: 0 4px; borde
 .toast b { display: block; font-size: 13px; } .toast span { font-size: 12px; color: var(--ac-ink-2); }
 
 /* ---- sign in ---- */
-.auth { height: 100vh; display: grid; place-items: center; background: var(--ac-canvas); }
-.auth-card { width: 360px; background: var(--ac-raised); border: 1px solid var(--ac-line); border-radius: var(--ac-radius-lg); padding: 28px; display: flex; flex-direction: column; gap: 12px; box-shadow: var(--ac-shadow); }
-.auth-card .brand { font-weight: 800; color: var(--ac-accent); letter-spacing: .02em; font-family: var(--ac-font-display); }
+.auth { height: 100vh; display: grid; place-items: center; background: var(--ac-canvas); padding: 16px; overflow: auto; }
+.auth-card { width: 390px; max-width: 100%; background: var(--ac-raised); border: 1px solid var(--ac-line); border-radius: var(--ac-radius-lg); padding: 26px 28px; display: flex; flex-direction: column; gap: 12px; box-shadow: var(--ac-shadow); }
+.auth-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--ac-line); font-size: 12.5px; }
+.auth-server { display: inline-flex; align-items: center; gap: 6px; color: var(--ac-ink-2); min-width: 0; }
+.auth-server span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auth-server .ic { width: 14px; height: 14px; color: var(--ac-accent); flex: none; }
+.auth-tabs { margin: 2px 0 0; }
+.auth-tabs button { flex: 1; }
+.auth-card .brand { font-weight: 800; color: var(--ac-accent); letter-spacing: .02em; font-family: var(--ac-font-display); font-size: 16px; }
 .auth-card h2 { font-family: var(--ac-font-display); font-size: 20px; }
 .auth-card label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--ac-ink-2); }
 .auth-card input { background: var(--ac-sunk); border: 1px solid var(--ac-line); border-radius: var(--ac-radius); padding: 9px 10px; outline: none; font-size: 14px; transition: border-color .15s, box-shadow .15s; }
 .auth-card input:focus { border-color: var(--ac-accent); box-shadow: 0 0 0 2px var(--ac-accent-soft); }
 .auth-card .auth-switch { align-self: center; margin-left: 0; font-size: 12px; }
+.auth-actions { display: flex; flex-direction: column; gap: 8px; }
+.team-policy { margin: 2px 0 8px; }
+.team-policy button { flex: 1; }
 
 /* ---- settings › appearance ---- */
 .settings-tabs { display: flex; gap: 4px; margin: -4px 0 16px; border-bottom: 1px solid var(--ac-line); }

@@ -1,10 +1,17 @@
-import { randomBytes, scryptSync, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, scryptSync, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
 import type { DB } from './db.ts';
-import type { ColorMode, InviteInfo, User, UserInfo, Role, ThemeChoice } from '@agentchat/shared';
+import type { ColorMode, InviteInfo, JoinMode, JoinPolicy, User, UserInfo, Role, ThemeChoice } from '@agentchat/shared';
 
 const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
 const INVITE_TTL_MS = 24 * 3600 * 1000;
 const RESET_TTL_MS = 24 * 3600 * 1000;
+const PASSCODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export const normalizePasscode = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, '');
+const generatePasscode = () => {
+  const raw = Array.from({ length: 6 }, () => PASSCODE_CHARS[randomInt(PASSCODE_CHARS.length)]).join('');
+  return `${raw.slice(0, 3)}-${raw.slice(3)}`;
+};
 
 export function hashPassword(pw: string): string {
   const salt = randomBytes(16);
@@ -179,6 +186,49 @@ export class Auth {
       id: r.id, name: r.name, role: r.role, online: on.has(r.id),
       disabled: !!r.disabled_at, lastSeenAt: r.last_seen_at, createdAt: r.created_at,
     }));
+  }
+
+  // ---- join policy (how new members register) ----
+  getJoinMode(): JoinMode {
+    const v = this.getSetting('join_mode');
+    return v === 'passcode' || v === 'invite' ? v : 'open';
+  }
+
+  getJoinPasscode(): string {
+    const cur = this.getSetting('join_passcode');
+    if (cur) return cur;
+    const code = generatePasscode();
+    this.setSetting('join_passcode', code);
+    return code;
+  }
+
+  getJoinPolicy(): JoinPolicy {
+    const mode = this.getJoinMode();
+    return { mode, ...(mode === 'passcode' ? { passcode: this.getJoinPasscode() } : {}) };
+  }
+
+  setJoinPolicy(mode: JoinMode, opts?: { passcode?: string; regenerate?: boolean }): JoinPolicy {
+    this.setSetting('join_mode', mode);
+    if (mode === 'passcode') {
+      if (opts?.regenerate) {
+        this.setSetting('join_passcode', generatePasscode());
+      } else if (opts?.passcode !== undefined) {
+        const cleaned = opts.passcode.trim();
+        this.setSetting('join_passcode', cleaned);
+      } else {
+        this.getJoinPasscode();
+      }
+    }
+    return this.getJoinPolicy();
+  }
+
+  verifyJoinPasscode(input: string): boolean {
+    const want = normalizePasscode(this.getJoinPasscode());
+    const got = normalizePasscode(input);
+    if (!want || !got) return false;
+    const a = createHash('sha256').update(want).digest();
+    const b = createHash('sha256').update(got).digest();
+    return timingSafeEqual(a, b);
   }
 
   // ---- settings ----

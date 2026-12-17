@@ -4,10 +4,19 @@
 export interface DesktopNodeStatus {
   paired: boolean;
   suggestedName: string;          // "<user> 的 <computer>", for a new pairing
+  autoPairOff?: boolean;          // user manually disconnected this Hub: don't auto-pair again
   nodeId?: string; name?: string;
+  userId?: string;                // account on this Hub that paired the local node
   allowedDirs?: string[];
   state?: 'connecting' | 'online' | 'offline' | 'refused';
+  refusedWhy?: string;
   error?: string;
+}
+
+export interface DesktopServerInfo {
+  isLocal: boolean;
+  label: string;
+  origin: string;
 }
 
 export interface DesktopBridge {
@@ -21,8 +30,9 @@ export interface DesktopBridge {
   // The dot on the taskbar: things waiting for me.
   setBadge(count: number): void;
   onOpen(cb: (groupId: string) => void): void;
-  // The window for connecting to another server (by address or invite link).
-  // Missing in desktop builds older than this page.
+  // Identity of the server this window is currently viewing.
+  serverInfo?(): Promise<DesktopServerInfo | null>;
+  // Switch back to the in-window server launcher (pick local or another server).
   openConnect?(): void;
   // Start with Windows (in the tray).
   getAutoStart(): Promise<boolean>;
@@ -31,7 +41,7 @@ export interface DesktopBridge {
   // when the page is this computer's own AgentChat: its AIs run here anyway.
   node: {
     status(): Promise<DesktopNodeStatus | null>;
-    pair(code: string): Promise<DesktopNodeStatus>;
+    pair(code: string, userId?: string): Promise<DesktopNodeStatus>;
     unpair(): Promise<DesktopNodeStatus>;
     disallow(dir: string): Promise<DesktopNodeStatus>;
   };

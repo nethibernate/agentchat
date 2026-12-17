@@ -319,6 +319,7 @@ function Computers() {
 // This computer's node for the Hub this page came from; null in a plain
 // browser and on this computer's own AgentChat (its AIs run here anyway).
 function useThisComputer(): DesktopNodeStatus | null {
+  const me = useStore(s => s.me);
   const nodes = useStore(s => s.nodes);
   const [st, setSt] = useState<DesktopNodeStatus | null>(null);
   useEffect(() => {
@@ -326,30 +327,32 @@ function useThisComputer(): DesktopNodeStatus | null {
     let live = true;
     desktop.node.status().then(s => { if (live) setSt(s); }).catch(() => {});
     return () => { live = false; };
-  }, [nodes]);   // nodes.changed arrives when this computer connects or drops
+  }, [nodes, me?.id]);   // nodes.changed arrives when this computer connects or drops
   return st;
 }
 
 // One click: make a pairing code here and hand it to the app, which keeps
 // the token and runs the node. No command line.
 function ThisComputer({ here }: { here: DesktopNodeStatus }) {
+  const me = useStore(s => s.me)!;
   const nodes = useStore(s => s.nodes);
   const [name, setName] = useState(here.suggestedName);
   const [st, setSt] = useState(here);
   useEffect(() => setSt(here), [here]);
   const connect = useSubmit(async () => {
     const { code } = await api<{ code: string }>('POST', '/api/nodes/pairing', { name: name.trim() });
-    setSt(await desktop!.node.pair(code));
+    setSt(await desktop!.node.pair(code, me.id));
     await actions.loadNodes();
   });
   const disconnect = async () => {
     if (!confirm('断开这台电脑？跑在它上面的 AI 会停用，直到你再连上。')) return;
     const n = st.nodeId;
     setSt(await desktop!.node.unpair());
-    if (n) await api('DELETE', `/api/nodes/${n}`).catch(() => {});
+    if (n && (!st.userId || st.userId === me.id)) await api('DELETE', `/api/nodes/${n}`).catch(() => {});
     await actions.loadNodes();
   };
-  const online = !!nodes.find(n => n.id === st.nodeId)?.online;
+  const otherAccount = st.paired && !!st.userId && st.userId !== me.id;
+  const online = !otherAccount && !!nodes.find(n => n.id === st.nodeId)?.online;
   if (!st.paired) {
     return (
       <div className="pair-box">
@@ -357,6 +360,18 @@ function ThisComputer({ here }: { here: DesktopNodeStatus }) {
         <div className="dir-row">
           <input value={name} maxLength={60} onChange={e => setName(e.target.value)} aria-label="电脑名字" />
           <button className="btn primary sm" disabled={connect.busy || !name.trim()} onClick={connect.run}>连上这台电脑</button>
+        </div>
+        {connect.error && <div className="error">{connect.error}</div>}
+      </div>
+    );
+  }
+  if (otherAccount) {
+    return (
+      <div className="pair-box">
+        <div><b>这台电脑</b>：本机节点「{st.name}」当前绑定在同机另一账号下，因此未出现在你的节点列表中。如需改绑到当前账号「{me.name}」，可重新配对（原账号在本机的节点将断开）。</div>
+        <div className="dir-row">
+          <input value={name} maxLength={60} onChange={e => setName(e.target.value)} aria-label="电脑名字" />
+          <button className="btn primary sm" disabled={connect.busy || !name.trim()} onClick={connect.run}>改绑到当前账号</button>
         </div>
         {connect.error && <div className="error">{connect.error}</div>}
       </div>

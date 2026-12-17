@@ -14,13 +14,15 @@ contextBridge.exposeInMainWorld('agentchat', {
   onOpen: (cb: (groupId: string) => void) => { ipcRenderer.on('open-group', (_e, id: string) => cb(id)); },
   node: {
     status: () => ipcRenderer.invoke('node', { op: 'status' }),
-    pair: (code: string) => ipcRenderer.invoke('node', { op: 'pair', code }),
+    pair: (code: string, userId?: string) => ipcRenderer.invoke('node', { op: 'pair', code, userId }),
     unpair: () => ipcRenderer.invoke('node', { op: 'unpair' }),
     disallow: (dir: string) => ipcRenderer.invoke('node', { op: 'disallow', dir }),
   },
-  // The connect window: type a server address or pick one used before.
+  // Current server identity (local vs remote Hub) for header/sidebar badge.
+  serverInfo: () => ipcRenderer.invoke('server-info'),
+  // Switch back to the in-window server launcher page.
   openConnect: () => ipcRenderer.send('open-connect'),
-  // Only the app's own connect page may use these.
+  // Only the app's own launcher page may use these.
   join: (url: string) => ipcRenderer.invoke('join', url),
   servers: {
     list: () => ipcRenderer.invoke('servers', { op: 'list' }),

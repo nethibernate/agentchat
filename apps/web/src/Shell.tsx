@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { MAX_AGENT_ROUNDS, PERMISSION_TIERS } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
@@ -15,7 +15,7 @@ import { GroupList } from './GroupList.tsx';
 import { Inbox, useAllItems } from './Attention.tsx';
 import { Avatar, useOutside } from './parts.tsx';
 import { Icon } from './Icon.tsx';
-import { desktop } from './desktop.ts';
+import { desktop, type DesktopNodeStatus, type DesktopServerInfo } from './desktop.ts';
 import { useLayout, useTheme } from './theme/ThemeProvider.tsx';
 
 // The frame: a nav rail (all groups, custom folders, the AI member library,
@@ -69,6 +69,7 @@ export function Shell() {
           {isOwner && <button className="rail-btn" title="模型标签：能力、价格、速度，群主可用哪些模型，旁听判断用哪个模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>}
           {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
           <button className="rail-btn" title={isOwner ? '设置：外观主题、本机工具、账号' : '设置：外观主题、账号'} onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
+          {desktop?.openConnect && <ServerButton />}
           <MeButton />
         </div>
       </nav>
@@ -176,10 +177,47 @@ function ListResizer({ width, onChange }: { width: number | null; onChange: (w: 
   );
 }
 
+function useDesktopServer() {
+  const me = useStore(s => s.me);
+  const nodes = useStore(s => s.nodes);
+  const [info, setInfo] = useState<DesktopServerInfo | null>(null);
+  const [node, setNode] = useState<DesktopNodeStatus | null>(null);
+  useEffect(() => {
+    if (!desktop) return;
+    let live = true;
+    desktop.serverInfo?.().then(x => { if (live) setInfo(x); }).catch(() => {});
+    desktop.node.status().then(x => { if (live) setNode(x); }).catch(() => {});
+    return () => { live = false; };
+  }, [nodes, me?.id]);
+  const otherAccount = !!node?.paired && !!node.userId && !!me && node.userId !== me.id;
+  const nodeOnline = !otherAccount && !!node?.nodeId && !!nodes.find(n => n.id === node.nodeId)?.online;
+  return { info, node, nodeOnline, otherAccount };
+}
+
+function ServerButton() {
+  const { info, node, nodeOnline, otherAccount } = useDesktopServer();
+  const label = info?.label ?? location.host;
+  const sub = info?.isLocal
+    ? '本机服务'
+    : otherAccount
+      ? '本机节点绑定在同机其他账号'
+      : node?.paired
+        ? (nodeOnline ? '本机节点在线' : '本机节点未连接')
+        : '未配对节点';
+  return (
+    <button className="rail-btn rail-server" title={`当前服务器：${label}（${sub}）\n点击切换服务器`} onClick={() => desktop?.openConnect?.()}>
+      <Icon name="monitor" />
+      <i className={`srv-dot ${info?.isLocal || nodeOnline ? 'on' : ''}`} />
+      <span>切换服务器</span>
+    </button>
+  );
+}
+
 function MeButton() {
   const me = useStore(s => s.me)!;
   const online = useStore(s => s.online);
   const mode = useStore(s => s.colorMode);
+  const { info } = useDesktopServer();
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useOutside(box, open, () => setOpen(false));
@@ -190,7 +228,10 @@ function MeButton() {
       </button>
       {open && (
         <div className="menu me-menu">
-          <div className="menu-head"><b>{me.name}</b><small>{me.role === 'owner' ? '创建者' : '成员'} · {online ? '已连接' : '重新连接中…'}</small></div>
+          <div className="menu-head">
+            <b>{me.name}</b>
+            <small>{me.role === 'owner' ? '创建者' : '成员'} · {info ? info.label : location.host}</small>
+          </div>
           <div className="menu-modes" role="radiogroup" aria-label="颜色模式">
             {([['system', 'monitor', '跟随系统'], ['light', 'sun', '浅色'], ['dark', 'moon', '深色']] as const).map(([m, icon, label]) => (
               <button key={m} role="radio" aria-checked={mode === m} className={mode === m ? 'on' : ''} title={label} onClick={() => actions.setColorMode(m).catch(e => alert(e.message))}>
@@ -201,7 +242,7 @@ function MeButton() {
           <button onClick={() => { setOpen(false); actions.openModal('settings'); }}><Icon name="palette" />外观与主题</button>
           {me.role === 'owner' && <button onClick={() => { setOpen(false); actions.openModal('env'); }}><Icon name="terminal" />本机工具检测</button>}
           <button onClick={() => { setOpen(false); actions.openModal('account'); }}><Icon name="key" />账号与密码</button>
-          {desktop?.openConnect && <button title={`现在连着 ${location.host}`} onClick={() => { setOpen(false); desktop!.openConnect!(); }}><Icon name="monitor" />连接服务器…</button>}
+          {desktop?.openConnect && <button title={`现在连着 ${info?.origin ?? location.origin}`} onClick={() => { setOpen(false); desktop!.openConnect!(); }}><Icon name="monitor" />切换服务器…</button>}
           <button onClick={async () => { await api('POST', '/api/logout'); location.reload(); }}><Icon name="logout" />退出登录</button>
         </div>
       )}
@@ -213,6 +254,7 @@ function MeButton() {
 // spend, how many AIs are working, how many things wait for me.
 function StatusBar() {
   const online = useStore(s => s.online);
+  const { info } = useDesktopServer();
   const g = useStore(s => s.groups.find(x => x.id === s.activeGroup));
   const groups = useStore(s => s.groups);
   const items = useAllItems();
@@ -221,6 +263,11 @@ function StatusBar() {
   return (
     <footer className="statusbar">
       <span className={online ? 'on' : 'off'}><i className="lamp" />{online ? '已连接' : '重新连接中…'}</span>
+      {desktop?.openConnect && (
+        <button title={`当前服务器：${info?.origin ?? location.origin}（点击切换）`} onClick={() => desktop!.openConnect!()}>
+          <Icon name="monitor" />{info?.label ?? location.host}
+        </button>
+      )}
       {g && <button onClick={() => actions.openModal('permissions')}><Icon name="shield" />权限 {PERMISSION_TIERS[g.permission].label}</button>}
       <span className="grow" />
       {g && <span title="没有人类发言时 AI 连续的轮次">轮次 {Math.min(g.rounds, MAX_AGENT_ROUNDS)}/{MAX_AGENT_ROUNDS}</span>}
@@ -241,7 +288,11 @@ function Toasts() {
   return (
     <div className="toasts" aria-live="polite">
       {toasts.map(t => (
-        <div key={t.id} className={`toast ${t.kind}`} onClick={() => { actions.dismiss(t.id); actions.openGroup(t.groupId); }}>
+        <div key={t.id} className={`toast ${t.kind}`} onClick={() => {
+          actions.dismiss(t.id);
+          if (t.groupId) void actions.openGroup(t.groupId);
+          else if (t.modal) actions.openModal(t.modal);
+        }}>
           <b>{t.title}</b><span>{t.body.split('\n')[0]!.slice(0, 80)}</span>
         </div>
       ))}

@@ -11,7 +11,7 @@ export const resourceEnv = (): Record<string, string> => ({
   AGENTCHAT_BUILTIN_DIR: paths.builtin,
 });
 
-export interface LocalServer { origin: string; proc: UtilityProcess }
+export interface LocalServer { origin: string; port: number; serverId?: string; proc: UtilityProcess }
 
 export function startServer(onExit: (code: number) => void): Promise<LocalServer> {
   const proc = utilityProcess.fork(paths.serverScript, [], {
@@ -31,10 +31,16 @@ export function startServer(onExit: (code: number) => void): Promise<LocalServer
   proc.stderr?.on('data', keep);
   return new Promise((ok, fail) => {
     let ready = false;
-    proc.on('message', (m: { type?: string; port?: number }) => {
+    proc.on('message', (m: { type?: string; port?: number; serverId?: string }) => {
       if (m?.type !== 'ready' || ready) return;
       ready = true;
-      ok({ origin: `http://127.0.0.1:${m.port}`, proc });
+      const port = Number(m.port);
+      ok({
+        origin: `http://127.0.0.1:${port}`,
+        port,
+        serverId: typeof m.serverId === 'string' ? m.serverId : undefined,
+        proc,
+      });
     });
     proc.on('exit', code => {
       if (!ready) fail(new Error(`本机服务没能启动（退出码 ${code}）\n${tail.join('').slice(-2000)}`));

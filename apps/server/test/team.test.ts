@@ -224,3 +224,161 @@ test('WebSocket /api/ws rejects malformed Origin headers (e.g. Origin: null) cle
   const code = await new Promise<number>(res => ws.on('close', c => res(c)));
   assert.equal(code, 4403);
 });
+
+test('remote clients cannot initialize an uninitialized server unless AGENTCHAT_ALLOW_REMOTE_SETUP=1', async () => {
+  const s2 = await startServer();
+  const prevEnv = process.env.AGENTCHAT_ALLOW_REMOTE_SETUP;
+  delete process.env.AGENTCHAT_ALLOW_REMOTE_SETUP;
+  try {
+    // Register before setup is always refused (409).
+    const earlyReg = await s2.client().req('POST', '/api/register', { name: 'early', password: 'password123' });
+    assert.equal(earlyReg.status, 409);
+
+    // Local GET /api/setup reports allowSetup=true and a stable serverId; remote reports allowSetup=false.
+    const localInfo = (await s2.client().req('GET', '/api/setup')).data;
+    assert.equal(typeof localInfo.serverId, 'string');
+    assert.ok(localInfo.serverId.length > 0);
+    assert.deepEqual(
+      { needsSetup: localInfo.needsSetup, allowSetup: localInfo.allowSetup, joinMode: localInfo.joinMode },
+      { needsSetup: true, allowSetup: true, joinMode: 'open' },
+    );
+    const remoteGet = await s2.app.inject({ method: 'GET', url: '/api/setup', remoteAddress: '192.168.1.50' });
+    assert.deepEqual(remoteGet.json(), {
+      needsSetup: true, allowSetup: false, joinMode: 'open', serverId: localInfo.serverId,
+    });
+
+    // Localhost requests carrying reverse-proxy headers must also fail closed on setup.
+    for (const headers of [
+      { 'x-forwarded-for': '203.0.113.10' },
+      { 'x-real-ip': '203.0.113.10' },
+      { forwarded: 'for=203.0.113.10' },
+    ]) {
+      const proxiedGet = await s2.app.inject({ method: 'GET', url: '/api/setup', remoteAddress: '127.0.0.1', headers });
+      assert.equal(proxiedGet.json().allowSetup, false);
+      const proxiedPost = await s2.app.inject({
+        method: 'POST', url: '/api/setup', remoteAddress: '127.0.0.1', headers,
+        payload: { name: 'proxied', password: 'password123' },
+      });
+      assert.equal(proxiedPost.statusCode, 403);
+    }
+
+    // Remote POST /api/setup is rejected with 403.
+    const remotePost = await s2.app.inject({
+      method: 'POST', url: '/api/setup', remoteAddress: '192.168.1.50',
+      payload: { name: 'intruder', password: 'password123' },
+    });
+    assert.equal(remotePost.statusCode, 403);
+
+    // Explicit env override allows headless remote setup.
+    process.env.AGENTCHAT_ALLOW_REMOTE_SETUP = '1';
+    const allowedGet = await s2.app.inject({ method: 'GET', url: '/api/setup', remoteAddress: '192.168.1.50' });
+    assert.equal(allowedGet.json().allowSetup, true);
+    const allowedPost = await s2.app.inject({
+      method: 'POST', url: '/api/setup', remoteAddress: '192.168.1.50',
+      payload: { name: 'admin', password: 'password123' },
+    });
+    assert.equal(allowedPost.statusCode, 200);
+    assert.equal(allowedPost.json().user.role, 'owner');
+  } finally {
+    if (prevEnv === undefined) delete process.env.AGENTCHAT_ALLOW_REMOTE_SETUP;
+    else process.env.AGENTCHAT_ALLOW_REMOTE_SETUP = prevEnv;
+    await s2.app.close();
+  }
+});
+
+test('join modes: open (default), shared team passcode, and invite-only registration', async () => {
+  const s2 = await startServer();
+  try {
+    const admin = s2.client();
+    assert.equal((await admin.req('POST', '/api/setup', { name: 'admin', password: 'password123' })).status, 200);
+
+    // 1. Default mode is 'open': a new user can self-register as member directly.
+    assert.equal((await s2.client().req('GET', '/api/setup')).data.joinMode, 'open');
+    const c1 = s2.client();
+    const r1 = await c1.req('POST', '/api/register', { name: 'dev1', password: 'password123' });
+    assert.equal(r1.status, 200, JSON.stringify(r1.data));
+    assert.equal(r1.data.user.role, 'member');
+    assert.equal((await c1.req('GET', '/api/me')).data.user.name, 'dev1');
+    // Duplicate name gets 409.
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev1', password: 'password123' })).status, 409);
+    // Non-owner cannot view or modify join policy.
+    assert.equal((await c1.req('GET', '/api/join-policy')).status, 403);
+    assert.equal((await c1.req('PUT', '/api/join-policy', { mode: 'invite' })).status, 403);
+
+    // 2. Switch to 'passcode': auto-generates a team passcode; accepts case/hyphen-insensitive match.
+    const p1 = (await admin.req('PUT', '/api/join-policy', { mode: 'passcode' })).data;
+    assert.equal(p1.mode, 'passcode');
+    assert.match(p1.passcode, /^[A-Z2-9]{3}-[A-Z2-9]{3}$/);
+    assert.equal((await s2.client().req('GET', '/api/setup')).data.joinMode, 'passcode');
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev2', password: 'password123' })).status, 403);
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev2', password: 'password123', passcode: 'WRONG' })).status, 403);
+    const c2 = s2.client();
+    const ok2 = await c2.req('POST', '/api/register', {
+      name: 'dev2', password: 'password123', passcode: p1.passcode.replace('-', '').toLowerCase(),
+    });
+    assert.equal(ok2.status, 200, JSON.stringify(ok2.data));
+    assert.equal(ok2.data.user.role, 'member');
+    // Regenerating invalidates the previous passcode.
+    const p2 = (await admin.req('PUT', '/api/join-policy', { mode: 'passcode', regenerate: true })).data;
+    assert.notEqual(p2.passcode, p1.passcode);
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev3', password: 'password123', passcode: p1.passcode })).status, 403);
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev3', password: 'password123', passcode: p2.passcode })).status, 200);
+
+    // 3. Switch to 'invite': rejects plain registration, accepts invite code OR pasted /join/<code> URL.
+    assert.equal((await admin.req('PUT', '/api/join-policy', { mode: 'invite' })).data.mode, 'invite');
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev4', password: 'password123' })).status, 403);
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev4', password: 'password123', inviteCode: 'bad-code' })).status, 410);
+    const inv = (await admin.req('POST', '/api/invites')).data;
+    const c4 = s2.client();
+    const ok4 = await c4.req('POST', '/api/register', {
+      name: 'dev4', password: 'password123', inviteCode: `http://192.168.1.20:8787/join/${inv.code}`,
+    });
+    assert.equal(ok4.status, 200, JSON.stringify(ok4.data));
+    assert.equal(ok4.data.user.role, 'member');
+    // One-time invite cannot be reused.
+    assert.equal((await s2.client().req('POST', '/api/register', { name: 'dev5', password: 'password123', inviteCode: inv.code })).status, 410);
+  } finally {
+    await s2.app.close();
+  }
+});
+
+test('open registration rate-limits repeated successful registrations from non-local IPs', async () => {
+  const { REG_OK_THROTTLE } = await import('../src/auth-routes.ts');
+  const s2 = await startServer();
+  const prevMax = REG_OK_THROTTLE.max;
+  REG_OK_THROTTLE.max = 3;
+  try {
+    assert.equal((await s2.client().req('POST', '/api/setup', { name: 'admin', password: 'password123' })).status, 200);
+    for (let i = 1; i <= 3; i++) {
+      const r = await s2.app.inject({
+        method: 'POST', url: '/api/register', remoteAddress: '192.168.1.77',
+        payload: { name: `spam${i}`, password: 'password123' },
+      });
+      assert.equal(r.statusCode, 200);
+    }
+    const blocked = await s2.app.inject({
+      method: 'POST', url: '/api/register', remoteAddress: '192.168.1.77',
+      payload: { name: 'spam4', password: 'password123' },
+    });
+    assert.equal(blocked.statusCode, 429);
+
+    // Requests arriving via local reverse proxy (127.0.0.1 + x-forwarded-for) are also rate-limited.
+    for (let i = 1; i <= 3; i++) {
+      const r = await s2.app.inject({
+        method: 'POST', url: '/api/register', remoteAddress: '127.0.0.1',
+        headers: { 'x-forwarded-for': `203.0.113.${i}` },
+        payload: { name: `proxy${i}`, password: 'password123' },
+      });
+      assert.equal(r.statusCode, 200);
+    }
+    const blockedProxy = await s2.app.inject({
+      method: 'POST', url: '/api/register', remoteAddress: '127.0.0.1',
+      headers: { 'x-forwarded-for': '203.0.113.99' },
+      payload: { name: 'proxy4', password: 'password123' },
+    });
+    assert.equal(blockedProxy.statusCode, 429);
+  } finally {
+    REG_OK_THROTTLE.max = prevMax;
+    await s2.app.close();
+  }
+});

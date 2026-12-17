@@ -2,6 +2,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -299,8 +300,12 @@ export async function buildApp(opts: AppOptions) {
     });
   };
 
+  // Per-process server identity so desktop clients can recognize this local
+  // server even when reached through aliases (localhost, [::1], LAN IP).
+  const serverId = randomUUID();
+
   // ---- auth, invites, users, LAN share ----
-  registerAuthRoutes(app, { auth, hub, share, throttle, cookieName: COOKIE, localIp: local, checkThrottle, setSession, requireUser, requireOwner });
+  registerAuthRoutes(app, { auth, hub, share, throttle, cookieName: COOKIE, serverId, localIp: local, checkThrottle, setSession, requireUser, requireOwner });
 
   // ---- AI member definitions ----
   registerDefRoutes(app, { store, library, models, requireUser });
@@ -1148,5 +1153,5 @@ export async function buildApp(opts: AppOptions) {
     socket.on('close', () => auth.touch(user.id));
   });
 
-  return { app, db, runner, catalog, share, nodes };
+  return { app, db, runner, catalog, share, nodes, serverId };
 }

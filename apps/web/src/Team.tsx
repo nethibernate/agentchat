@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { InviteInfo, ShareState, UserInfo } from '@agentchat/shared';
+import type { InviteInfo, JoinMode, JoinPolicy, ShareState, UserInfo } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Avatar } from './parts.tsx';
@@ -23,6 +23,7 @@ function CopyButton({ text }: { text: string }) {
 // The creator's panel: LAN sharing, invite / reset links, accounts.
 export function TeamModal({ onClose }: { onClose: () => void }) {
   const [share, setShare] = useState<ShareState | null>(null);
+  const [policy, setPolicy] = useState<JoinPolicy | null>(null);
   const [links, setLinks] = useState<InviteInfo[]>([]);
   const [fresh, setFresh] = useState<{ code: string; kind: 'join' | 'reset'; userId?: string } | null>(null);
   const [base, setBase] = useState('');
@@ -32,6 +33,7 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
   const loadLinks = async () => setLinks((await api<{ invites: InviteInfo[] }>('GET', '/api/invites')).invites);
   useEffect(() => {
     api<ShareState>('GET', '/api/share').then(setShare).catch(() => {});
+    api<JoinPolicy>('GET', '/api/join-policy').then(setPolicy).catch(() => {});
     void loadLinks();
     void actions.loadUsers();
   }, []);
@@ -42,7 +44,19 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
   const chosen = base && bases.includes(base) ? base : isLocal(location.origin) && real[0] ? real[0] : location.origin;
   const linkFor = (kind: 'join' | 'reset', code: string) => `${chosen}/${kind}/${code}`;
 
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyErr, setPolicyErr] = useState('');
   const toggle = useSubmit(async () => { setShare(await api<ShareState>('PUT', '/api/share', { enabled: !share?.enabled })); });
+  const setJoinMode = async (mode: JoinMode, regenerate = false) => {
+    setPolicyBusy(true); setPolicyErr('');
+    try {
+      setPolicy(await api<JoinPolicy>('PUT', '/api/join-policy', { mode, ...(regenerate ? { regenerate: true } : {}) }));
+    } catch (e) {
+      setPolicyErr((e as Error).message);
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
   const invite = useSubmit(async () => {
     const { code } = await api<{ code: string }>('POST', '/api/invites');
     setFresh({ code, kind: 'join' });
@@ -66,7 +80,7 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
   });
 
   return (
-    <Modal title="团队" sub="邀请同事、管理账号、在局域网里共享。所有 AI 都在这台电脑上运行，同事不需要安装任何东西。" onClose={onClose} wide>
+    <Modal title="团队" sub="邀请同事、管理加入方式与账号、开启局域网共享。同事用客户端连入后可把各自电脑上的 AI 拉进群协作。" onClose={onClose} wide>
       <section className="team-sec">
         <div className="team-head">
           <h4>局域网共享</h4>
@@ -98,7 +112,39 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
 
       <section className="team-sec">
         <div className="team-head">
-          <h4>邀请链接</h4>
+          <h4>新成员加入方式</h4>
+        </div>
+        {!policy ? <div className="muted small">读取中…</div> : (
+          <>
+            <div className="seg team-policy">
+              {([['open', '开放注册（默认）'], ['passcode', '团队口令'], ['invite', '仅限邀请']] as const).map(([m, label]) => (
+                <button key={m} type="button" className={policy.mode === m ? 'on' : ''} disabled={policyBusy}
+                  onClick={() => policy.mode !== m && void setJoinMode(m)}>{label}</button>
+              ))}
+            </div>
+            <div className="muted small">
+              {policy.mode === 'open'
+                ? '任何能连上这台服务器的人，在登录页点「创建账号」填用户名和密码即可注册为成员（适合局域网团队）。'
+                : policy.mode === 'passcode'
+                  ? '同事连上服务器后，在「创建账号」里输入下方团队口令即可注册；全团队共用，随时可重新生成。'
+                  : '必须使用下方生成的一次性邀请链接或邀请码才能创建账号（适合公网或严格管控）。'}
+            </div>
+            {policy.mode === 'passcode' && policy.passcode && (
+              <div className="invite">
+                <code>{policy.passcode}</code>
+                <small className="muted">团队口令</small>
+                <CopyButton text={policy.passcode} />
+                <button type="button" className="btn ghost sm" disabled={policyBusy} onClick={() => void setJoinMode('passcode', true)}>重新生成</button>
+              </div>
+            )}
+            {policyErr && <div className="error">{policyErr}</div>}
+          </>
+        )}
+      </section>
+
+      <section className="team-sec">
+        <div className="team-head">
+          <h4>一次性邀请链接</h4>
           <button className="btn primary sm" disabled={invite.busy} onClick={invite.run}>生成邀请链接</button>
         </div>
         {bases.length > 1 && (

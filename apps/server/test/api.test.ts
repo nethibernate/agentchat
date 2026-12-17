@@ -12,7 +12,10 @@ before(async () => {
 after(() => srv.app.close());
 
 test('setup creates the owner once', async () => {
-  assert.deepEqual((await owner.req('GET', '/api/setup')).data, { needsSetup: true });
+  const { serverId, ...info } = (await owner.req('GET', '/api/setup')).data;
+  assert.equal(typeof serverId, 'string');
+  assert.ok(serverId.length > 0);
+  assert.deepEqual(info, { needsSetup: true, allowSetup: true, joinMode: 'open' });
   const r = await owner.req('POST', '/api/setup', { name: 'alice', password: 'password123' });
   assert.equal(r.status, 200);
   assert.equal(r.data.user.role, 'owner');

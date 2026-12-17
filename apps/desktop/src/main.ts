@@ -1,4 +1,6 @@
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join as joinPath, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, session, shell, Tray, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { hubUrl, settings } from './config.ts';
 import { nodes, onNodesChanged } from './nodes.ts';
@@ -12,11 +14,11 @@ import { usePortableData } from './portable.ts';
 // First, before anything reads the user-data folder (the single-instance lock does).
 usePortableData();
 
-// AgentChat on the desktop: this computer's own server, a window onto it or
-// onto a colleague's Hub (a "space"), a tray icon that keeps it running, and
-// this computer as a node for every Hub it joined.
+// AgentChat on the desktop: a single-window launcher to pick between this
+// computer's own server (started lazily when chosen) and any remote Hub,
+// plus tray residency, notifications, and this computer as a node for every Hub joined.
 //
-// agentchat://join?url=<invite link>  opens an invite in the app (from the join page in a browser).
+// agentchat://join?url=<invite link>  opens an invite in the app.
 
 const PROTOCOL = 'agentchat';
 const MAC = process.platform === 'darwin';
@@ -32,24 +34,65 @@ if (process.defaultApp) app.setAsDefaultProtocolClient(PROTOCOL, process.execPat
 else app.setAsDefaultProtocolClient(PROTOCOL);
 
 let local: LocalServer | null = null;
+let localStarting: Promise<LocalServer> | null = null;
 let win: BrowserWindow | null = null;
-let joinWin: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let quitting = false;
+let appReady = false;
 let badge = 0;
 let wantShown = !HIDDEN;                            // started hidden: wait until asked
 let monitor: SpaceMonitor | null = null;
+// 'launcher' = server picker screen; null = local server; string = remote Hub origin.
+let activeSpace: string | null | 'launcher' = 'launcher';
 let pendingOpenGroup: { origin: string; groupId: string } | null = null;
+// Monotonic navigation generation so slow probes / local starts cannot override a newer user action.
+let navSeq = 0;
 
-const current = () => settings.get().last;                 // null = this computer
-const activeOrigin = () => current() ?? local?.origin ?? null;
+const normFileUrl = (u: string) => (process.platform === 'win32' ? u.toLowerCase() : u);
+const launcherFileUrl = () => normFileUrl(pathToFileURL(paths.joinPage).href);
+const isLauncherUrl = (u: string) => u.startsWith('file:') && normFileUrl(u.split('?')[0]!.split('#')[0]!) === launcherFileUrl();
+
+const activeOrigin = () => (activeSpace === 'launcher' ? null : activeSpace ?? local?.origin ?? null);
 const originOf = (url: string) => { try { return new URL(url).origin; } catch { return ''; } };
 const knownHub = (origin: string) => settings.get().spaces.some(s => s.origin === origin);
-const ours = (origin: string) => origin === local?.origin || knownHub(origin);
+const ours = (origin: string) => (!!local && origin === local.origin) || knownHub(origin);
+const isLocalServer = (u: URL, probedServerId?: string) => {
+  if (!local) return false;
+  if (probedServerId && local.serverId && probedServerId === local.serverId) return true;
+  if (u.origin === local.origin) return true;
+  const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+  return port === local.port && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(u.hostname);
+};
 const allSpaces = (): SpaceTarget[] => [
   ...(local ? [{ origin: local.origin, label: '本机', key: null }] : []),
   ...settings.get().spaces.map(s => ({ origin: s.origin, label: s.name, key: s.origin })),
 ];
+const localDbExists = () => existsSync(joinPath(paths.data(), 'agentchat.db'));
+
+// Start the local server on demand (lazy): users who only connect to a remote
+// Hub never spawn an unused local server process.
+function ensureLocal(): Promise<LocalServer> {
+  if (local) return Promise.resolve(local);
+  if (localStarting) return localStarting;
+  localStarting = startServer(code => {
+    if (quitting) return;
+    local = null;
+    localStarting = null;
+    dialog.showErrorBox('AgentChat', `本机服务意外退出（退出码 ${code}）。`);
+    if (win && activeSpace === null) showLauncher({ error: `本机服务意外退出（退出码 ${code}）` });
+    refreshTray();
+  }).then(srv => {
+    local = srv;
+    localStarting = null;
+    refreshTray();
+    void monitor?.poll();
+    return srv;
+  }, err => {
+    localStarting = null;
+    throw err;
+  });
+  return localStarting;
+}
 
 function applyBadge(total: number) {
   badge = Math.max(0, Math.floor(Number(total) || 0));
@@ -60,40 +103,14 @@ function applyBadge(total: number) {
 
 function show() {
   wantShown = true;
-  if (!win) return createWindow();
+  if (!win) { showLauncher(); return; }
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
 }
 
-// Open a space; `path` is where in it (an invite link's /join/xxx).
-function open(origin: string | null, path = '/', groupId?: string) {
-  const prevOrigin = activeOrigin();
-  const s = settings.get();
-  if (s.last !== origin) settings.save({ ...s, last: origin });
-  const targetOrigin = origin ?? local!.origin;
-  const url = targetOrigin + path;
-  if (prevOrigin && prevOrigin !== targetOrigin) monitor?.onSwitch(prevOrigin);
-  if (win) {
-    const alreadyHere = originOf(win.webContents.getURL()) === targetOrigin && path === '/' && !win.webContents.isLoading();
-    win.setTitle(titleFor(origin));
-    if (alreadyHere) {
-      if (groupId) win.webContents.send('open-group', groupId);
-    } else if (originOf(win.webContents.getURL()) === targetOrigin && path === '/' && win.webContents.isLoading()) {
-      pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
-    } else {
-      pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
-      win.loadURL(url);
-    }
-  } else {
-    pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
-    createWindow(url);
-  }
-  show();
-  refreshTray();
-}
-
-function createWindow(url = (current() ?? local!.origin) + '/') {
+function ensureWindow(): BrowserWindow {
+  if (win) return win;
   win = new BrowserWindow({
     width: 1360, height: 860, minWidth: 720, minHeight: 520, show: false,
     title: 'AgentChat', icon: paths.icon, autoHideMenuBar: true, backgroundColor: '#1e1f22',
@@ -101,15 +118,21 @@ function createWindow(url = (current() ?? local!.origin) + '/') {
   });
   win.setMenuBarVisibility(false);
   win.once('ready-to-show', () => { if (wantShown) win?.show(); });
-  // Links to elsewhere open in the browser; the window stays on our spaces.
+  // Links to elsewhere open in the browser; the window stays on our spaces or launcher.
   win.webContents.setWindowOpenHandler(({ url: u }) => { if (/^https?:/.test(u)) shell.openExternal(u); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e, u) => {
-    if (!ours(originOf(u))) { e.preventDefault(); if (/^https?:/.test(u)) shell.openExternal(u); }
+    if (!isLauncherUrl(u) && !ours(originOf(u))) { e.preventDefault(); if (/^https?:/.test(u)) shell.openExternal(u); }
   });
-  // A colleague's Hub that is off (shut down, or sharing switched off): say so, offer the way back.
+  // A colleague's Hub that is off (shut down, or sharing switched off): return to launcher with reason.
   win.webContents.on('did-fail-load', (_e, code, desc, u, mainFrame) => {
     if (!mainFrame || code === -3) return;   // -3: a navigation replaced this one
-    openJoin({ error: `打不开 ${originOf(u) || u}：${desc}`, hub: originOf(u) });
+    if (isLauncherUrl(u)) return;
+    const failedOrigin = originOf(u);
+    const isLocalFail = activeSpace === null || (!!local && failedOrigin === local.origin);
+    showLauncher({
+      error: `打不开 ${failedOrigin || u}：${desc}`,
+      ...(isLocalFail ? {} : { hub: failedOrigin }),
+    });
   });
   win.on('page-title-updated', e => e.preventDefault());
   win.webContents.on('did-finish-load', () => {
@@ -127,61 +150,135 @@ function createWindow(url = (current() ?? local!.origin) + '/') {
     win?.hide();
   });
   win.on('closed', () => { win = null; });
-  win.setTitle(titleFor(current()));
-  win.loadURL(url);
+  return win;
 }
 
-const titleFor = (origin: string | null) => (origin ? `AgentChat — ${new URL(origin).host}` : 'AgentChat — 本机');
+const titleFor = (space: string | null | 'launcher') =>
+  space === 'launcher' ? 'AgentChat — 选择服务器'
+    : space ? `AgentChat — ${new URL(space).host}`
+    : 'AgentChat — 本机';
 
-// The small window for connecting to a server: type an address or paste an
-// invite link, or pick one connected to before (also where load errors land).
-function openJoin(q: { error?: string; hub?: string } = {}) {
-  if (joinWin) { joinWin.loadFile(paths.joinPage, { query: q }); joinWin.focus(); return; }
-  joinWin = new BrowserWindow({
-    width: 540, height: 600, resizable: false, minimizable: false, maximizable: false,
-    title: '连接服务器', icon: paths.icon, autoHideMenuBar: true, parent: win?.isVisible() ? win : undefined, backgroundColor: '#1e1f22',
-    webPreferences: { preload: paths.preload, sandbox: true, contextIsolation: true },
-  });
-  joinWin.setMenuBarVisibility(false);
-  joinWin.loadFile(paths.joinPage, { query: q });
-  joinWin.on('closed', () => { joinWin = null; });
+// In-window server launcher: pick local server, pick a saved server, or enter a new address.
+function showLauncher(q: { error?: string; hub?: string } = {}) {
+  ++navSeq;
+  const prevOrigin = activeOrigin();
+  activeSpace = 'launcher';
+  pendingOpenGroup = null;
+  if (prevOrigin) monitor?.onSwitch(prevOrigin);
+  const existed = !!win;
+  const w = ensureWindow();
+  w.setTitle(titleFor('launcher'));
+  const query: Record<string, string> = {};
+  if (q.error) query.error = q.error;
+  if (q.hub) query.hub = q.hub;
+  void w.loadFile(paths.joinPage, Object.keys(query).length ? { query } : undefined);
+  wantShown = true;
+  if (existed) show();
+  refreshTray();
 }
 
-// Is there an AgentChat server at that address? Asked before it is saved, so a
-// typo says so here instead of leaving a dead entry in the list.
-async function probe(origin: string): Promise<string | null> {
+type ProbeResult = { ok: true; serverId?: string } | { ok: false; error: string; serverId?: string };
+
+// Probe an AgentChat server before connecting: must be reachable AND already
+// initialized (remote clients must never initialize someone else's empty Hub).
+async function probe(origin: string): Promise<ProbeResult> {
   try {
     const r = await net.fetch(`${origin}/api/setup`, { signal: AbortSignal.timeout(6000), cache: 'no-store' });
-    const body = r.ok ? await r.json().catch(() => null) as { needsSetup?: unknown } | null : null;
-    return typeof body?.needsSetup === 'boolean' ? null : `${origin} 不是 AgentChat 服务器（HTTP ${r.status}）`;
+    const body = r.ok ? await r.json().catch(() => null) as { needsSetup?: unknown; serverId?: unknown } | null : null;
+    if (typeof body?.needsSetup !== 'boolean') return { ok: false, error: `${origin} 不是 AgentChat 服务器（HTTP ${r.status}）` };
+    const serverId = typeof body.serverId === 'string' ? body.serverId : undefined;
+    if (body.needsSetup) {
+      return {
+        ok: false,
+        serverId,
+        error: `${origin} 尚未完成初始化。\n请先在服务器本机打开 AgentChat 创建管理员账号，再从这里连接。`,
+      };
+    }
+    return { ok: true, serverId };
   } catch (e) {
     const why = (e as Error).name === 'TimeoutError' ? '6 秒内没有回应' : (e as Error).message;
-    return `连不上 ${origin}：${why}\n检查地址和端口，以及对方是否开着 AgentChat、打开了「局域网共享」。`;
+    return {
+      ok: false,
+      error: `连不上 ${origin}：${why}\n检查地址和端口，以及对方是否开着 AgentChat、打开了「局域网共享」。`,
+    };
   }
 }
 
-// An invite link (http://hub/join/CODE) or just a server address.
-async function join(raw: string): Promise<string | null> {
-  const u = hubUrl(raw);
-  if (!u) return '这不是一个 http(s) 地址';
-  if (u.origin === local?.origin) { joinWin?.close(); open(null); return null; }
-  const err = await probe(u.origin);
-  if (err) return err;
-  const path = /^\/join\/[\w-]+$/.test(u.pathname) ? u.pathname : '/';
-  settings.add(u.origin);
-  nodes.startAll([u.origin]);
-  void monitor?.poll();
-  joinWin?.close();
-  open(u.origin, path);
+// Open a space (local or remote Hub); `path` is where in it (e.g. /join/xxx).
+// Returns an error message string if the target could not be started/reached, or null on success (or if superseded).
+async function open(
+  origin: string | null,
+  path = '/',
+  groupId?: string,
+  opts: { skipProbe?: boolean; seq?: number } = {},
+): Promise<string | null> {
+  const seq = opts.seq ?? ++navSeq;
+  let targetOrigin: string;
+  if (origin === null) {
+    try {
+      targetOrigin = (await ensureLocal()).origin;
+    } catch (e) {
+      return seq === navSeq ? (e as Error).message : null;
+    }
+  } else {
+    if (!opts.skipProbe) {
+      const res = await probe(origin);
+      if (seq !== navSeq) return null;
+      if (local && res.serverId && local.serverId && res.serverId === local.serverId) {
+        return open(null, path, groupId, { skipProbe: true, seq });
+      }
+      if (!res.ok) return res.error;
+    }
+    targetOrigin = origin;
+  }
+  if (seq !== navSeq) return null;
+  const prevOrigin = activeOrigin();
+  const s = settings.get();
+  if (s.last !== origin) settings.save({ ...s, last: origin });
+  activeSpace = origin;
+  const url = targetOrigin + path;
+  if (prevOrigin && prevOrigin !== targetOrigin) monitor?.onSwitch(prevOrigin);
+  const w = ensureWindow();
+  const curUrl = w.webContents.getURL();
+  const alreadyHere = !isLauncherUrl(curUrl) && originOf(curUrl) === targetOrigin && path === '/' && !w.webContents.isLoading();
+  w.setTitle(titleFor(origin));
+  if (alreadyHere) {
+    if (groupId) w.webContents.send('open-group', groupId);
+  } else if (!isLauncherUrl(curUrl) && originOf(curUrl) === targetOrigin && path === '/' && w.webContents.isLoading()) {
+    pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
+  } else {
+    pendingOpenGroup = groupId ? { origin: targetOrigin, groupId } : null;
+    void w.loadURL(url);
+  }
+  show();
+  refreshTray();
   return null;
 }
 
-// What the connect window lists: this computer, then every server connected to before.
+// An invite/reset link (http://hub/join/CODE) or just a server address.
+async function join(raw: string, seq = ++navSeq): Promise<string | null> {
+  const u = hubUrl(raw);
+  if (!u) return '这不是一个 http(s) 地址';
+  const path = /^\/(join|reset)\/[\w-]+$/.test(u.pathname) ? u.pathname : '/';
+  if (isLocalServer(u)) return open(null, path, undefined, { skipProbe: true, seq });
+  const res = await probe(u.origin);
+  if (seq !== navSeq) return null;
+  if (isLocalServer(u, res.serverId)) return open(null, path, undefined, { skipProbe: true, seq });
+  if (!res.ok) return res.error;
+  settings.add(u.origin);
+  nodes.startAll([u.origin]);
+  void monitor?.poll();
+  return open(u.origin, path, undefined, { skipProbe: true, seq });
+}
+
+// What the launcher page lists: local server status, then every server connected to before.
 const serverList = () => {
   const s = settings.get();
   return {
-    current: s.last,
-    local: local?.origin ?? null,
+    current: activeSpace,
+    last: s.last,
+    localRunning: !!local,
+    localInitialized: localDbExists(),
     spaces: s.spaces.map(x => ({ ...x, paired: nodes.status(x.origin).paired, online: nodes.online(x.origin) })),
   };
 };
@@ -196,9 +293,13 @@ function openLink(link: string) {
   try {
     const u = new URL(link);
     const target = u.searchParams.get('url');
-    if (target) { join(target).then(err => { if (err) openJoin({ error: err, hub: target }); }); return true; }
+    if (target) {
+      const seq = ++navSeq;
+      void join(target, seq).then(err => { if (err && seq === navSeq) showLauncher({ error: err, hub: target }); });
+      return true;
+    }
   } catch { /* fall through */ }
-  openJoin({ error: `看不懂这个链接：${link.slice(0, 200)}` });
+  showLauncher({ error: `看不懂这个链接：${link.slice(0, 200)}` });
   return true;
 }
 
@@ -207,21 +308,27 @@ function openLink(link: string) {
 function refreshTray() {
   if (!tray) return;
   const s = settings.get();
+  const openFromTray = (origin: string | null) => {
+    const seq = ++navSeq;
+    void open(origin, '/', undefined, { seq }).then(err => {
+      if (err && seq === navSeq) showLauncher({ error: err, ...(origin ? { hub: origin } : {}) });
+    });
+  };
   const space = (origin: string | null, label: string) => {
     const o = origin ?? local?.origin;
     const n = o ? monitor?.unreadOf(o) ?? 0 : 0;
     return {
       label: n ? `${label}  · ${n} 待处理` : label,
-      type: 'radio' as const, checked: s.last === origin, click: () => open(origin),
+      type: 'radio' as const, checked: activeSpace === origin, click: () => openFromTray(origin),
     };
   };
   const auto = app.getLoginItemSettings().openAtLogin;
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开 AgentChat', click: show },
+    { label: '切换服务器…', click: () => showLauncher() },
     { type: 'separator' },
-    space(null, '本机'),
+    space(null, local ? '本机（运行中）' : '本机'),
     ...s.spaces.map(x => space(x.origin, `${x.name}${nodes.status(x.origin).paired ? (nodes.online(x.origin) ? '  · 这台电脑已连上' : '  · 这台电脑未连上') : ''}`)),
-    { label: '连接服务器…', click: () => openJoin() },
     ...(s.spaces.length ? [{ label: '离开协作空间', submenu: s.spaces.map(x => ({ label: x.name, click: () => leave(x.origin) })) }] : []),
     { type: 'separator' },
     { label: '开机时启动（只在托盘）', type: 'checkbox', checked: auto, click: () => setAutoStart(!auto) },
@@ -231,15 +338,16 @@ function refreshTray() {
 }
 
 async function leave(origin: string) {
-  const r = await dialog.showMessageBox({
-    type: 'question', buttons: ['离开', '取消'], defaultId: 1, cancelId: 1, title: '离开协作空间',
+  const opts = {
+    type: 'question' as const, buttons: ['离开', '取消'], defaultId: 1, cancelId: 1, title: '离开协作空间',
     message: `离开 ${new URL(origin).host}？`, detail: '这台电脑不再为它运行 AI，跑在这台电脑上的 AI 在那边会显示离线。群聊记录留在那边。',
-  });
+  };
+  const r = await (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts));
   if (r.response !== 0) return;
   nodes.unpair(origin);
   settings.remove(origin);
   monitor?.forget(origin);
-  if (win && originOf(win.webContents.getURL()) === origin) open(null);
+  if (activeSpace === origin) showLauncher();
   refreshTray();
 }
 
@@ -276,9 +384,9 @@ ipcMain.on('notify', (e, n: { title?: string; body?: string; groupId?: string })
   const from = senderOrigin(e);
   if (!ours(from) || !Notification.isSupported()) return;
   if (win?.isVisible() && win.isFocused()) return;
-  const key = from === local?.origin ? null : from;
+  const key = local && from === local.origin ? null : from;
   const note = new Notification({ title: String(n.title ?? '').slice(0, 120), body: String(n.body ?? '').slice(0, 300), icon: paths.icon });
-  note.on('click', () => open(key, '/', n.groupId ? String(n.groupId) : undefined));
+  note.on('click', () => { void open(key, '/', n.groupId ? String(n.groupId) : undefined, { skipProbe: true }); });
   note.show();
 });
 
@@ -295,66 +403,82 @@ ipcMain.handle('autostart', (e, on: boolean | null) => {
   return on === null ? app.getLoginItemSettings().openAtLogin : setAutoStart(!!on);
 });
 
-ipcMain.handle('node', async (e, a: { op: string; code?: string; dir?: string }) => {
+ipcMain.handle('server-info', (e) => {
+  const from = senderOrigin(e);
+  if (!ours(from)) return null;
+  if (local && from === local.origin) return { isLocal: true, label: '本机服务', origin: from };
+  const sp = settings.get().spaces.find(x => x.origin === from);
+  return { isLocal: false, label: sp?.name ?? new URL(from).host, origin: from };
+});
+
+ipcMain.handle('node', async (e, a: { op: string; code?: string; dir?: string; userId?: string }) => {
   const o = senderOrigin(e);
-  if (a.op === 'status') return knownHub(o) ? nodes.status(o) : null;   // null: this page is this computer itself
+  if (a.op === 'status') {
+    if (!knownHub(o)) return null;   // null: this page is this computer itself
+    const autoPairOff = !!settings.get().spaces.find(s => s.origin === o)?.autoPairOff;
+    return { ...nodes.status(o), autoPairOff };
+  }
   const hub = remoteHub(e);
-  if (a.op === 'pair') { const s = await nodes.pair(hub, String(a.code ?? '')); refreshTray(); return s; }
-  if (a.op === 'unpair') { nodes.unpair(hub); refreshTray(); return nodes.status(hub); }
-  if (a.op === 'disallow') { nodes.disallow(hub, String(a.dir ?? '')); return nodes.status(hub); }
+  if (a.op === 'pair') {
+    settings.setAutoPairOff(hub, false);
+    const uid = typeof a.userId === 'string' && a.userId ? a.userId : undefined;
+    const s = await nodes.pair(hub, String(a.code ?? ''), uid);
+    refreshTray();
+    return { ...s, autoPairOff: false };
+  }
+  if (a.op === 'unpair') {
+    settings.setAutoPairOff(hub, true);
+    nodes.unpair(hub);
+    refreshTray();
+    return { ...nodes.status(hub), autoPairOff: true };
+  }
+  if (a.op === 'disallow') {
+    nodes.disallow(hub, String(a.dir ?? ''));
+    const autoPairOff = !!settings.get().spaces.find(s => s.origin === hub)?.autoPairOff;
+    return { ...nodes.status(hub), autoPairOff };
+  }
   throw new Error(`unknown op ${a.op}`);
 });
 
-// The connect window only: it may switch servers and drop one from the list.
-const fromJoin = (e: IpcMainInvokeEvent) => e.sender === joinWin?.webContents;
+// The in-window launcher page only: it may connect, switch servers, and drop one from the list.
+const fromLauncher = (e: IpcMainInvokeEvent) => e.sender === win?.webContents && isLauncherUrl(e.senderFrame?.url ?? '');
 
-ipcMain.handle('join', (e, url: string) => (fromJoin(e) ? join(String(url)) : '只有「连接服务器」窗口能用'));
+ipcMain.handle('join', (e, url: string) => (fromLauncher(e) ? join(String(url)) : '只有「选择服务器」页面能用'));
 
-ipcMain.handle('servers', (e, a: { op: 'list' | 'open' | 'leave'; origin?: string | null }) => {
-  if (!fromJoin(e)) return null;
+ipcMain.handle('servers', async (e, a: { op: 'list' | 'open' | 'leave'; origin?: string | null }) => {
+  if (!fromLauncher(e)) return null;
   if (a.op === 'open') {
     const o = a.origin ?? null;
-    if (o !== null && !knownHub(o)) return serverList();
-    joinWin?.close();
-    open(o);
-    return null;
+    if (o !== null && !knownHub(o)) return { error: '未知的服务器' };
+    const err = await open(o);
+    return err ? { error: err } : null;
   }
   if (a.op === 'leave' && a.origin && knownHub(a.origin)) {
-    return leave(a.origin).then(serverList);
+    await leave(a.origin);
+    return serverList();
   }
   return serverList();
 });
 
-// Any of our pages may bring up the connect window (the menu item in the app).
-ipcMain.on('open-connect', e => { if (ours(senderOrigin(e))) openJoin(); });
+// Any of our pages may switch back to the in-window launcher.
+ipcMain.on('open-connect', e => { if (ours(senderOrigin(e))) showLauncher(); });
 
 // ---- start ----
 
 app.on('second-instance', (_e, argv) => { if (!deepLink(argv)) show(); });
-// macOS: a link can arrive before the local server is up; keep it until then.
+// macOS: a link can arrive before ready; keep it until then.
 let earlyLink: string | null = null;
-app.on('open-url', (e, link) => { e.preventDefault(); if (local) openLink(link); else earlyLink = link; });
-app.on('activate', () => { if (local) show(); });   // macOS: clicking the Dock icon
+app.on('open-url', (e, link) => { e.preventDefault(); if (appReady) openLink(link); else earlyLink = link; });
+app.on('activate', () => { if (appReady) show(); });   // macOS: clicking the Dock icon
 app.on('before-quit', () => { quitting = true; monitor?.stop(); nodes.stopAll(); local?.proc.kill(); });
 app.on('window-all-closed', () => { /* stay in the tray */ });
 
-if (first) app.whenReady().then(async () => {
+if (first) app.whenReady().then(() => {
+  appReady = true;
   tray = new Tray(nativeImage.createFromPath(paths.icon).resize({ width: 16, height: 16 }));
   tray.on('click', show);
   onNodesChanged(refreshTray);
   refreshTray();
-  try {
-    local = await startServer(code => {
-      if (quitting) return;
-      dialog.showErrorBox('AgentChat', `本机服务意外退出（退出码 ${code}），程序将关闭。`);
-      quitting = true;
-      app.quit();
-    });
-  } catch (err) {
-    dialog.showErrorBox('AgentChat 启动失败', (err as Error).message);
-    quitting = true;
-    return app.quit();
-  }
   nodes.startAll(settings.get().spaces.map(s => s.origin));
   monitor = new SpaceMonitor({
     spaces: allSpaces,
@@ -368,12 +492,18 @@ if (first) app.whenReady().then(async () => {
         body: String(n.body ?? '').slice(0, 300),
         icon: paths.icon,
       });
-      note.on('click', () => open(space.key, '/', n.groupId));
+      note.on('click', () => { void open(space.key, '/', n.groupId, { skipProbe: true }); });
       note.show();
     },
   });
   monitor.start();
-  createWindow();
   const linked = earlyLink ? openLink(earlyLink) : deepLink(process.argv);
-  if (!linked && !HIDDEN) show();
+  if (linked) return;
+  if (HIDDEN) {
+    // Autostarted in tray: only warm up local server if user used it last and it is already initialized.
+    if (settings.get().last === null && localDbExists()) void ensureLocal().catch(() => {});
+    return;
+  }
+  // Normal cold launch: open directly on the in-window server launcher (no eager local server startup).
+  showLauncher();
 });

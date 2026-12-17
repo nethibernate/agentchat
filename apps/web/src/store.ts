@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { AGENT_MODELS, DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type Member, type Message, type NodeInfo, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo, type Workspace } from '@agentchat/shared';
+import { AGENT_MODELS, DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type GroupFolder, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
 import { api } from './api.ts';
 import type { ProcessView } from './Process.tsx';
 import type { DiffView } from './Diff.tsx';
@@ -7,7 +7,7 @@ import { desktop } from './desktop.ts';
 
 export type { UserInfo } from '@agentchat/shared';
 
-export type ModalKind = 'ws-new' | 'ws-edit' | 'group' | 'team' | 'settings' | 'env' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents' | 'collab';
+export type ModalKind = 'folder-new' | 'folder-edit' | 'move-folder' | 'group' | 'team' | 'settings' | 'env' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents';
 // The side panel next to the chat: a turn's steps, a member's turns, a merge's changes, or message search.
 export type SideView = ProcessView | DiffView | { kind: 'search' };
 
@@ -21,15 +21,16 @@ export interface Toast {
 
 interface State {
   me: User | null;
-  workspaces: Workspace[];
+  folders: GroupFolder[];
+  recentDirs: RecentDir[];
   groups: Group[];
   users: UserInfo[];
-  nodes: NodeInfo[];                      // my computers (M12c)
+  nodes: NodeInfo[];                      // my computers
   nodeCatalogs: Record<string, Catalog | null>; // what each of my computers can run, as it last said
   messages: Record<string, Message[]>; // by group id, ascending
   hasMore: Record<string, boolean>;    // whether older history may exist for each group
   loadingOlder: Record<string, boolean>;
-  activeWs: string | null;
+  activeFolder: string;                   // ALL_FOLDERS or a folder id
   activeGroup: string | null;
   online: boolean;
   toasts: Toast[];
@@ -51,13 +52,12 @@ interface State {
   inspectorOpen: boolean;                 // narrow screens: the side panel shown over the chat
 }
 
-// The left rail's entry for collaboration groups, which belong to no workspace.
-export const COLLAB = 'collab';
-export const spaceOf = (g: Group) => g.workspaceId ?? COLLAB;
+// Left-rail filter: show all groups across folders, or a specific folder.
+export const ALL_FOLDERS = '__all__';
 
 let state: State = {
-  me: null, workspaces: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {}, hasMore: {}, loadingOlder: {},
-  activeWs: null, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
+  me: null, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {}, hasMore: {}, loadingOlder: {},
+  activeFolder: ALL_FOLDERS, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
   catalog: { models: AGENT_MODELS, runtimes: [], loaded: false },
   drafts: {}, composerFocus: 0,
   themes: [], defaultTheme: DEFAULT_THEME, myTheme: null, colorMode: storedMode(),
@@ -108,9 +108,9 @@ export const actions = {
     if (!me) {
       pendingOpenGroup = null;
       set({
-        me: null, myTheme: null, drafts: {}, workspaces: [], groups: [], users: [], nodes: [],
+        me: null, myTheme: null, drafts: {}, folders: [], recentDirs: [], groups: [], users: [], nodes: [],
         messages: {}, hasMore: {}, loadingOlder: {}, notifications: [], unreadNotes: 0,
-        activeWs: null, activeGroup: null, side: null, inbox: false, tabs: [],
+        activeFolder: ALL_FOLDERS, activeGroup: null, side: null, inbox: false, tabs: [],
       });
       return;
     }
@@ -182,21 +182,24 @@ export const actions = {
   },
 
   async loadAll() {
-    const [w, g, u, n] = await Promise.all([
-      api<{ workspaces: Workspace[] }>('GET', '/api/workspaces'),
+    const [f, g, u, n, rd] = await Promise.all([
+      api<{ folders: GroupFolder[] }>('GET', '/api/folders'),
       api<{ groups: Group[] }>('GET', '/api/groups'),
       api<{ users: UserInfo[] }>('GET', '/api/users'),
       api<{ notifications: AppNotification[]; unread: number }>('GET', '/api/notifications'),
+      api<{ dirs: RecentDir[] }>('GET', '/api/recent-dirs').catch(() => ({ dirs: [] as RecentDir[] })),
     ]);
-    const hasCollab = g.groups.some(x => x.mode === 'collab');
-    const activeWs = w.workspaces.some(x => x.id === state.activeWs) || (state.activeWs === COLLAB && hasCollab) ? state.activeWs
-      : w.workspaces[0]?.id ?? (hasCollab ? COLLAB : null);
+    const activeFolder = state.activeFolder === ALL_FOLDERS || f.folders.some(x => x.id === state.activeFolder)
+      ? state.activeFolder : ALL_FOLDERS;
     // Keep only the active group's cached messages so reconnects do not flash or
     // lose scroll position; inactive groups are cleared so opening them fetches fresh.
     const keepId = state.activeGroup && g.groups.some(x => x.id === state.activeGroup) ? state.activeGroup : null;
     const messages = keepId && state.messages[keepId] ? { [keepId]: state.messages[keepId]! } : {};
     const hasMore = keepId && state.hasMore[keepId] !== undefined ? { [keepId]: state.hasMore[keepId]! } : {};
-    set({ workspaces: w.workspaces, groups: g.groups, users: u.users, activeWs, messages, hasMore, loadingOlder: {}, notifications: n.notifications, unreadNotes: n.unread });
+    set({
+      folders: f.folders, recentDirs: rd.dirs, groups: g.groups, users: u.users, activeFolder,
+      messages, hasMore, loadingOlder: {}, notifications: n.notifications, unreadNotes: n.unread,
+    });
     const targetOpen = pendingOpenGroup;
     pendingOpenGroup = null;
     if (targetOpen && g.groups.some(x => x.id === targetOpen)) {
@@ -204,6 +207,11 @@ export const actions = {
     } else if (keepId) await actions.syncGroup(keepId);
     else if (state.activeGroup) set({ activeGroup: null });
     if (!state.catalog.loaded) void actions.loadCatalog();
+  },
+
+  async loadRecentDirs() {
+    const r = await api<{ dirs: RecentDir[] }>('GET', '/api/recent-dirs').catch(() => null);
+    if (r) set({ recentDirs: r.dirs });
   },
 
   async syncGroup(id: string) {
@@ -311,15 +319,18 @@ export const actions = {
     set({ nodeCatalogs: { ...state.nodeCatalogs, [id]: c } });
   },
 
-  selectWs(id: string) {
-    set({ activeWs: id, activeGroup: null, inbox: false, side: null });
+  selectFolder(id: string) {
+    set({ activeFolder: id || ALL_FOLDERS, activeGroup: null, inbox: false, side: null });
   },
 
   async openGroup(id: string) {
     const g = state.groups.find(x => x.id === id);
     if (!g) return set({ activeGroup: null });
     const tabs = state.tabs.includes(id) ? state.tabs : [...state.tabs, id].slice(-8);
-    set({ activeGroup: id, activeWs: spaceOf(g), inbox: false, tabs, inspectorOpen: false, side: state.activeGroup === id ? state.side : null, toasts: state.toasts.filter(t => t.groupId !== id) });
+    // Keep "全部群聊" when already viewing all; only switch folder if currently filtered to another folder.
+    const nextFolder = state.activeFolder === ALL_FOLDERS || state.activeFolder === g.folderId
+      ? state.activeFolder : (g.folderId ?? ALL_FOLDERS);
+    set({ activeGroup: id, activeFolder: nextFolder, inbox: false, tabs, inspectorOpen: false, side: state.activeGroup === id ? state.side : null, toasts: state.toasts.filter(t => t.groupId !== id) });
     if (!state.messages[id]) {
       const { messages } = await api<{ messages: Message[] }>('GET', `/api/groups/${id}/messages?limit=100`);
       set({ messages: { ...state.messages, [id]: messages }, hasMore: { ...state.hasMore, [id]: messages.length >= 100 } });
@@ -348,10 +359,15 @@ export const actions = {
   },
 
   onEvent(e: ServerEvent) {
-    if (e.type === 'workspace.upserted') {
-      set({ workspaces: upsert(state.workspaces, e.workspace), activeWs: state.activeWs ?? e.workspace.id });
+    if (e.type === 'folder.upserted') {
+      const folders = upsert(state.folders, e.folder).sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
+      set({ folders });
+    } else if (e.type === 'folder.deleted') {
+      const folders = state.folders.filter(f => f.id !== e.folderId);
+      const groups = state.groups.map(g => (g.folderId === e.folderId ? { ...g, folderId: null } : g));
+      set({ folders, groups, activeFolder: state.activeFolder === e.folderId ? ALL_FOLDERS : state.activeFolder });
     } else if (e.type === 'group.upserted') {
-      set({ groups: upsert(state.groups, e.group), activeWs: state.activeWs ?? spaceOf(e.group) });
+      set({ groups: upsert(state.groups, e.group) });
       // The server sends the new message first and the updated unread count
       // second, so the open group gets marked read here.
       if (state.activeGroup === e.group.id && e.group.unread > 0) actions.markRead(e.group.id);

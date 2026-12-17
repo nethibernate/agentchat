@@ -163,7 +163,7 @@ function DocModal({ g, path, onClose, onPath }: { g: Group; path: string | null;
             {revs.map(v => (
               <li key={v.rev} className={(rev ?? info?.rev) === v.rev ? 'on' : ''}>
                 <button onClick={() => setRev(v.rev === info?.rev ? null : v.rev)}>
-                  <b>v{v.rev}</b>{v.rev === info?.confirmedRev && <span className="tag owner">已确认</span>}
+                  <span className="doc-rev-top"><b>v{v.rev}</b>{v.rev === info?.confirmedRev && <span className="tag owner">已确认</span>}</span>
                   <small>{v.by} · {ago(v.createdAt)}</small>
                   {v.note && <small className="note">{v.note}</small>}
                 </button>
@@ -172,7 +172,7 @@ function DocModal({ g, path, onClose, onPath }: { g: Group; path: string | null;
           </ul>
         )}
       </div>
-      {!latest && <div className="muted small">你在看旧版本 v{rev}。「按这个版本恢复」会把它另存成一个新版本。</div>}
+      {!latest && <div className="warn-box">你在看旧版本 v{rev}。「按这个版本恢复」会把它另存成一个新版本。</div>}
       <div className="modal-foot">
         <button className="btn ghost danger" disabled={!!info?.confirmedRev && me.role !== 'owner'}
           title={info?.confirmedRev && me.role !== 'owner' ? '已确认的资料只有创建者能删除，可以先取消确认' : undefined} onClick={remove}>删除</button>

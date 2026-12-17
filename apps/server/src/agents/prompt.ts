@@ -3,9 +3,9 @@ import { COLLAB_PHASES, PERMISSION_TIERS, phaseName, type Decision, type GroupDo
 
 const PERMISSION_LINE: Record<PermissionTier, string> = {
   readonly: '只能读文件和运行只读命令，不能修改文件。',
-  default: '可以修改工作副本里的文件、运行测试和构建；删除文件、git push、安装依赖、联网下载等会先请人类批准，被拒绝时换一种做法。',
-  full: '命令直接放行；访问工作区以外的文件仍需批准。',
-  bypass: '所有操作直接放行，包括工作区以外的文件；仍然只在你的工作副本里改代码。',
+  default: '可以修改工作目录里的文件、运行测试和构建；删除文件、git push、安装依赖、联网下载等会先请人类批准，被拒绝时换一种做法。',
+  full: '命令直接放行；访问工作目录以外的文件仍需批准。',
+  bypass: '所有操作直接放行，包括工作目录以外的文件；只读参考目录仍不可修改。',
 };
 import { confirmText, tag } from './group-tools.ts';
 
@@ -98,17 +98,15 @@ export interface PromptContext {
   decisions?: Decision[];            // things decided (shown on a fresh start: older ones may be out of the history)
   canAsk?: boolean;                  // the member has ask_human this turn
   lark?: 'tool' | 'restart';         // lark_cli: the member has it / its Codex thread predates it
-  collab?: {                         // collaboration groups only
-    phase: number;
-    docs: GroupDocInfo[];
-    // memberId → whose AI it is, which computer, which folders and branches (said to the owner)
-    where: Map<string, string>;
-  };
+  docs?: GroupDocInfo[];             // group shared documents (available in any group)
+  // memberId → whose AI it is, which computer, which folders and mode (shown to the owner)
+  where?: Map<string, string>;
+  collabFlow?: { phase: number };    // optional 4-phase collaboration flow
 }
 
-// The collaboration flow (docs/collaboration.md §8.2), for the owner of a collaboration group.
+// The collaboration flow (docs/collaboration.md §8.2), when enabled on a group.
 const collabOwnerDuties = (phase: number) => [
-  '这是协作群：成员是不同人的 AI，各自只改它主人电脑上的目录。按下面四个阶段推进，阶段由你用 ' + tag('set_goal') + ' 的 phase 切换：',
+  '本群开启了四阶段协作流程。按下面四个阶段推进，阶段由你用 ' + tag('set_goal') + ' 的 phase 切换：',
   ...COLLAB_PHASES.map((p, i) => `${i + 1}. ${p.name}${i + 1 === phase ? '（当前）' : ''}——完成条件：${p.exit}`),
   `- 需求澄清：把策划的需求整理进资料「需求.md」，有疑问用 ${tag('ask_human')} 问策划，请策划确认（资料面板里点「确认」）。`,
   `- 方案对齐：让双方的 AI 把协议写进 protocol/、配置表结构写进 config/、方案写进「方案.md」（${tag('write_doc')}）；双方的人都确认后，用 ${tag('confirm_doc')} 记下，再进入实现。`,
@@ -174,7 +172,7 @@ const POLICY_NOTE: Record<OwnerPolicy, string> = { allow: '', approve: '（需�
 const ownerDuties = (readOnly: boolean) => [
   '你是本群群主，负责让需求推进到解决。',
   `1. 人类发布需求后，由你决定方案和分工：用 ${tag('create_tasks')} 建任务，并在回复里 @ 负责的成员分派。人类明确指定了做法或人选时照做。${readOnly ? '你是只读群主，所有改动都交给可写的成员' : '小事可以自己做；较长的实现交给成员'}（人能看到它的过程、能和它对话），不要交给你自己的子 agent。新需求要建新任务。`,
-  '2. 按群成员列表里的专长分派；只读成员只适合审查、方案、分析这类只读任务。每个 AI 成员在自己的 git 工作副本里改代码，本轮结束自动合并回主目录，所以写任务可以同时分派给不同成员；会改同一段代码的任务先后分派能减少冲突。非 git 目录同一时间只能一个成员修改。',
+  '2. 按群成员列表里的专长和工作目录分派；只读成员只适合审查、方案、分析这类只读任务。直接修改同一目录的成员同时工作时，请在任务 files 里写明各自负责的文件或目录，避免互相覆盖；配置了 worktree / 分支模式的成员在独立副本里改代码，本轮结束自动合并。',
   `3. 成员交付后没有指定下一步、出错、或长时间没有输出时，系统会叫你。判断下一步：继续分派、让其重试、换人（必要时用 ${tag('stop_member')} 停掉卡住的成员）、或 @ 人类询问。`,
   `4. 用 ${tag('update_task')} 维护任务状态（开始 doing、完成 done），让看板反映真实进度。`,
   `5. 需求全部完成并验证后，调用 ${tag('mark_done')}，并在回复里 @ 创建者请其验收。不要在没验证时宣布完成。`,
@@ -203,19 +201,20 @@ export function renderPrompt(c: PromptContext): string {
   // The duty the owner wrote for this group follows the definition's specialty.
   const roster = c.members.map(m => {
     const tags = [m.kind === 'agent' ? 'AI' : '人类', ...(m.id === c.ownerId ? ['群主'] : []), ...(m.def?.access === 'read' ? ['只读'] : [])];
-    const where = isOwner ? c.collab?.where.get(m.id) : undefined;
+    const where = isOwner ? c.where?.get(m.id) : undefined;
     return `- ${m.name}（${tags.join('，')}）${m.def?.description ? '：' + m.def.description : ''}${m.duty ? `【本群职责：${m.duty}】` : ''}${where ? `【${where}】` : ''}${m.id === c.me.id ? ' ← 你' : ''}`;
   });
   const taskLine = (t: Task) => `#${t.id} [${STATUS[t.status]}] ${t.title} → ${name(t.assigneeId)}（${t.mode === 'write' ? '写' : '只读'}）${t.files.length ? ' · 负责 ' + t.files.join('、') : ''}${t.note ? ' · ' + t.note : ''}`;
-  // A collaboration group's board, by phase (tasks without one first).
-  const phases = c.collab ? [0, ...COLLAB_PHASES.map((_, i) => i + 1)] : [];
+  const phases = c.collabFlow ? [0, ...COLLAB_PHASES.map((_, i) => i + 1)] : [];
   const board = !c.tasks.length ? '暂无任务'
-    : !c.collab ? c.tasks.map(taskLine).join('\n')
+    : !c.collabFlow ? c.tasks.map(taskLine).join('\n')
     : phases.flatMap(p => {
       const list = c.tasks.filter(t => (t.phase ?? 0) === p);
       return list.length ? [`〔${p ? '阶段 ' + phaseName(p) : '未分阶段'}〕`, ...list.map(taskLine)] : [];
     }).join('\n');
-  const docLines = (c.collab?.docs ?? []).map(d => `- ${d.path}（v${d.rev}${confirmText(d)}）`);
+  const docs = c.docs ?? [];
+  const docLines = docs.map(d => `- ${d.path}（v${d.rev}${confirmText(d)}）`);
+  const showDocs = docs.length > 0 || !!c.collabFlow;
   // The member's own open tasks, with what the owner wrote about them.
   const mine = c.tasks.filter(t => t.assigneeId === c.me.id && t.status !== 'done' && t.detail);
   const lines = historyLines(c, name, id => byId.get(id ?? '')?.kind === 'human');
@@ -223,7 +222,7 @@ export function renderPrompt(c: PromptContext): string {
     '【群信息】',
     `群名：${c.groupName}`,
     ...(c.goal ? [`群目标：${c.goal}`] : []),
-    ...(c.collab ? [`当前阶段：${c.collab.phase ? `${phaseName(c.collab.phase)}（完成条件：${COLLAB_PHASES[c.collab.phase - 1]!.exit}）` : '还没开始（群主用 set_goal 的 phase 进入阶段 1 需求澄清）'}`] : []),
+    ...(c.collabFlow ? [`当前阶段：${c.collabFlow.phase ? `${phaseName(c.collabFlow.phase)}（完成条件：${COLLAB_PHASES[c.collabFlow.phase - 1]!.exit}）` : '还没开始（群主用 set_goal 的 phase 进入阶段 1 需求澄清）'}`] : []),
     `你的角色：${isOwner ? '群主' : '成员'}`,
     `创建者：${c.creators.map(m => m.name).join('、') || '无'}`,
     `权限：${PERMISSION_TIERS[c.permission].label}——${PERMISSION_LINE[c.permission]}`,
@@ -232,7 +231,7 @@ export function renderPrompt(c: PromptContext): string {
     '任务看板：',
     board,
     '',
-    ...(c.collab ? [
+    ...(showDocs ? [
       `【共享资料】群里各方按同一份资料做。读用 ${tag('read_doc')}，改用 ${tag('write_doc')}（你的目录里有一份只读副本，不要在副本里改）。已确认的资料要改，先用 ${tag('ask_human')} 问过人。`,
       ...(docLines.length ? docLines : ['（还没有资料）']),
       '',
@@ -261,9 +260,9 @@ export function renderPrompt(c: PromptContext): string {
       '',
     ] : []),
     '【工作目录】',
-    ...c.dirLines.map(l => '- ' + l),
+    ...(c.dirLines.length ? c.dirLines.map(l => '- ' + l) : ['- （未绑定代码目录；如需查看或修改代码，请在群里说明或 @ 绑定了对应目录的成员）']),
     ...(c.usesWorktrees ? [
-      '在你的工作副本里读写代码（主目录只读）。本轮正常结束后，系统会自动提交你的改动并合并回主目录，其他成员下一轮就能看到。',
+      '在你的工作副本里读写代码（主目录只读）。本轮正常结束后，系统会自动提交你的改动并合并回主目录或本群分支，其他成员下一轮就能看到。',
       '不要运行 git commit / merge / rebase / checkout / reset / stash / push，提交和合并由系统完成。',
     ] : []),
     '',
@@ -275,7 +274,7 @@ export function renderPrompt(c: PromptContext): string {
     ] : []),
     '【你的职责】',
     isOwner ? ownerDuties(c.me.def?.access === 'read') : memberDuties(owner),
-    ...(isOwner && c.collab ? [collabOwnerDuties(c.collab.phase)] : []),
+    ...(isOwner && c.collabFlow ? [collabOwnerDuties(c.collabFlow.phase)] : []),
     ...(c.canAsk ? [ASK_LINE] : []),
     // Every turn: sessions keep the system prompt they started with (REPLY_FORMAT).
     '回复格式：结论先行，短段落或列表，一般不超过 15 行；表格每格一句话以内；不要输出 :codex-file-citation{…} 之类的标记。',

@@ -47,6 +47,7 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
     const { id } = z.object({ id: z.string() }).parse(req.params);
     store.deleteNode(user.id, id);
     nodes.drop(id);
+    for (const gid of store.groupsOfNode(id)) hub.groupChanged(gid, []);
     hub.send(user.id, { type: 'nodes.changed' });
     return { ok: true };
   });

@@ -65,7 +65,7 @@ export function Chat({ groupId }: { groupId: string }) {
         </div>
       </main>
       {modal === 'budget' && <BudgetModal g={g} onClose={actions.closeModal} />}
-      {modal === 'collab' && <CollabModal g={g} onClose={actions.closeModal} />}
+      {modal === 'move-folder' && <MoveFolderModal g={g} onClose={actions.closeModal} />}
     </>
   );
 }
@@ -97,30 +97,27 @@ function BudgetModal({ g, onClose }: { g: Group; onClose: () => void }) {
   );
 }
 
-// A solo group becomes a collaboration group: others can bring their own AIs,
-// each AI's approvals go to its owner, and the work follows the four phases.
-// The AIs already here keep working in the workspace folders as before.
-function CollabModal({ g, onClose }: { g: Group; onClose: () => void }) {
-  const [branch, setBranch] = useState(g.featureBranch ?? '');
-  const [starter, setStarter] = useState(!(g.docs ?? []).length);
-  const busy = g.members.some(m => m.state === 'busy');
-  const { busy: saving, error, run } = useSubmit(async () => {
-    const r = await api<{ group: Group }>('POST', `/api/groups/${g.id}/collab`, { featureBranch: branch.trim(), starterDocs: starter });
+// Move this group into a sidebar folder (or ungrouped).
+function MoveFolderModal({ g, onClose }: { g: Group; onClose: () => void }) {
+  const folders = useStore(s => s.folders);
+  const [folderId, setFolderId] = useState<string>(g.folderId ?? '');
+  const { busy, error, run } = useSubmit(async () => {
+    const r = await api<{ group: Group }>('PATCH', `/api/groups/${g.id}`, { folderId: folderId || null });
     actions.onEvent({ type: 'group.upserted', group: r.group });
     onClose();
   });
   return (
-    <Modal title="转成协作群" onClose={onClose}
-      sub="转了之后，群里的人可以把自己的 AI 拉进来，各自改自己电脑上的目录；每个 AI 的审批交给它的主人。群里现有的 AI 继续在工作区的目录里改，和现在一样。这一步不能撤回。">
-      <div className="field"><label>功能分支（可不填）</label>
-        <input value={branch} maxLength={200} placeholder="例如 feature/phone-login" onChange={e => setBranch(e.target.value)} />
-        <small className="muted">各方在自己的仓库里用同一个分支名，方便联调和合并</small></div>
-      <label className="check"><input type="checkbox" checked={starter} disabled={!!(g.docs ?? []).length} onChange={e => setStarter(e.target.checked)} />
-        建好资料骨架：需求、协议、配置表、联调记录{(g.docs ?? []).length ? '（群里已经有资料，不再建）' : ''}</label>
-      {busy && <div className="error">有 AI 正在工作，等它们这一轮结束再转。</div>}
+    <Modal title="移动到分组" onClose={onClose} sub={`给「${g.name}」选择左侧分组（仅用于整理群聊，不影响 AI 绑定的目录）。`}>
+      <div className="field">
+        <label>所属分组</label>
+        <select value={folderId} onChange={e => setFolderId(e.target.value)}>
+          <option value="">不分组（仅在「全部群聊」中显示）</option>
+          {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+        </select>
+      </div>
       {error && <div className="error">{error}</div>}
       <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={saving || busy} onClick={run}>转成协作群</button></div>
+        <button className="btn primary" disabled={busy} onClick={run}>保存</button></div>
     </Modal>
   );
 }

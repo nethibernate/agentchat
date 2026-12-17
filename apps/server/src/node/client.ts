@@ -219,7 +219,7 @@ export class NodeAgent {
           if (mirrored) skills.push({ ...s, dir: mirrored });
         }
         const turn = await this.host.prepare({
-          group: p.group, me: p.me, workspace: null, dirs: p.dirs, runtime: p.runtime, readOnly: !!p.readOnly, skills, permits,
+          group: p.group, me: p.me, dirs: p.dirs, runtime: p.runtime, readOnly: !!p.readOnly, skills, permits,
           docs: Array.isArray(p.docs) ? p.docs : [],
         });
         if (peer.closed) {
@@ -273,7 +273,7 @@ export class NodeAgent {
         this.compacts.set(p.memberId, abort);
         try {
           return await this.host.compact({
-            me: { id: p.memberId } as Member, runtime: p.runtime, model: p.model, sessionId: p.sessionId, workspace: null, cwd: p.cwd, signal: abort.signal,
+            me: { id: p.memberId } as Member, runtime: p.runtime, model: p.model, sessionId: p.sessionId, cwd: p.cwd, signal: abort.signal,
           });
         } finally {
           this.compacts.delete(p.memberId);

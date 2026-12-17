@@ -121,34 +121,37 @@ export interface ShareState {
   errors: string[];
 }
 
-export interface WorkspaceDir {
-  path: string;
-  isGitRepo: boolean;
-}
-
-export interface Workspace {
+// Pure grouping folder for organizing groups in the sidebar (holds no directories).
+export interface GroupFolder {
   id: string;
   name: string;
-  dirs: WorkspaceDir[];
+  sortOrder: number;
   createdAt: number;
 }
 
-// ---- my AI (M12b) ----
-// A personal AI belongs to a person and brings that person's own folders into
-// every group it joins. Inside one group it is an instance with its own
-// session, branch and worktree (see member_dirs on the server).
-// How a bound folder's work is merged at the end of a turn:
-//   branch  merge into the group's own branch; the main checkout never moves
-//   follow  merge into the main checkout's current branch, as single-person
-//           groups do; only one group at a time may follow a folder
-export type DirMode = 'branch' | 'follow';
+export interface RecentDir {
+  path: string;
+  isGitRepo: boolean;
+  lastUsedAt: number;
+}
+
+// ---- directories & my AI ----
+// Each AI member binds its own directories (usually one main directory plus
+// optional read-only reference directories).
+// How a writable folder is modified:
+//   direct    edit the real folder directly (no worktree, no auto-commit, no exclusive lock; default)
+//   worktree  isolated git worktree; auto-commit and merge into main checkout on turn end
+//   branch    isolated git worktree; auto-commit and merge into the group's own branch
+export type DirMode = 'direct' | 'worktree' | 'branch';
+export type DirAccess = 'write' | 'read';
 
 export interface MyAgentDir {
   path: string;
   isGitRepo: boolean;
-  // git sparse-checkout: a group's worktree of this repository checks out
-  // only these folders (relative, '/'-separated) plus the files at the top.
-  // Empty or missing = everything. The main checkout is never changed.
+  mode?: DirMode;             // default 'direct'
+  access?: DirAccess;         // 'write' (main working dir, default) | 'read' (read-only reference dir)
+  // git sparse-checkout ('branch' mode): a group's worktree checks out only
+  // these folders (relative, '/'-separated) plus root files. Empty = everything.
   sparse?: string[];
 }
 
@@ -156,17 +159,17 @@ export interface MyAgent {
   id: string;
   userId: string;
   name: string;
-  defId: string;              // library definition id (M8 Markdown file)
+  defId: string;              // library definition id (Markdown file)
   dirs: MyAgentDir[];
   ceiling: PermissionTier;    // the strictest tier this AI may ever run at
   shareDiff: boolean;         // upload merged diffs (false: names and line counts only)
   groupBudgetUsd: number;     // most this AI may spend in one group; 0 = only the group budget
   avatar: string;
-  nodeId: string | null;      // the computer it runs on (M12c); null = the computer running AgentChat
+  nodeId: string | null;      // the computer it runs on; null = the computer running AgentChat
   createdAt: number;
 }
 
-// A person's computer connected to AgentChat (M12c): their AIs run there,
+// A person's computer connected to AgentChat: their AIs run there,
 // on their own folders, with their own CLI logins.
 export interface NodeInfo {
   id: string;
@@ -176,9 +179,10 @@ export interface NodeInfo {
   createdAt: number;
 }
 
-// The folder plan of one group instance, fixed when the AI joins the group.
+// The folder plan of one AI member inside a group (may be changed any time when idle).
 export interface MemberDirPlan extends MyAgentDir {
   mode: DirMode;
+  access: DirAccess;
   base: string;               // 'branch' mode: the branch the group branch starts from ('' = main checkout's HEAD)
   branch: string;             // 'branch' mode: the group branch for this repository
 }
@@ -194,9 +198,11 @@ export interface Member {
   id: string;
   kind: 'human' | 'agent';
   userId: string | null;
-  myAgentId: string | null; // agents in a collaboration group: the personal AI (my_agents) it is an instance of
-  agentOwnerId?: string | null; // that personal AI's owner (a user id); they approve its requests
-  node?: { name: string; online: boolean } | null; // that personal AI runs on its owner's computer
+  myAgentId: string | null; // agents created from a preset in my_agents
+  agentOwnerId?: string | null; // the user who owns / brought in this AI; they approve its requests
+  nodeId?: string | null;   // remote computer id this AI runs on (null = Hub)
+  node?: { name: string; online: boolean } | null; // display status of its computer
+  dirs?: MemberDirPlan[];   // agents only: bound working dirs and read-only reference dirs
   name: string;
   model: string | null;   // agents only: the model id passed to the runtime
   runtime: Runtime | null; // agents only: which program runs it
@@ -211,16 +217,15 @@ export interface Member {
 // window 100 means the runtime only reports a percentage (Kiro).
 export interface ContextUse { used: number; window: number; at: number }
 
-// ---- AI member definitions (M8) ----
-// A definition file: Markdown with YAML frontmatter, in one of three places.
-//   project   <workspace dir>/.agentchat/agents/<id>.md   (in git, shared with the team)
-//   workspace <data>/workspaces/<workspace id>/agents/<id>.md
+// ---- AI member definitions ----
+// A definition file: Markdown with YAML frontmatter.
+//   project   <bound dir>/.agentchat/agents/<id>.md   (in git, shared with the team)
+//   personal  <data>/users/<userId>/agents/<id>.md    (one person's own roles)
 //   global    ~/.agentchat/agents/<id>.md
-// plus the roles that ship with AgentChat (builtin: read-only, apps/server/builtin/agents/).
-// Same id in several places: project > workspace > global > builtin.
-// personal: one person's own roles, which only they see and edit.
-export type DefScope = 'project' | 'personal' | 'workspace' | 'global' | 'builtin';
-export const DEF_SCOPE_LABEL: Record<DefScope, string> = { project: '项目', personal: '个人', workspace: '工作区', global: '全局', builtin: '内置' };
+//   builtin   apps/server/builtin/agents/<id>.md      (read-only presets shipped with AgentChat)
+// Same id in several places: project > personal > global > builtin.
+export type DefScope = 'project' | 'personal' | 'global' | 'builtin';
+export const DEF_SCOPE_LABEL: Record<DefScope, string> = { project: '项目', personal: '个人', global: '全局', builtin: '内置' };
 // The built-in role offered as the owner of a new group.
 export const CAPTAIN_DEF = 'captain';
 export type Access = 'read' | 'write';
@@ -373,24 +378,19 @@ export const DOC_LIMITS = { body: 200_000, perGroup: 2_000_000, docs: 200, path:
 // A document path: segments of letters, digits, CJK, - _ . and spaces, joined by "/", no "..".
 export const DOC_PATH = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[\p{L}\p{N} _.\-]+(?:\/[\p{L}\p{N} _.\-]+)*$/u;
 
-// solo: the group works in a workspace's folders, changes merge into the main
-// checkout (single-person mode). collab: the group has no workspace; each AI
-// brings its owner's folders and merges into the group's own branch.
-export type GroupMode = 'solo' | 'collab';
-
 export interface Group {
   id: string;
-  workspaceId: string | null; // collab groups have none
-  mode: GroupMode;
-  featureBranch: string;  // collab groups: the branch every AI's work collects on ('' = agentchat/<group>)
+  folderId: string | null; // optional grouping folder in the sidebar (null = ungrouped)
+  collabFlow: boolean;    // optional 4-phase collaboration stepper
+  featureBranch: string;  // default branch name for members using 'branch' mode ('' = agentchat/<group>)
   name: string;
   goal: string;           // what the group is working towards ('' = not set)
-  phase: number;          // collaboration groups: the current phase (1-4); 0 = not started
+  phase: number;          // when collabFlow is on: the current phase (1-4); 0 = not started
   decisions: Decision[];  // the most recent ones, oldest first
   state: GroupState;
-  ownerId: string | null; // the agent member acting as group owner
-  ownerBy: string | null; // collab groups: the user who set the owner (they may remove it; its approvals go to them)
-  createdBy?: string | null; // user id who created this group (group admin for collab groups)
+  ownerId: string | null; // the agent member acting as group owner (optional)
+  ownerBy: string | null; // user who set the owner (they may remove it; its approvals go to them)
+  createdBy?: string | null; // user id who created this group (group admin)
   members: Member[];
   tasks: Task[];
   worktrees: WorktreeInfo[];
@@ -404,7 +404,7 @@ export interface Group {
   ownerInvite: OwnerPolicy; // may the owner pull defined AI members in
   ownerCreate: OwnerPolicy; // may the owner create new AI members
   listen: boolean;        // with 2+ people: let the owner decide whether to join their un-@ messages
-  approvals: Approval[];  // waiting for the creator; shown beside the chat, never in it
+  approvals: Approval[];  // waiting for the AI's owner / creator; shown beside the chat, never in it
   questions: PendingQuestion[]; // asked by AIs, not answered yet
   queued: string[];       // AI members that will run again when their current turn ends
   lastMessage: Message | null;
@@ -528,9 +528,9 @@ export type PermissionTier = 'readonly' | 'default' | 'full' | 'bypass';
 
 export const PERMISSION_TIERS: Record<PermissionTier, { label: string; desc: string }> = {
   readonly: { label: '只读', desc: 'AI 只能读文件和运行只读命令（ls、git status、cat 等），任何修改和其他命令都会被拒绝' },
-  default: { label: '默认', desc: '改工作副本里的文件、跑测试和构建直接放行；删除文件、git push、安装依赖、联网下载等危险操作，以及不认识的命令，需要你批准' },
-  full: { label: '完全授权', desc: '所有命令直接放行，不再弹审批；访问工作区以外的文件仍需批准' },
-  bypass: { label: '全部放行', desc: '所有操作直接放行，包括读写工作区以外的文件，不再弹任何审批。AI 仍在自己的工作副本里改代码，每轮结束合并回主目录' },
+  default: { label: '默认', desc: '改绑定工作目录里的文件、跑测试和构建直接放行；删除文件、git push、安装依赖、联网下载等危险操作，以及不认识的命令，需要你批准' },
+  full: { label: '完全授权', desc: '所有命令直接放行，不再弹审批；访问工作目录以外的文件仍需批准' },
+  bypass: { label: '全部放行', desc: '所有操作直接放行，包括读写工作目录以外的文件，不再弹任何审批。只在完全信任这些 AI 和任务时使用' },
 };
 
 export type AuditDecision = 'auto-allow' | 'auto-deny' | 'rule' | 'pending' | 'allowed' | 'denied' | 'expired';
@@ -622,7 +622,8 @@ export type ServerEvent =
   | { type: 'group.upserted'; group: Group }
   | { type: 'notification.created'; notification: AppNotification }
   | { type: 'notifications.read'; ids: number[]; unread: number }
-  | { type: 'workspace.upserted'; workspace: Workspace }
+  | { type: 'folder.upserted'; folder: GroupFolder }
+  | { type: 'folder.deleted'; folderId: string }
   | { type: 'nodes.changed' }   // one of my computers came online, went offline, was added or removed
   | { type: 'users.changed' }   // someone joined, was disabled or enabled: refetch /api/users
   | { type: 'message.deleted'; groupId: string; id: number }
@@ -630,9 +631,9 @@ export type ServerEvent =
 
 export const NAME_RULE = /^[^\s@]{1,32}$/;
 
-// Instance owners manage every group; collaboration group creators manage the groups they created.
-export const canManageGroup = (g: Pick<Group, 'mode' | 'createdBy'>, me: Pick<User, 'id' | 'role'>): boolean =>
-  me.role === 'owner' || (g.mode === 'collab' && !!g.createdBy && g.createdBy === me.id);
+// Instance owners manage every group; group creators manage the groups they created.
+export const canManageGroup = (g: Pick<Group, 'createdBy'>, me: Pick<User, 'id' | 'role'>): boolean =>
+  me.role === 'owner' || (!!g.createdBy && g.createdBy === me.id);
 
 // `@all` / `@所有人` addresses everyone in the group, so nobody may be named that.
 export const ALL_NAMES = ['all', '所有人'];

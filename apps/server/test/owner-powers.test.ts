@@ -27,13 +27,13 @@ beforeEach(() => {
   h.reset(); script = () => reply('ok'); h.setScript((req, n) => script(req, n));
   judged.length = 0; decide = () => ({ join: true, reason: '测试' });
   Object.assign(LIMITS, { listenDebounceMs: 30 });
-  for (const d of [join(h.srv.dir, 'global-defs'), join(h.srv.dir, 'workspaces')]) rmSync(d, { recursive: true, force: true });
+  for (const d of [join(h.srv.dir, 'global-defs'), join(h.srv.plain, '.agentchat')]) rmSync(d, { recursive: true, force: true });
 });
 
 const isOwnerTurn = (prompt: string) => prompt.includes('你的角色：群主');
 const turnsOf = (name: string) => h.fake.turns.filter(t => t.systemAppend.startsWith(`你是 AgentChat 群聊里的 AI 成员 ${name}。`));
 const putDef = (id: string, fields: object, instructions = '') => h.owner.req('PUT', '/api/defs/file', {
-  where: { scope: 'workspace', workspaceId: h.wsId }, id,
+  where: { scope: 'project', dir: h.srv.plain }, id,
   fields: { name: id, description: '', models: ['claude-haiku-5.5'], effort: 'low', skills: [], access: 'write', avatar: '', ...fields }, instructions,
 });
 const patch = (gid: string, body: object) => h.owner.req('PATCH', `/api/groups/${gid}`, body);
@@ -57,7 +57,7 @@ test('the owner sees who it can invite and pulls a defined member in, then hands
   script = async function* (req) {
     if (isOwnerTurn(req.prompt) && !result) {
       assert.match(req.prompt, /【可以拉进群的 AI 成员】/);
-      assert.match(req.prompt, /- 测试（qa，工作区）：写测试、跑测试（claude-haiku-5\.5 · low）/);
+      assert.match(req.prompt, /- 测试（qa，项目）：写测试、跑测试（claude-haiku-5\.5 · low）/);
       result = (await callTool(req, 'invite_member', { member: 'qa', reason: '需要测试' })).text;
       yield* reply('@测试 请补测试');
       return;
@@ -69,7 +69,7 @@ test('the owner sees who it can invite and pulls a defined member in, then hands
   assert.match(result, /测试 已加入群聊/);
   const grp = await h.group(g.id);
   const qa = grp.members.find((m: any) => m.name === '测试');
-  assert.equal(qa.def.scope, 'workspace');
+  assert.equal(qa.def.scope, 'project');
   assert.equal(qa.model, 'claude-haiku-5-5');
   assert.equal(turnsOf('测试').length, 1);
   assert.match(turnsOf('测试')[0]!.systemAppend, /你负责测试。/);
@@ -123,15 +123,15 @@ test('creating a member waits for the creator by default; approved, it joins as 
   assert.ok(msgs.some(m => /创建了新成员 性能测试（claude-haiku-5\.5 · medium，只读）：要求 P99 < 200ms/.test(m.body)));
   assert.ok(h.fake.turns.length > turnsBefore, 'the owner is told and carries on');
 
-  // Save it to the workspace: from now on it follows the file.
+  // Save it to the project dir: from now on it follows the file.
   const save = (body: object) => h.owner.req('POST', `/api/groups/${g.id}/members/${perf.id}/save`, body);
-  assert.equal((await save({ scope: 'workspace', fileId: 'perf' })).status, 200);
-  const file = join(h.srv.dir, 'workspaces', h.wsId, 'agents', 'perf.md');
+  assert.equal((await save({ scope: 'project', dir: h.srv.plain, fileId: 'perf' })).status, 200);
+  const file = join(h.srv.plain, '.agentchat', 'agents', 'perf.md');
   assert.ok(existsSync(file));
   assert.match(readFileSync(file, 'utf8'), /name: 性能测试[\s\S]*access: read[\s\S]*你负责压测。/);
   const saved = (await h.group(g.id)).members.find((m: any) => m.name === '性能测试');
-  assert.equal(saved.def.scope, 'workspace');
-  assert.equal((await save({ scope: 'workspace', fileId: 'perf' })).status, 400); // no longer group-only
+  assert.equal(saved.def.scope, 'project');
+  assert.equal((await save({ scope: 'project', dir: h.srv.plain, fileId: 'perf' })).status, 400); // no longer group-only
 
   // Refused: the card says so, nothing is added.
   result = '';

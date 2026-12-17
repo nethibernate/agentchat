@@ -213,12 +213,12 @@ export function groupTools(ctx: ToolContext): GroupTool[] {
           mode: z.enum(['read', 'write']).optional().describe('默认 write'),
           detail: z.string().max(2000).optional().describe('要做什么、做到什么程度'),
           files: z.array(z.string().min(1).max(200)).max(20).optional().describe('负责的文件或目录，例如 src/api/'),
-          phase: z.number().int().min(1).max(COLLAB_PHASES.length).optional().describe('协作群：任务属于哪个阶段（1 需求澄清 2 方案对齐 3 各自实现 4 联调），默认当前阶段'),
+          phase: z.number().int().min(1).max(COLLAB_PHASES.length).optional().describe('开启四阶段流程的群：任务属于哪个阶段（1 需求澄清 2 方案对齐 3 各自实现 4 联调），默认当前阶段'),
         })).min(1).max(20),
       },
       async run(input) {
         const { tasks } = input as { tasks: { title: string; assignee: string; mode?: Task['mode']; detail?: string; files?: string[]; phase?: number }[] };
-        const collab = store.getGroupMode(groupId) === 'collab';
+        const collab = store.isCollabFlow(groupId);
         const created = store.createTasks(groupId, tasks.map(t => ({ title: t.title, assigneeId: resolve(t.assignee).id, mode: t.mode ?? 'write', detail: t.detail, files: t.files, phase: collab ? t.phase : 0 })));
         hub.groupChanged(groupId);
         return `已创建：${created.map(describe).join('；')}`;
@@ -227,10 +227,10 @@ export function groupTools(ctx: ToolContext): GroupTool[] {
     {
       name: 'set_goal',
       description: tag('set_goal') + '设定或修改本群的目标：一两句话说明要做成什么、做到什么程度算完成。目标每轮都会给所有成员看。'
-        + '协作群还可以用 phase 推进阶段（1 需求澄清 2 方案对齐 3 各自实现 4 联调）：只改阶段时不用填 goal。',
+        + '开启四阶段流程的群还可以用 phase 推进阶段（1 需求澄清 2 方案对齐 3 各自实现 4 联调）：只改阶段时不用填 goal。',
       shape: {
         goal: z.string().max(1000).optional().describe('群目标；空字符串表示清空；不填表示不改'),
-        phase: z.number().int().min(1).max(COLLAB_PHASES.length).optional().describe('协作群：进入的阶段'),
+        phase: z.number().int().min(1).max(COLLAB_PHASES.length).optional().describe('开启四阶段流程的群：进入的阶段'),
       },
       async run(input) {
         const { goal, phase } = input as { goal?: string; phase?: number };

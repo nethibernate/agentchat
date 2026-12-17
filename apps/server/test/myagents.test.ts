@@ -1,10 +1,15 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { reply, type Script } from '../src/agents/fake.ts';
+import WebSocket from 'ws';
+import { FakeAdapter, reply, type Script } from '../src/agents/fake.ts';
 import type { TurnRequest } from '../src/agents/adapter.ts';
+import { NodeAgent } from '../src/node/client.ts';
+import { ModelCatalog } from '../src/agents/catalog.ts';
+import { Peer, type Wire } from '../src/node/peer.ts';
 import { agentHarness } from './harness.ts';
 
 // M12b: a person's own AI brings their folders into a collaboration group.
@@ -55,16 +60,16 @@ async function myAgent(name: string, dirs: string[]) {
   return r.data.agent as any;
 }
 
-async function bringIn(gid: string, agentId: string, dirs: { path: string; mode?: 'branch' | 'follow'; branch?: string }[]) {
+async function bringIn(gid: string, agentId: string, dirs: { path: string; mode?: 'direct' | 'worktree' | 'branch'; access?: 'write' | 'read'; branch?: string }[]) {
   return h.owner.req('POST', `/api/groups/${gid}/my-agents`, { agentId, dirs });
 }
 
 const sys = async (gid: string) => (await h.messages(gid)).filter(m => m.kind === 'system').map(m => m.body as string);
 
-test('a collaboration group needs no workspace', async () => {
+test('a group needs no folder or workspace', async () => {
   const g = await collabGroup();
-  assert.equal(g.workspaceId, null);
-  assert.equal(g.mode, 'collab');
+  assert.equal(g.folderId, null);
+  assert.equal(g.collabFlow, false);
 });
 
 test('one AI in two groups works on feature/a and feature/b; the main checkout never moves', async () => {
@@ -108,7 +113,7 @@ test('one AI in two groups works on feature/a and feature/b; the main checkout n
   assert.ok((await sys(gA.id)).some(b => /🔀 已把\s*客户端AI 的改动合并到 .*的本群分支 feature\/a/.test(b)));
 });
 
-test('a folder without git follows the main checkout, and only one group at a time may', async () => {
+test('a folder defaults to direct editing, and multiple groups may bind it concurrently without locking', async () => {
   const plain = join(h.srv.dir, `plain${++n}`);
   mkdirSync(plain);
   const gA = await collabGroup();
@@ -117,34 +122,36 @@ test('a folder without git follows the main checkout, and only one group at a ti
 
   const first = await bringIn(gA.id, agent.id, []);
   assert.equal(first.status, 200, JSON.stringify(first.data));
-  assert.equal(first.data.dirs[0].mode, 'follow', 'a non-git folder cannot use branches');
+  assert.equal(first.data.dirs[0].mode, 'direct', 'defaults to direct mode');
 
   script = req => { write(req, 'plan.md', '需求\n'); return reply('写好了'); };
   await h.say(gA.id, '@策划AI 整理需求');
   await h.idle(gA.id);
-  assert.equal(readFileSync(join(plain, 'plan.md'), 'utf8'), '需求\n', 'a follow folder is written in place');
+  assert.equal(readFileSync(join(plain, 'plan.md'), 'utf8'), '需求\n', 'direct folder is written in place');
 
+  // Second group can also bind the exact same folder in direct mode (no 409 lock).
   const second = await bringIn(gB.id, agent.id, []);
-  assert.equal(second.status, 409);
-  assert.match(second.data.error, /同一时间只能有一个群用主目录/);
+  assert.equal(second.status, 200, JSON.stringify(second.data));
+  assert.equal(second.data.dirs[0].mode, 'direct');
 });
 
-test('a git folder may follow the main checkout in one group, but a second group is refused', async () => {
+test('a git folder defaults to direct mode and can also opt into worktree or branch per group', async () => {
   const repoDir = repo();
   const gA = await collabGroup();
   const gB = await collabGroup();
   const agent = await myAgent('服务端AI', [repoDir]);
-  const first = await bringIn(gA.id, agent.id, [{ path: repoDir, mode: 'follow' }]);
+  const first = await bringIn(gA.id, agent.id, [{ path: repoDir, mode: 'direct' }]);
   assert.equal(first.status, 200, JSON.stringify(first.data));
-  const second = await bringIn(gB.id, agent.id, [{ path: repoDir, mode: 'follow' }]);
-  assert.equal(second.status, 409);
+  const second = await bringIn(gB.id, agent.id, [{ path: repoDir, mode: 'direct' }]);
+  assert.equal(second.status, 200, JSON.stringify(second.data));
 
-  // The same group may still use its own branch in the other group.
-  const third = await bringIn(gB.id, agent.id, [{ path: repoDir, mode: 'branch', branch: 'feature/x' }]);
+  const gC = await collabGroup();
+  const third = await bringIn(gC.id, agent.id, [{ path: repoDir, mode: 'branch', branch: 'feature/x' }]);
   assert.equal(third.status, 200, JSON.stringify(third.data));
+  assert.equal(third.data.dirs[0].mode, 'branch');
 });
 
-test('a personal AI cannot join a single-person group, and the same AI joins a group once', async () => {
+test('a personal AI can join any group, and the same AI joins a group once', async () => {
   const repoDir = repo();
   const g = await collabGroup();
   const agent = await myAgent('唯一AI', [repoDir]);
@@ -152,8 +159,8 @@ test('a personal AI cannot join a single-person group, and the same AI joins a g
   const again = await bringIn(g.id, agent.id, [{ path: repoDir, mode: 'branch', branch: 'feature/one' }]);
   assert.equal(again.status, 409);
 
-  const solo = (await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'solo' + n })).data.group;
-  assert.equal((await bringIn(solo.id, agent.id, [])).status, 400);
+  const inFolder = (await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: 'folder-g' + n })).data.group;
+  assert.equal((await bringIn(inFolder.id, agent.id, [])).status, 200);
 });
 
 test('a folder set to check out only some paths gets a sparse worktree; the main checkout stays whole', async () => {
@@ -294,7 +301,7 @@ test('the cap its owner set counts everything the AI spent in the group, not jus
 test('deleting a personal AI that is in a group soft-archives it, keeping owner, ceiling, shareDiff and budget intact', async () => {
   const repoDir = repo();
   const g = await collabGroup();
-  // Invite bob so bob owns the personal AI and alice is the Hub creator.
+  // Invite bob and pair bob's node so bob owns the personal AI on his own machine.
   const { code } = (await h.owner.req('POST', '/api/invites')).data;
   const bob = h.srv.client();
   const bobId = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-arch' + ++n, password: 'password123' })).data.user.id;
@@ -302,38 +309,57 @@ test('deleting a personal AI that is in a group soft-archives it, keeping owner,
   // Set group permission to bypass, while bob's AI has ceiling 'readonly', shareDiff false, budget $0.015.
   assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { permission: 'bypass' })).status, 200);
 
-  const created = await bob.req('POST', '/api/my-agents', {
-    name: '归档测试AI', defId: 'client-dev', dirs: [repoDir], ceiling: 'readonly', shareDiff: false, groupBudgetUsd: 0.015,
-  });
-  assert.equal(created.status, 200, JSON.stringify(created.data));
-  const agentId = created.data.agent.id as string;
-  assert.equal((await bob.req('POST', `/api/groups/${g.id}/my-agents`, { agentId, dirs: [{ path: repoDir, mode: 'branch', branch: 'feature/arch' }] })).status, 200);
+  let bobScript: Script = () => reply('ok');
+  const bobFake = new FakeAdapter((req, i) => bobScript(req, i));
+  const pr = await bob.req('POST', '/api/nodes/pairing', { name: 'bob-arch-pc' });
+  const claimed = await fetch(`${h.srv.base}/api/nodes/claim`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: pr.data.code }),
+  }).then(r => r.json() as Promise<any>);
+  const nodeId = claimed.node.id as string;
+  const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${claimed.token}` } });
+  await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+  const nodeHome = mkdtempSync(join(tmpdir(), 'agentchat-arch-node-'));
+  await new NodeAgent({
+    adapters: { 'claude-code': bobFake }, dataDir: nodeHome, worktreeRoot: join(nodeHome, 'wt'),
+    allowedDirs: () => [repoDir], catalog: new ModelCatalog({ detect: false }),
+  }).attach(new Peer(ws as unknown as Wire), 'bob-arch-host');
 
-  // Bob deletes the AI from "我的 AI": it disappears from the list, and bob can reuse the name.
-  const del = await bob.req('DELETE', `/api/my-agents/${agentId}`);
-  assert.equal(del.status, 200);
-  assert.equal(del.data.archived, true);
-  assert.equal((await bob.req('GET', '/api/my-agents')).data.agents.some((a: any) => a.id === agentId), false);
-  const reused = await bob.req('POST', '/api/my-agents', { name: '归档测试AI', defId: 'client-dev', dirs: [repoDir] });
-  assert.equal(reused.status, 200, 'archived AI frees its name for reuse');
+  try {
+    const created = await bob.req('POST', '/api/my-agents', {
+      name: '归档测试AI', defId: 'client-dev', dirs: [repoDir], nodeId, ceiling: 'readonly', shareDiff: false, groupBudgetUsd: 0.015,
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.data));
+    const agentId = created.data.agent.id as string;
+    assert.equal((await bob.req('POST', `/api/groups/${g.id}/my-agents`, { agentId, dirs: [{ path: repoDir, mode: 'branch', branch: 'feature/arch' }] })).status, 200);
 
-  // The existing instance in the group still keeps bob as owner and enforces readonly ceiling!
-  const grp = await h.group(g.id);
-  const member = grp.members.find((m: any) => m.name === '归档测试AI');
-  assert.equal(member.agentOwnerId, bobId, 'owner stays bob, not Hub creator');
-  let editAllowed: boolean | undefined;
-  script = async function* (req) {
-    editAllowed = (await req.approve({ tool: 'Edit', input: { file_path: join(req.cwds[0]!, 'x.ts') }, signal: req.signal })).allow;
-    yield* reply('readonly still holds');
-  };
-  await h.say(g.id, '@归档测试AI 改文件');
-  await h.idle(g.id);
-  assert.equal(editAllowed, false, 'readonly ceiling still enforced after delete');
+    // Bob deletes the AI from "我的 AI": it disappears from the list, and bob can reuse the name.
+    const del = await bob.req('DELETE', `/api/my-agents/${agentId}`);
+    assert.equal(del.status, 200);
+    assert.equal(del.data.archived, true);
+    assert.equal((await bob.req('GET', '/api/my-agents')).data.agents.some((a: any) => a.id === agentId), false);
+    const reused = await bob.req('POST', '/api/my-agents', { name: '归档测试AI', defId: 'client-dev', dirs: [repoDir], nodeId });
+    assert.equal(reused.status, 200, 'archived AI frees its name for reuse');
 
-  // Bob can also cleanly remove the archived AI instance from the group (no orphan deadlock).
-  const rm = await bob.req('DELETE', `/api/groups/${g.id}/members/${member.id}`);
-  assert.equal(rm.status, 200, JSON.stringify(rm.data));
-  assert.equal((await h.group(g.id)).members.some((m: any) => m.id === member.id), false);
+    // The existing instance in the group still keeps bob as owner and enforces readonly ceiling!
+    const grp = await h.group(g.id);
+    const member = grp.members.find((m: any) => m.name === '归档测试AI');
+    assert.equal(member.agentOwnerId, bobId, 'owner stays bob, not Hub creator');
+    let editAllowed: boolean | undefined;
+    bobScript = async function* (req) {
+      editAllowed = (await req.approve({ tool: 'Edit', input: { file_path: join(req.cwds[0]!, 'x.ts') }, signal: req.signal })).allow;
+      yield* reply('readonly still holds');
+    };
+    await h.say(g.id, '@归档测试AI 改文件');
+    await h.idle(g.id);
+    assert.equal(editAllowed, false, 'readonly ceiling still enforced after delete');
+
+    // Bob can also cleanly remove the archived AI instance from the group (no orphan deadlock).
+    const rm = await bob.req('DELETE', `/api/groups/${g.id}/members/${member.id}`);
+    assert.equal(rm.status, 200, JSON.stringify(rm.data));
+    assert.equal((await h.group(g.id)).members.some((m: any) => m.id === member.id), false);
+  } finally {
+    ws.close();
+  }
 });
 
 test('shareDiff=false keeps personal AI diffs private to its owner even on the Hub', async () => {
@@ -369,10 +395,9 @@ test('shareDiff=false keeps personal AI diffs private to its owner even on the H
   assert.match(shared.data.diff, /top secret/);
 });
 
-test('removing the solo group owner promotes the next AI and expires pending member approval cards', async () => {
+test('removing the group owner clears ownerId and expires pending member approval cards', async () => {
   const g = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5']);
   const opus = g.member('claude-opus-5.5');
-  const sonnet = g.member('claude-sonnet-5.5');
   assert.equal((await h.group(g.id)).ownerId, opus.id);
 
   // Approve-mode invite creates a lingering kind:'member' approval card after opus finishes its turn.
@@ -387,15 +412,15 @@ test('removing the solo group owner promotes the next AI and expires pending mem
   const pendingBefore = (await h.group(g.id)).approvals.filter((a: any) => a.state === 'pending' && a.kind === 'member');
   assert.equal(pendingBefore.length, 1);
 
-  // Removing opus expires its pending member card and automatically promotes sonnet to owner.
+  // Removing opus expires its pending member card and clears ownerId (owner is optional).
   const rm = await h.owner.req('DELETE', `/api/groups/${g.id}/members/${opus.id}`);
   assert.equal(rm.status, 200, JSON.stringify(rm.data));
   const after = await h.group(g.id);
-  assert.equal(after.ownerId, sonnet.id, 'remaining AI promoted to solo owner');
+  assert.equal(after.ownerId, null, 'owner cleared without forced auto-promotion');
   assert.equal(after.approvals.filter((a: any) => a.state === 'pending').length, 0, 'member approval card expired');
 });
 
-test('group-level admin: regular members can create and manage collab groups without Hub-owner escalation', async () => {
+test('group-level admin: regular members can create and manage groups without Hub-owner escalation', async () => {
   const mkUser = async (name: string) => {
     const { code } = (await h.owner.req('POST', '/api/invites')).data;
     const c = h.srv.client();
@@ -406,9 +431,9 @@ test('group-level admin: regular members can create and manage collab groups wit
   const bob = await mkUser('bob-admin' + ++n);
   const carol = await mkUser('carol-peer' + ++n);
 
-  // Regular member cannot create a solo workspace group, nor open a collab group in 'bypass'.
-  const soloDenied = await bob.c.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'nope' });
-  assert.equal(soloDenied.status, 403);
+  // Regular member cannot bind Hub-local dirs to a Hub AI, nor open a group in 'bypass'.
+  const hubDirDenied = await bob.c.req('POST', '/api/groups', { name: 'nope', owner: { def: 'captain', dirs: [h.srv.plain] } });
+  assert.equal(hubDirDenied.status, 403);
   const bypassCreate = await bob.c.req('POST', '/api/groups', { name: 'bypass-nope', permission: 'bypass' });
   assert.equal(bypassCreate.status, 403);
 

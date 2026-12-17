@@ -1,9 +1,9 @@
 import { useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
 import { MAX_AGENT_ROUNDS, PERMISSION_TIERS } from '@agentchat/shared';
 import { api } from './api.ts';
-import { actions, COLLAB, spaceOf, useStore } from './store.ts';
+import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Chat } from './Chat.tsx';
-import { GroupModal, MembersModal, WorkspaceModal } from './Modals.tsx';
+import { FolderModal, GroupModal, MembersModal } from './Modals.tsx';
 import { MyAgentsModal } from './MyAgents.tsx';
 import { NotificationBell } from './Notifications.tsx';
 import { PermissionModal } from './Permissions.tsx';
@@ -18,14 +18,15 @@ import { Icon } from './Icon.tsx';
 import { desktop } from './desktop.ts';
 import { useLayout, useTheme } from './theme/ThemeProvider.tsx';
 
-// The frame: a nav rail (workspaces, the AI member library, models, team,
-// settings, me), the group list, the main area, and an optional status bar.
+// The frame: a nav rail (all groups, custom folders, the AI member library,
+// my AIs, models, team, settings, me), the group list, the main area, and an
+// optional status bar.
 
 export function Shell() {
   const me = useStore(s => s.me)!;
-  const workspaces = useStore(s => s.workspaces);
+  const folders = useStore(s => s.folders);
   const groups = useStore(s => s.groups);
-  const activeWs = useStore(s => s.activeWs);
+  const activeFolder = useStore(s => s.activeFolder);
   const activeGroup = useStore(s => s.activeGroup);
   const inbox = useStore(s => s.inbox);
   const modal = useStore(s => s.modal);
@@ -33,10 +34,10 @@ export function Shell() {
   const layout = useLayout();
   const { theme } = useTheme();
   const isOwner = me.role === 'owner';
-  const ws = workspaces.find(w => w.id === activeWs) ?? null;
-  const collab = activeWs === COLLAB;
-  const wsGroups = groups.filter(g => spaceOf(g) === activeWs);
-  const collabUnread = groups.some(g => g.mode === 'collab' && (g.unread > 0 || g.state === 'need-user'));
+  const folder = activeFolder === ALL_FOLDERS ? null : folders.find(f => f.id === activeFolder) ?? null;
+  const isAll = !folder;
+  const shownGroups = isAll ? groups : groups.filter(g => g.folderId === folder.id);
+  const allUnread = groups.some(g => g.unread > 0 || g.state === 'need-user');
   const close = actions.closeModal;
   const [listW, setListW] = useListWidth();
 
@@ -49,22 +50,22 @@ export function Shell() {
       data-layout={theme?.id} onClick={askNotify} style={listW ? { '--ac-list-w': `${listW}px` } as CSSProperties : undefined}>
       <nav className="rail" aria-label="导航">
         <div className="rail-ws">
-          {workspaces.map(w => {
-            const unread = groups.some(g => g.workspaceId === w.id && (g.unread > 0 || g.state === 'need-user'));
+          <button className={`ws-item collab ${isAll ? 'on' : ''}`} title="全部群聊" onClick={() => actions.selectFolder(ALL_FOLDERS)}>
+            <Icon name="chat" />{allUnread && <span className="dot" />}
+          </button>
+          {folders.map(f => {
+            const unread = groups.some(g => g.folderId === f.id && (g.unread > 0 || g.state === 'need-user'));
             return (
-              <button key={w.id} className={`ws-item ${w.id === activeWs ? 'on' : ''}`} title={w.name} onClick={() => actions.selectWs(w.id)}>
-                {w.name.slice(0, 1)}{unread && <span className="dot" />}
+              <button key={f.id} className={`ws-item ${f.id === folder?.id ? 'on' : ''}`} title={`分组：${f.name}`} onClick={() => actions.selectFolder(f.id)}>
+                {f.name.slice(0, 1)}{unread && <span className="dot" />}
               </button>
             );
           })}
-          <button className={`ws-item collab ${collab ? 'on' : ''}`} title="协作群：不属于任何工作区，每人的 AI 用自己的目录" onClick={() => actions.selectWs(COLLAB)}>
-            <Icon name="users" />{collabUnread && <span className="dot" />}
-          </button>
-          {isOwner && <button className="ws-item add" title="新建工作区" onClick={() => actions.openModal('ws-new')}><Icon name="plus" /></button>}
+          {isOwner && <button className="ws-item add" title="新建分组" onClick={() => actions.openModal('folder-new')}><Icon name="plus" /></button>}
         </div>
         <div className="rail-tools">
-          <button className="rail-btn" title={isOwner ? 'AI 成员库：自定义 AI 成员（指令、模型、effort、技能）' : 'AI 角色：你自己的角色（指令、模型、effort），只有你能用和修改'} onClick={() => actions.openModal('library')}><Icon name="bot" /><span>{isOwner ? 'AI 成员' : 'AI 角色'}</span></button>
-          <button className="rail-btn" title="我的 AI：用一个角色加上你的目录组成 AI，拉进协作群" onClick={() => actions.openModal('my-agents')}><Icon name="folder" /><span>我的 AI</span></button>
+          <button className="rail-btn" title={isOwner ? 'AI 成员库：内置与自定义角色（指令、模型、effort、技能）' : 'AI 角色：你自己的角色（指令、模型、effort），只有你能用和修改'} onClick={() => actions.openModal('library')}><Icon name="bot" /><span>{isOwner ? 'AI 成员' : 'AI 角色'}</span></button>
+          <button className="rail-btn" title="我的 AI：把常用角色和你的本地目录存成预设，随时拉进任意群聊" onClick={() => actions.openModal('my-agents')}><Icon name="folder" /><span>我的 AI</span></button>
           {isOwner && <button className="rail-btn" title="模型标签：能力、价格、速度，群主可用哪些模型，旁听判断用哪个模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>}
           {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
           <button className="rail-btn" title={isOwner ? '设置：外观主题、本机工具、账号' : '设置：外观主题、账号'} onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
@@ -74,48 +75,48 @@ export function Shell() {
 
       <aside className="sidebar">
         <header className="side-head">
-          {collab ? (
+          {isAll ? (
             <div className="ws-switch">
-              <span className="ws-mark"><Icon name="users" /></span>
-              <span className="ws-text"><b>协作群</b><small>每人的 AI 用自己的目录</small></span>
+              <span className="ws-mark"><Icon name="chat" /></span>
+              <span className="ws-text"><b>全部群聊</b><small>{groups.length ? `${groups.length} 个群聊` : '随时建群，按 AI 绑定目录'}</small></span>
             </div>
           ) : (
-            <button className="ws-switch" title={ws ? `${ws.dirs.length} 个工作目录：\n${ws.dirs.map(d => d.path).join('\n')}` : undefined}
-              onClick={() => isOwner && ws && actions.openModal('ws-edit')}>
-              <span className="ws-mark">{ws?.name.slice(0, 1) ?? 'A'}</span>
-              <span className="ws-text"><b>{ws?.name ?? '没有工作区'}</b><small>{ws ? `${ws.dirs.length} 个工作目录` : isOwner ? '先创建一个工作区' : '等待创建者把你拉进群聊'}</small></span>
-              {isOwner && ws && <Icon name="sliders" />}
+            <button className="ws-switch" title={isOwner ? '点击编辑或删除分组' : folder.name}
+              onClick={() => isOwner && actions.openModal('folder-edit')}>
+              <span className="ws-mark">{folder.name.slice(0, 1)}</span>
+              <span className="ws-text"><b>{folder.name}</b><small>{shownGroups.length} 个群聊</small></span>
+              {isOwner && <Icon name="sliders" />}
             </button>
           )}
           <NotificationBell />
         </header>
-        {(collab || (isOwner && ws)) && <button className="new-group" onClick={() => actions.openModal('group')}><Icon name="plus" />{collab ? '新建协作群' : '新建群聊'}</button>}
-        {(ws || collab) && <GroupList groups={wsGroups} />}
-        {(ws || collab) && !wsGroups.length && <div className="empty-note">{collab
-          ? '还没有协作群，点上面「新建协作群」开始，或等同事拉你加入'
-          : `还没有群聊${isOwner ? '，点上面「新建群聊」开始' : ''}`}</div>}
+        <button className="new-group" onClick={() => actions.openModal('group')}><Icon name="plus" />新建群聊</button>
+        <GroupList groups={shownGroups} />
+        {!shownGroups.length && <div className="empty-note">{isAll
+          ? '还没有群聊，点上面「新建群聊」开始，或等同事拉你加入'
+          : '这个分组里还没有群聊，点上面「新建群聊」，或把已有群移到这里'}</div>}
         <ListResizer width={listW} onChange={setListW} />
       </aside>
 
       <div className="mobile-bar">
-        <button onClick={() => actions.selectWs(activeWs ?? '')}><Icon name="left" />群聊</button>
+        <button onClick={() => actions.selectFolder(activeFolder)}><Icon name="left" />群聊</button>
       </div>
 
       {inbox ? <Inbox />
         : activeGroup ? <Chat groupId={activeGroup} />
-        : <main className="chat empty-chat"><div className="empty-note big">{ws || collab ? '选择左侧的群聊开始' : isOwner ? '点左侧 ＋ 创建第一个工作区，或点左侧「协作群」' : '你还没有加入任何群聊'}</div></main>}
+        : <main className="chat empty-chat"><div className="empty-note big">{groups.length ? '选择左侧的群聊开始' : '点左侧「新建群聊」开始你的第一个人机协作群'}</div></main>}
 
       {layout.statusBar && <StatusBar />}
 
-      {modal === 'ws-new' && <WorkspaceModal onClose={close} />}
-      {modal === 'ws-edit' && ws && <WorkspaceModal workspace={ws} onClose={close} />}
-      {modal === 'group' && (ws || collab) && <GroupModal workspaceId={ws?.id ?? null} onClose={close} />}
+      {modal === 'folder-new' && <FolderModal onClose={close} />}
+      {modal === 'folder-edit' && folder && <FolderModal folder={folder} onClose={close} />}
+      {modal === 'group' && <GroupModal folderId={folder?.id ?? null} onClose={close} />}
       {modal === 'team' && <TeamModal onClose={close} />}
       {modal === 'account' && <AccountModal onClose={close} />}
       {modal === 'settings' && <SettingsModal onClose={close} />}
       {modal === 'env' && <SettingsModal initialTab="env" onClose={close} />}
       {modal === 'members' && activeGroup && <MembersModal groupId={activeGroup} onClose={close} onLibrary={() => actions.openModal('library')} />}
-      {modal === 'library' && <LibraryModal workspaceId={isOwner ? ws?.id : undefined} onClose={close} />}
+      {modal === 'library' && <LibraryModal groupId={activeGroup ?? undefined} onClose={close} />}
       {modal === 'my-agents' && <MyAgentsModal onClose={close} onLibrary={() => actions.openModal('library')} />}
       {modal === 'models' && <ModelsModal onClose={close} />}
       {modal === 'permissions' && activeGroup && <PermissionModal groupId={activeGroup} onClose={close} />}

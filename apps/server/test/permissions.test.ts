@@ -141,7 +141,7 @@ test("a blocked path inside the agent's own dir is not 'outside': rm there asks 
 });
 
 test('a new group can start read-only; only the creator changes tiers or reads the audit log', async () => {
-  const g = (await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'ro', permission: 'readonly' })).data.group;
+  const g = (await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: 'ro', permission: 'readonly' })).data.group;
   assert.equal(g.permission, 'readonly');
   const { code } = (await h.owner.req('POST', '/api/invites')).data;
   const bob = h.srv.client();

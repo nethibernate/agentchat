@@ -22,25 +22,25 @@ const fields = (o: Partial<Record<string, unknown>> = {}) => ({
   name: '后端开发', description: '精通 Node.js 后端', models: ['claude-sonnet-5.5'], effort: 'high', skills: [], access: 'write', avatar: '', ...o,
 });
 const put = (where: object, id: string, body: object) => h.owner.req('PUT', '/api/defs/file', { where, id, ...body });
-const lib = async () => (await h.owner.req('GET', `/api/defs?workspaceId=${h.wsId}`)).data;
-const project = () => ({ scope: 'project', workspaceId: h.wsId, dir: h.srv.plain });
+const lib = async () => (await h.owner.req('GET', `/api/defs?dir=${encodeURIComponent(h.srv.plain)}`)).data;
+const project = () => ({ scope: 'project', dir: h.srv.plain });
 const global = { scope: 'global' };
 // The last turn a given member took (owners get called back after members reply).
 const turnOf = (name: string) => [...h.fake.turns].reverse().find(t => t.systemAppend.startsWith(`你是 AgentChat 群聊里的 AI 成员 ${name}。`))!;
 
-test('definitions: three places, the project wins, problems and warnings are reported', async () => {
+test('definitions: project > personal > global > builtin, problems and warnings are reported', async () => {
   assert.equal((await put(global, 'backend', { fields: fields(), instructions: '全局指令' })).status, 200);
   assert.equal((await put(project(), 'backend', { fields: fields({ description: '项目里的后端' }), instructions: '项目指令' })).status, 200);
-  assert.equal((await put({ scope: 'workspace', workspaceId: h.wsId }, 'qa', { fields: fields({ name: '测试', models: ['claude-haiku-5.5'], effort: 'turbo' }), instructions: '' })).status, 200);
+  assert.equal((await put(project(), 'qa-custom', { fields: fields({ name: '定制测试', models: ['claude-haiku-5.5'], effort: 'turbo' }), instructions: '' })).status, 200);
   assert.ok(existsSync(join(h.srv.plain, '.agentchat', 'agents', 'backend.md')));
-  assert.ok(existsSync(join(h.srv.dir, 'workspaces', h.wsId, 'agents', 'qa.md')));
+  assert.ok(existsSync(join(h.srv.plain, '.agentchat', 'agents', 'qa-custom.md')));
 
   const l = await lib();
   const backends = l.agents.filter((a: any) => a.id === 'backend');
   assert.deepEqual(backends.map((a: any) => [a.scope, a.shadowedBy]), [['project', null], ['global', 'project']]);
   assert.equal(backends[0].description, '项目里的后端');
   assert.equal(backends[0].model, 'claude-sonnet-5.5');
-  const qa = l.agents.find((a: any) => a.id === 'qa');
+  const qa = l.agents.find((a: any) => a.id === 'qa-custom');
   assert.equal(qa.effort, 'medium'); // unknown effort → the model's default, with a warning
   assert.ok(qa.warnings.some((w: string) => w.includes('turbo')));
   assert.ok(qa.warnings.some((w: string) => w.includes('没有写指令')));
@@ -71,10 +71,14 @@ test('the editor keeps frontmatter keys and comments it does not know', async ()
 test('a defined member joins under its name and runs its model, effort and instructions', async () => {
   await put(project(), 'backend', { fields: fields(), instructions: 'XYZ-后端指令' });
   const g = await h.newGroup(['claude-opus-5.5']);
-  const add = await h.owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ def: 'backend' }] });
+  const add = await h.owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ def: 'backend', dirs: [h.srv.plain] }] });
   assert.equal(add.status, 200, JSON.stringify(add.data));
   const be = add.data.group.members.find((m: any) => m.name === '后端开发');
-  assert.deepEqual(be.def, { id: 'backend', scope: 'project', modelId: 'claude-sonnet-5.5', description: '精通 Node.js 后端', access: 'write', avatar: '' });
+  assert.equal(be.def.id, 'backend');
+  assert.equal(be.def.scope, 'project');
+  assert.equal(be.def.modelId, 'claude-sonnet-5.5');
+  assert.equal(be.def.description, '精通 Node.js 后端');
+  assert.equal(be.def.access, 'write');
   assert.equal(be.effort, 'high');
 
   await h.say(g.id, '@后端开发 加个接口');
@@ -131,7 +135,7 @@ test('a defined member joins under its name and runs its model, effort and instr
 test('a read-only member works in the main dirs and cannot edit', async () => {
   await put(global, 'review', { fields: fields({ name: '代码审查', access: 'read', models: ['claude-opus-5.5'] }), instructions: '只审查' });
   const g = await h.newGroup(['claude-haiku-5.5']);
-  await h.owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ def: 'review' }] });
+  await h.owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ def: 'review', dirs: [h.srv.repo, h.srv.plain] }] });
   await h.say(g.id, '@代码审查 看看改动');
   await h.idle(g.id);
   const t = turnOf('代码审查');
@@ -185,28 +189,28 @@ test('import, export and copy; Claude Code subagents convert', async () => {
   const zip = unzipSync(new Uint8Array(await res.arrayBuffer()));
   assert.deepEqual(Object.keys(zip).sort(), ['agents/dba.md', 'skills/sql/SKILL.md', 'skills/sql/refs/style.md']);
 
-  // Import that zip into the workspace: preview first, then for real.
+  // Import that zip into the project folder: preview first, then for real.
   const file = { name: 'bundle.zip', data: Buffer.from(zipSync(zip)).toString('base64') };
-  const to = { scope: 'workspace', workspaceId: h.wsId };
+  const to = project();
   const dry = (await h.owner.req('POST', '/api/defs/import', { to, files: [file], dryRun: true })).data;
   assert.deepEqual(dry.items.map((i: any) => [i.kind, i.id, i.action]), [['agent', 'dba', 'create'], ['skill', 'sql', 'create']]);
-  assert.ok(!existsSync(join(h.srv.dir, 'workspaces', h.wsId, 'agents', 'dba.md')));
+  assert.ok(!existsSync(join(h.srv.plain, '.agentchat', 'agents', 'dba.md')));
   await h.owner.req('POST', '/api/defs/import', { to, files: [file] });
-  assert.equal(readFileSync(join(h.srv.dir, 'workspaces', h.wsId, 'skills', 'sql', 'refs', 'style.md'), 'utf8'), '大写关键字');
+  assert.equal(readFileSync(join(h.srv.plain, '.agentchat', 'skills', 'sql', 'refs', 'style.md'), 'utf8'), '大写关键字');
   const l = await lib();
-  assert.deepEqual(l.agents.filter((a: any) => a.id === 'dba').map((a: any) => [a.scope, a.shadowedBy]), [['workspace', null], ['global', 'workspace']]);
+  assert.deepEqual(l.agents.filter((a: any) => a.id === 'dba').map((a: any) => [a.scope, a.shadowedBy]), [['project', null], ['global', 'project']]);
   // Again without overwrite: skipped. A plain .md works too.
   const again = (await h.owner.req('POST', '/api/defs/import', { to, files: [file] })).data;
   assert.ok(again.items.every((i: any) => i.action === 'skip'));
   const md = { name: '前端.md', data: Buffer.from(strToU8('---\nname: 前端\ndescription: React\nmodel: claude-haiku-5.5\n---\n写组件')).toString('base64') };
   assert.deepEqual((await h.owner.req('POST', '/api/defs/import', { to, files: [md] })).data.items.map((i: any) => i.id), ['前端']);
 
-  // Copy a global definition into the project, with its skills.
-  const c = await h.owner.req('POST', '/api/defs/copy', { from: { scope: 'global', id: 'dba' }, to: project(), withSkills: true });
+  // Copy a global definition into the project (using a different id since dba already exists there), with its skills.
+  const c = await h.owner.req('POST', '/api/defs/copy', { from: { scope: 'global', id: 'dba' }, to: project(), newId: 'dba2', withSkills: true });
   assert.equal(c.status, 200);
   assert.deepEqual(c.data.copiedSkills, ['sql']);
   assert.ok(existsSync(join(h.srv.plain, '.agentchat', 'skills', 'sql', 'SKILL.md')));
-  assert.equal((await h.owner.req('POST', '/api/defs/copy', { from: { scope: 'global', id: 'dba' }, to: project() })).status, 409);
+  assert.equal((await h.owner.req('POST', '/api/defs/copy', { from: { scope: 'global', id: 'dba' }, to: project(), newId: 'dba2' })).status, 409);
 
   // Claude Code subagent → AgentChat definition.
   const conv = fromClaudeSubagent('---\nname: code-reviewer\ndescription: Reviews code\ntools: Read, Grep, Glob\nmodel: opus\ncolor: red\n---\nYou review code.', 'x');
@@ -220,7 +224,7 @@ test('import, export and copy; Claude Code subagents convert', async () => {
   const { code } = (await h.owner.req('POST', '/api/invites')).data;
   const m = h.srv.client();
   await m.req('POST', `/api/invites/${code}/redeem`, { name: `m${Date.now() % 100000}`, password: 'password123' });
-  const seen = await m.req('GET', `/api/defs?workspaceId=${h.wsId}`);
+  const seen = await m.req('GET', `/api/defs?dir=${encodeURIComponent(h.srv.plain)}`);
   assert.equal(seen.status, 200);
   assert.deepEqual(seen.data.locations.map((l: any) => l.scope), ['personal']);
   const role = ['---', 'name: 我的角色', 'model: claude-opus-5.5', '---', 'hi'].join('\n');

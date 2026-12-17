@@ -37,8 +37,7 @@ async function groupWithTree() {
   writeFileSync(join(repo, 'README.md'), '# demo\n');
   git(repo, 'add', '-A');
   git(repo, 'commit', '-q', '-m', 'init');
-  const wsId = (await h.owner.req('POST', '/api/workspaces', { name: `cws${n}`, dirs: [repo] })).data.workspace.id;
-  const g = await h.newGroup([AI], wsId);
+  const g = await h.newGroup([AI], [{ path: repo, mode: 'worktree' }]);
   script = req => { writeFileSync(join(req.cwds[0]!, 'a.txt'), 'a\n'); return reply('写了 a.txt'); };
   await h.say(g.id, `@${AI} 写 a.txt`);
   await h.idle(g.id);

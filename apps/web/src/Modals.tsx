@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, Group, Runtime, Workspace } from '@agentchat/shared';
-import { CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
+import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, MemberDirPlan, MyAgent, Runtime } from '@agentchat/shared';
+import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
-import { actions, useStore } from './store.ts';
-import { Avatar } from './parts.tsx';
+import { actions, ALL_FOLDERS, useStore } from './store.ts';
+import { Avatar, repoName } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { desktop } from './desktop.ts';
 import { TagChips } from './Models.tsx';
@@ -26,7 +26,7 @@ export function modelSections(c: Catalog) {
   return out;
 }
 
-export function Modal({ title, sub, children, onClose, wide }: { title: string; sub?: string; children: ReactNode; onClose: () => void; wide?: boolean }) {
+export function Modal({ title, sub, children, onClose, wide, size }: { title: string; sub?: string; children: ReactNode; onClose: () => void; wide?: boolean; size?: 'md' | 'wide' }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     addEventListener('keydown', k);
@@ -34,9 +34,17 @@ export function Modal({ title, sub, children, onClose, wide }: { title: string; 
   }, [onClose]);
   // On <body>, so a dialog opened from a panel that hides on narrow screens
   // (the inspector) stays on screen.
+  const cls = wide || size === 'wide' ? 'wide' : size === 'md' ? 'md' : '';
   return createPortal(
     <div className="modal-mask" onMouseDown={e => e.target === e.currentTarget && onClose()}>
-      <div className={`modal ${wide ? 'wide' : ''}`}><h3>{title}</h3>{sub && <div className="sub">{sub}</div>}{children}</div>
+      <div className={`modal ${cls}`}>
+        <div className="modal-head">
+          <h3>{title}</h3>
+          <button type="button" className="icon-btn modal-close" aria-label="关闭" title="关闭" onClick={onClose}><Icon name="x" /></button>
+        </div>
+        {sub && <div className="sub">{sub}</div>}
+        {children}
+      </div>
     </div>,
     document.body,
   );
@@ -53,35 +61,162 @@ export function useSubmit(fn: () => Promise<void>) {
   return { busy, error, run };
 }
 
-export function WorkspaceModal({ workspace, onClose }: { workspace?: Workspace; onClose: () => void }) {
-  const [name, setName] = useState(workspace?.name ?? '');
-  const [dirs, setDirs] = useState<string[]>(workspace?.dirs.map(d => d.path) ?? ['']);
+// ---- reusable per-AI directory picker (direct / worktree / branch + read-only ref dirs) ----
+
+export interface DirDraft {
+  path: string;
+  mode: DirMode;
+  access: DirAccess;
+  sparse: string;
+}
+
+export const toDirDrafts = (dirs: Pick<MemberDirPlan, 'path' | 'mode' | 'access' | 'sparse'>[] = []): DirDraft[] =>
+  dirs.map(d => ({ path: d.path, mode: d.mode ?? 'direct', access: d.access ?? 'write', sparse: (d.sparse ?? []).join(', ') }));
+
+export const serializeDirDrafts = (dirs: DirDraft[]) =>
+  dirs.filter(d => d.path.trim()).map(d => {
+    const sparse = d.mode === 'branch' ? d.sparse.split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean) : [];
+    return {
+      path: d.path.trim(),
+      access: d.access,
+      mode: d.access === 'read' ? 'direct' as const : d.mode,
+      ...(sparse.length ? { sparse } : {}),
+    };
+  });
+
+const sameDir = (a: string, b: string) => a.trim().replace(/[\\/]+$/, '').toLowerCase() === b.trim().replace(/[\\/]+$/, '').toLowerCase();
+
+export function DirListEditor({
+  dirs, onChange, quickDirs = [], ownerDirs, allowRef = true, allowMode = true, placeholder = 'D:\\code\\project', hint, nodeId, listId = 'ac-recent-dirs',
+}: {
+  dirs: DirDraft[];
+  onChange: (next: DirDraft[]) => void;
+  quickDirs?: string[];
+  ownerDirs?: MemberDirPlan[];
+  allowRef?: boolean;
+  allowMode?: boolean;
+  placeholder?: string;
+  hint?: string;
+  nodeId?: string | null;
+  listId?: string;
+}) {
+  const setDir = (i: number, p: Partial<DirDraft>) => onChange(dirs.map((x, j) => (j === i ? { ...x, ...p } : x)));
+  const addOne = (path: string, access: DirAccess = 'write', mode: DirMode = 'direct') => {
+    const emptyIdx = dirs.findIndex(d => !d.path.trim() && d.access === access);
+    if (emptyIdx >= 0) return setDir(emptyIdx, { path, mode });
+    onChange([...dirs, { path, mode, access, sparse: '' }]);
+  };
+  const copyOwner = () => {
+    if (!ownerDirs?.length) return;
+    const next = [...dirs.filter(d => d.path.trim())];
+    for (const od of ownerDirs) {
+      if (next.some(x => sameDir(x.path, od.path))) continue;
+      next.push({ path: od.path, mode: od.mode ?? 'direct', access: od.access ?? 'write', sparse: (od.sparse ?? []).join(', ') });
+    }
+    onChange(next);
+  };
+  const unusedQuick = quickDirs.filter(p => p && !dirs.some(d => sameDir(d.path, p))).slice(0, 5);
+  const ownerNeedsCopy = !!ownerDirs?.length && ownerDirs.some(od => !dirs.some(d => sameDir(d.path, od.path)));
+
+  return (
+    <div className="dir-editor">
+      {!nodeId && quickDirs.length > 0 && (
+        <datalist id={listId}>{quickDirs.map(p => <option key={p} value={p} />)}</datalist>
+      )}
+      {dirs.map((d, i) => (
+        <div className="dir-entry" key={i}>
+          <div className="dir-row">
+            <input list={!nodeId ? listId : undefined} value={d.path} placeholder={placeholder} aria-label="目录路径"
+              onChange={e => setDir(i, { path: e.target.value })} />
+            {desktop && !nodeId && (
+              <button type="button" className="btn ghost" title="选择文件夹"
+                onClick={async () => { const p = await desktop!.pickFolder(d.path || undefined); if (p) setDir(i, { path: p }); }}>浏览…</button>
+            )}
+            <button type="button" className="btn ghost icon" aria-label="移除" title="移除"
+              onClick={() => onChange(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>
+          </div>
+          {(allowRef || allowMode) && (
+            <div className="dir-opts">
+              {allowRef && (
+                <select aria-label="目录用途" value={d.access}
+                  onChange={e => setDir(i, { access: e.target.value as DirAccess, ...(e.target.value === 'read' ? { mode: 'direct' } : {}) })}>
+                  <option value="write">工作目录（可读写）</option>
+                  <option value="read">只读参考目录（仅查阅）</option>
+                </select>
+              )}
+              {allowMode && d.access === 'write' && (
+                <select aria-label="写入模式" value={d.mode} onChange={e => setDir(i, { mode: e.target.value as DirMode })}>
+                  <option value="direct">直接修改（默认）</option>
+                  <option value="worktree">独立 worktree（每轮合回主目录）</option>
+                  <option value="branch">本群分支（隔离分支）</option>
+                </select>
+              )}
+            </div>
+          )}
+          {allowMode && d.access === 'write' && d.mode === 'branch' && (
+            <input className="sparse-in" value={d.sparse} placeholder="只检出这些子目录（选填，大仓库省空间）：例如 Assets/Scripts, Config"
+              aria-label="只检出子目录" onChange={e => setDir(i, { sparse: e.target.value })} />
+          )}
+        </div>
+      ))}
+      {(ownerNeedsCopy || unusedQuick.length > 0) && (
+        <div className="dir-quick">
+          {ownerNeedsCopy && (
+            <button type="button" className="chip-btn primary-chip" title={ownerDirs!.map(d => d.path).join('\n')} onClick={copyOwner}>
+              ＋ 同群主目录
+            </button>
+          )}
+          {unusedQuick.map(p => (
+            <button key={p} type="button" className="chip-btn" title={`添加 ${p}`} onClick={() => addOne(p)}>
+              ＋ {repoName(p)}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="dir-add-bar">
+        <button type="button" className="btn ghost sm" onClick={() => onChange([...dirs, { path: '', mode: 'direct', access: 'write', sparse: '' }])}>＋ 添加工作目录</button>
+        {allowRef && <button type="button" className="btn ghost sm" onClick={() => onChange([...dirs, { path: '', mode: 'direct', access: 'read', sparse: '' }])}>＋ 只读参考目录</button>}
+      </div>
+      {hint && <small className="muted">{hint}</small>}
+    </div>
+  );
+}
+
+// ---- group folder modal (pure sidebar organization, no directories) ----
+
+export function FolderModal({ folder, onClose }: { folder?: GroupFolder; onClose: () => void }) {
+  const [name, setName] = useState(folder?.name ?? '');
   const { busy, error, run } = useSubmit(async () => {
-    const body = { name, dirs: dirs.map(d => d.trim()).filter(Boolean) };
-    const { workspace: w } = await api<{ workspace: Workspace }>(workspace ? 'PUT' : 'POST',
-      workspace ? `/api/workspaces/${workspace.id}` : '/api/workspaces', body);
-    actions.onEvent({ type: 'workspace.upserted', workspace: w });
-    actions.selectWs(w.id);
+    const { folder: saved } = await api<{ folder: GroupFolder }>(
+      folder ? 'PATCH' : 'POST',
+      folder ? `/api/folders/${folder.id}` : '/api/folders',
+      { name: name.trim() },
+    );
+    actions.onEvent({ type: 'folder.upserted', folder: saved });
+    actions.selectFolder(saved.id);
+    onClose();
+  });
+  const del = useSubmit(async () => {
+    if (!folder || !confirm(`删除分组「${folder.name}」？里面的群聊不会被删除，会保留在「全部群聊」中。`)) return;
+    await api('DELETE', `/api/folders/${folder.id}`);
+    actions.onEvent({ type: 'folder.deleted', folderId: folder.id });
+    actions.selectFolder(ALL_FOLDERS);
     onClose();
   });
   return (
-    <Modal title={workspace ? '工作区设置' : '新建工作区'} sub="这个工作区下所有群聊里的 AI 都可以操作这些目录" onClose={onClose}>
-      <div className="field"><label>名称</label><input value={name} onChange={e => setName(e.target.value)} autoFocus /></div>
+    <Modal title={folder ? '分组设置' : '新建分组'} sub="分组只用于整理左侧群聊列表，不绑定代码目录；每个 AI 在群内独立绑定目录。" onClose={onClose}>
       <div className="field">
-        <label>工作目录（绝对路径，至少一个，需已存在）</label>
-        {dirs.map((d, i) => (
-          <div className="dir-row" key={i}>
-            <input value={d} placeholder="D:\code\project" onChange={e => setDirs(dirs.map((x, j) => (j === i ? e.target.value : x)))} />
-            {desktop && <button className="btn ghost" title="选择文件夹" onClick={async () => { const p = await desktop!.pickFolder(d || undefined); if (p) setDirs(dirs.map((x, j) => (j === i ? p : x))); }}>浏览…</button>}
-            {dirs.length > 1 && <button className="btn ghost" aria-label="移除" onClick={() => setDirs(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>}
-          </div>
-        ))}
-        <button className="btn ghost" onClick={() => setDirs([...dirs, ''])}>＋ 添加目录</button>
+        <label>分组名称</label>
+        <input value={name} maxLength={60} placeholder="例如：核心功能、日常排查、跨端联调" autoFocus
+          onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && name.trim() && run()} />
       </div>
-      {workspace && <div className="muted small">{workspace.dirs.filter(d => d.isGitRepo).length} / {workspace.dirs.length} 个目录是 git 仓库</div>}
-      {error && <div className="error">{error}</div>}
-      <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={busy || !name.trim()} onClick={run}>保存</button></div>
+      {(error || del.error) && <div className="error">{error || del.error}</div>}
+      <div className="modal-foot">
+        {folder && <button type="button" className="btn ghost danger" disabled={del.busy} onClick={del.run}>删除分组</button>}
+        <span className="grow" />
+        <button type="button" className="btn ghost" onClick={onClose}>取消</button>
+        <button type="button" className="btn primary" disabled={busy || !name.trim()} onClick={run}>保存</button>
+      </div>
     </Modal>
   );
 }
@@ -89,46 +224,56 @@ export function WorkspaceModal({ workspace, onClose }: { workspace?: Workspace; 
 // A definition that can join a group right now.
 const usableDef = (d: AgentDefInfo) => !d.problems.length && !!d.model;
 
-// workspaceId null: a collaboration group. It has no workspace, may name the
-// branch its AIs' work collects on, and starts without an owner unless one is picked.
-export function GroupModal({ workspaceId, onClose }: { workspaceId: string | null; onClose: () => void }) {
+// ---- unified GroupModal: one group model for solo, multi-repo, and team collab ----
+
+export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: string | null; onClose: () => void }) {
   const isHubOwner = useStore(s => s.me!.role === 'owner');
-  const collab = !workspaceId;
+  const folders = useStore(s => s.folders);
+  const recentDirs = useStore(s => s.recentDirs);
   const [name, setName] = useState('');
+  const [folderId, setFolderId] = useState<string>(initialFolderId ?? '');
   const [branch, setBranch] = useState('');
   const [requirement, setRequirement] = useState('');
-  const [starter, setStarter] = useState(true);
+  const [starter, setStarter] = useState(false);
+  const [collabFlow, setCollabFlow] = useState(false);
   const [permission, setPermission] = useState<PermissionTier>('default');
-  // The owner from the start: a definition id, or null for none (the first AI added later becomes owner).
   const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
   const [owner, setOwner] = useState<string | null>(null);
+  const [ownerDirs, setOwnerDirs] = useState<DirDraft[]>([]);
+
   useEffect(() => {
-    api<DefLibrary>('GET', workspaceId ? `/api/defs?workspaceId=${workspaceId}` : '/api/defs').then(l => {
-      // A collaboration group's roles: built-in, global, and my own.
-      const live = l.agents.filter(a => !a.shadowedBy && (!collab || ['builtin', 'global', 'personal'].includes(a.scope)));
-      // The captain first (built-in, or a copy someone edited), then other built-ins, then the rest.
+    void actions.loadRecentDirs();
+    api<DefLibrary>('GET', '/api/defs').then(l => {
+      const live = l.agents.filter(a => !a.shadowedBy);
       const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
       live.sort((a, b) => rank(a) - rank(b));
       setDefs(live);
       const captain = live.find(a => a.id === CAPTAIN_DEF);
-      // A collaboration group has no owner unless someone wants one.
-      setOwner(!collab && captain && usableDef(captain) ? captain.id : null);
+      setOwner(isHubOwner && captain && usableDef(captain) ? captain.id : null);
     }).catch(() => setDefs([]));
-  }, [workspaceId]);
+  }, [isHubOwner]);
+
   const { busy, error, run } = useSubmit(async () => {
-    let { group } = await api<{ group: Group }>('POST', '/api/groups', collab
-      ? { name, permission, starterDocs: starter, requirement, ...(branch.trim() ? { featureBranch: branch.trim() } : {}) }
-      : { workspaceId, name, permission, ...(owner ? { owner: { def: owner } } : {}) });
-    if (collab && owner) {
-      try { group = (await api<{ group: Group }>('POST', `/api/groups/${group.id}/owner`, { def: owner })).group; }
-      catch (e) { alert(`群已建好，但群主没设上：${(e as Error).message}`); }
-    }
+    const dirs = isHubOwner && owner ? serializeDirDrafts(ownerDirs) : [];
+    const { group } = await api<{ group: Group }>('POST', '/api/groups', {
+      name: name.trim(),
+      folderId: isHubOwner ? (folderId || null) : null,
+      permission,
+      collabFlow,
+      starterDocs: starter,
+      requirement,
+      ...(branch.trim() ? { featureBranch: branch.trim() } : {}),
+      ...(owner ? { owner: { def: owner, ...(dirs.length ? { dirs } : {}) } } : {}),
+    });
+    if (dirs.length) void actions.loadRecentDirs();
     actions.onEvent({ type: 'group.upserted', group });
     await actions.openGroup(group.id);
     onClose();
   });
+
   const captain = defs?.find(a => a.id === CAPTAIN_DEF);
   const others = (defs ?? []).filter(a => a !== captain);
+  const pickedOwner = defs?.find(a => a.id === owner);
   const card = (d: AgentDefInfo, wide = false) => {
     const usable = usableDef(d);
     return (
@@ -144,147 +289,303 @@ export function GroupModal({ workspaceId, onClose }: { workspaceId: string | nul
       </div>
     );
   };
+  const quickDirs = recentDirs.map(r => r.path);
+
   return (
-    <Modal title={collab ? '新建协作群' : '新建群聊'} onClose={onClose} sub={collab
-      ? '协作群不属于任何工作区。拉同事进群后，每人把「我的 AI」拉进来，各自改自己目录里的代码。没有群主时，只有被 @ 的 AI 会回复。'
-      : '群名可以随时修改，也可以重名。群主负责统筹：弄清目标、组队分工、跟进进度。创建后点群顶部的「添加成员」拉更多 AI 和同事进群。'}>
-      <div className="field"><label>群名称</label>
-        <input value={name} autoFocus placeholder="例如：订单导出功能" maxLength={60}
-          onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && name.trim() && defs && run()} /></div>
-      {collab && <div className="field"><label>功能分支（可不填）</label>
-        <input value={branch} placeholder="例如 feature/login-v2；不填用 agentchat/群号/group" maxLength={200} onChange={e => setBranch(e.target.value)} />
-        <small className="muted">每个 AI 默认把改动合并到自己仓库里的这个分支，不动主目录当前的分支。</small></div>}
-      {collab && <div className="field"><label>需求（可不填，会写进资料 需求.md）</label>
-        <textarea rows={4} value={requirement} maxLength={DOC_LIMITS.body} placeholder="例如：登录支持手机号 + 验证码；客户端加输入框，服务器加发码和校验接口"
-          onChange={e => setRequirement(e.target.value)} />
-        <label className="check"><input type="checkbox" checked={starter} onChange={e => setStarter(e.target.checked)} />
-          建好资料骨架：需求、协议、配置表、联调记录。各方的 AI 按同一份资料对齐</label></div>}
-      <div className="field"><label>{collab ? '群主（可以不设；之后任何成员都能设一个，一个群最多一个）' : '群主（可以不选；之后可在成员列表里更换）'}</label>
+    <Modal title="新建群聊" size="md" onClose={onClose}
+      sub="每个 AI 成员独立绑定自己的代码目录，默认直接修改；随时可以拉入更多 AI 或邀请同事一起协作。">
+      <div className="field-row">
+        <div className="field grow">
+          <label className="field-label"><span>群名称</span></label>
+          <input value={name} autoFocus placeholder="例如：订单导出功能" maxLength={60}
+            onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && name.trim() && defs && run()} />
+        </div>
+        {isHubOwner && folders.length > 0 && (
+          <div className="field folder-pick">
+            <label className="field-label"><span>分组</span><span className="opt">选填</span></label>
+            <select value={folderId} onChange={e => setFolderId(e.target.value)}>
+              <option value="">不分组</option>
+              {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+            </select>
+          </div>
+        )}
+      </div>
+
+      <div className="field">
+        <label className="field-label"><span>群主 AI</span><span className="opt">选填 · 之后随时可设或更换，单 AI 无群主也会自动回复</span></label>
         {defs === null ? <div className="muted small">读取中…</div> : (
           <div className="agent-grid owner-pick">
             {captain && card(captain, true)}
             {others.map(d => card(d))}
             <div className={`agent-card ${owner === null ? 'on' : ''}`} onClick={() => setOwner(null)}>
-              <div><b>{collab ? '不设群主' : '暂不设置'}</b><small>{collab ? '只有被 @ 的 AI 才回复' : '之后拉进群的第一个 AI 成为群主'}</small></div>
+              <div><b>暂不设群主</b><small>单 AI 时自动回复；多个 AI 时按 @ 触发</small></div>
             </div>
           </div>
-        )}</div>
-      <div className="field"><label>权限（之后可在群顶部随时修改）</label>
+        )}
+      </div>
+
+      {isHubOwner && owner && (
+        <div className="field">
+          <label className="field-label">
+            <span>{pickedOwner?.name ?? '群主'}绑定的目录</span>
+            <span className="opt">选填 · 之后群主拉入/创建的 AI 会默认继承这些目录</span>
+          </label>
+          <DirListEditor dirs={ownerDirs} onChange={setOwnerDirs} quickDirs={quickDirs}
+            allowMode={pickedOwner?.access !== 'read'}
+            hint="默认「直接修改」：改动直接落在真实目录；需要隔离时可切换为 worktree 或本群分支。" />
+        </div>
+      )}
+
+      <div className="field">
+        <label className="field-label"><span>权限</span><span className="opt">之后可在群顶部随时修改</span></label>
         <div className="seg">{(['readonly', 'default', 'full', ...(isHubOwner ? ['bypass'] : [])] as PermissionTier[]).map(t => (
-          <button key={t} className={permission === t ? 'on' : ''} onClick={() => setPermission(t)}>{PERMISSION_TIERS[t].label}</button>
+          <button key={t} type="button" className={permission === t ? 'on' : ''} onClick={() => setPermission(t)}>{PERMISSION_TIERS[t].label}</button>
         ))}</div>
         <div className="seg-desc">{(['readonly', 'default', 'full', 'bypass'] as PermissionTier[]).map(t => (
           <small key={t} className={permission === t ? 'on' : ''} aria-hidden={permission !== t}>{PERMISSION_TIERS[t].desc}</small>
-        ))}</div></div>
+        ))}</div>
+      </div>
+
+      <details className="adv-box">
+        <summary>协作流程与共享资料（选填）</summary>
+        <div className="adv-body">
+          <div className="field">
+            <label className="field-label"><span>需求说明</span><span className="opt">自动写入资料「需求.md」</span></label>
+            <textarea className="req-input" rows={3} value={requirement} maxLength={DOC_LIMITS.body}
+              placeholder="写下目标、范围或接口约定（可留空，建群后随时补充）"
+              onChange={e => setRequirement(e.target.value)} />
+          </div>
+          <label className={`check-card ${starter ? 'on' : ''}`}>
+            <input type="checkbox" checked={starter} onChange={e => setStarter(e.target.checked)} />
+            <span>
+              <b>初始化共享资料骨架</b>
+              <small>创建 需求.md、方案.md、联调.md 等共享文档，方便跨端/多人对齐</small>
+            </span>
+          </label>
+          <label className={`check-card ${collabFlow ? 'on' : ''}`}>
+            <input type="checkbox" checked={collabFlow} onChange={e => setCollabFlow(e.target.checked)} />
+            <span>
+              <b>开启四阶段流程</b>
+              <small>需求澄清 → 方案对齐 → 各自实现 → 联调（随时可在群顶部菜单开关）</small>
+            </span>
+          </label>
+          <div className="field">
+            <label className="field-label"><span>本群功能分支名</span><span className="opt">仅「本群分支」模式的目录使用</span></label>
+            <input value={branch} placeholder="例如 feature/login-v2；不填自动用 agentchat/群号/group" maxLength={200}
+              onChange={e => setBranch(e.target.value)} />
+          </div>
+        </div>
+      </details>
+
       {error && <div className="error">{error}</div>}
-      <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={busy || !name.trim() || !defs} onClick={run}>创建</button></div>
+      <div className="modal-foot"><button type="button" className="btn ghost" onClick={onClose}>取消</button>
+        <button type="button" className="btn primary" disabled={busy || !name.trim() || !defs} onClick={run}>创建</button></div>
     </Modal>
   );
 }
 
+// ---- unified MembersModal: My AIs + Role Library / Models (with dir picker) + Colleagues ----
+
+type ListedMyAgent = MyAgent & { instances: { groupId: string; memberId: string; name: string }[] };
+
 export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string; onClose: () => void; onLibrary?: () => void }) {
   const g = useStore(s => s.groups.find(x => x.id === groupId))!;
-  const isOwner = useStore(s => s.me!.role === 'owner');
+  const me = useStore(s => s.me)!;
+  const isOwner = me.role === 'owner';
+  const canManage = canManageGroup(g, me);
   const users = useStore(s => s.users);
+  const recentDirs = useStore(s => s.recentDirs);
+  const nodes = useStore(s => s.nodes);
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
+  const catalog = useStore(s => s.catalog);
+
   const inGroup = new Set(g.members.map(m => m.userId));
   const candidates = users.filter(u => !inGroup.has(u.id) && !u.disabled);
   const agentNames = new Set(g.members.filter(m => m.kind === 'agent').map(m => m.name));
-  const catalog = useStore(s => s.catalog);
   const sections = modelSections(catalog);
-  const [sel, setSel] = useState<string[]>([]);
-  const [agents, setAgents] = useState<Record<string, string>>({}); // model id → effort ('' when the model has none)
+
+  const [selUsers, setSelUsers] = useState<string[]>([]);
+  const [agents, setAgents] = useState<Record<string, string>>({}); // model id → effort
   const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
   const [pickedDefs, setPickedDefs] = useState<string[]>([]);
-  // Reload each time: a runtime that failed to answer at startup may be back.
+  const [dirs, setDirs] = useState<DirDraft[]>([]);
+  const [myAgents, setMyAgents] = useState<ListedMyAgent[]>([]);
+  const [pickedMine, setPickedMine] = useState<string[]>([]);
+
+  const ownerMember = g.members.find(m => m.id === g.ownerId);
+  const ownerDirs = ownerMember && !ownerMember.nodeId ? (ownerMember.dirs ?? []) : [];
+  const groupDirs = g.members.flatMap(m => (m.kind === 'agent' && !m.nodeId ? (m.dirs ?? []).map(d => d.path) : []));
+  const quickDirs = [...new Set([...groupDirs, ...recentDirs.map(r => r.path)])];
+
   useEffect(() => {
-    actions.loadUsers();
-    if (!isOwner) { setDefs([]); return; }
-    void actions.loadCatalog();
-    api<DefLibrary>('GET', g.workspaceId ? `/api/defs?workspaceId=${g.workspaceId}` : '/api/defs').then(l => setDefs(l.agents.filter(a => !a.shadowedBy))).catch(() => setDefs([]));
-  }, [isOwner, g.workspaceId]);
+    void actions.loadUsers();
+    void actions.loadRecentDirs();
+    void actions.loadNodes();
+    api<{ agents: ListedMyAgent[] }>('GET', '/api/my-agents')
+      .then(r => {
+        setMyAgents(r.agents);
+        for (const a of r.agents) if (a.nodeId) void actions.loadNodeCatalog(a.nodeId);
+      }).catch(() => {});
+    // Load defs for everyone (not only owners) so colleagues bringing in their
+    // remote-node personal AIs resolve the role's model list on that node.
+    api<DefLibrary>('GET', isOwner ? `/api/defs?groupId=${encodeURIComponent(groupId)}` : '/api/defs')
+      .then(l => setDefs(l.agents.filter(a => !a.shadowedBy)))
+      .catch(() => setDefs([]));
+    if (isOwner) void actions.loadCatalog();
+  }, [isOwner, groupId]);
+
   const toggleAgent = (id: string, effort: string) => setAgents(prev => {
     const next = { ...prev };
     if (id in next) delete next[id]; else next[id] = effort;
     return next;
   });
+
+  const availMyAgents = myAgents.filter(a => !a.instances.some(i => i.groupId === groupId) && !agentNames.has(a.name));
+  const hubAgentsCount = isOwner ? Object.keys(agents).length + pickedDefs.length : 0;
+
   const { busy, error, run } = useSubmit(async () => {
-    await api('POST', `/api/groups/${groupId}/members`, {
-      userIds: sel,
-      agents: isOwner ? [
-        ...pickedDefs.map(def => ({ def })),
-        ...Object.entries(agents).map(([id, effort]) => (effort ? { id, effort } : { id })),
-      ] : [],
-    });
+    const serializedDirs = serializeDirDrafts(dirs);
+    if (selUsers.length > 0 || hubAgentsCount > 0) {
+      await api('POST', `/api/groups/${groupId}/members`, {
+        userIds: selUsers,
+        agents: isOwner ? [
+          ...pickedDefs.map(def => ({ def, ...(serializedDirs.length ? { dirs: serializedDirs } : {}) })),
+          ...Object.entries(agents).map(([id, effort]) => ({ id, ...(effort ? { effort } : {}), ...(serializedDirs.length ? { dirs: serializedDirs } : {}) })),
+        ] : [],
+      });
+    }
+    for (const maId of pickedMine) {
+      const ma = myAgents.find(x => x.id === maId);
+      if (!ma) continue;
+      const role = (defs ?? []).find(r => r.id === ma.defId);
+      const cat = ma.nodeId ? nodeCatalogs[ma.nodeId] : catalog;
+      const model = cat && role
+        ? role.models.map(w => cat.models.find(m => m.id === w || m.model === w)).find(m => m && (cat.runtimes.find(r => r.runtime === m.runtime)?.available ?? true))
+          ?? role.models.map(w => cat.models.find(m => m.id === w || m.model === w)).find(Boolean)
+        : undefined;
+      const planDirs = ma.dirs.map(d => ({
+        path: d.path,
+        access: d.access ?? 'write',
+        mode: d.access === 'read' || !d.isGitRepo ? 'direct' as const : (d.mode ?? 'direct'),
+      }));
+      const r = await api<{ group: Group }>('POST', `/api/groups/${groupId}/my-agents`, {
+        agentId: ma.id, dirs: planDirs, ...(model ? { model } : {}),
+      });
+      actions.onEvent({ type: 'group.upserted', group: r.group });
+    }
+    if (serializedDirs.length) void actions.loadRecentDirs();
     onClose();
   });
-  const count = sel.length + (isOwner ? Object.keys(agents).length + pickedDefs.length : 0);
+
+  const count = selUsers.length + hubAgentsCount + pickedMine.length;
   const freeDefs = (defs ?? []).filter(d => !agentNames.has(d.name));
+
   return (
-    <Modal title={isOwner ? '添加成员' : '邀请同事进群'} sub={isOwner
-      ? `「${g.name}」· AI 加入后第一次被 @ 时会读到最近的聊天记录`
-      : `「${g.name}」· 邀请同事加入后，每位成员可以从「我的 AI」拉入自己电脑上的 AI`} onClose={onClose}>
+    <Modal title="添加成员" size="md" sub={`「${g.name}」· 给 AI 绑定各自负责的目录，或邀请同事加入`} onClose={onClose}>
+      {availMyAgents.length > 0 && (
+        <>
+          <div className="provider">我的常用 AI <button type="button" className="link-btn" onClick={() => actions.openModal('my-agents')}>管理我的 AI…</button></div>
+          <div className="agent-grid">
+            {availMyAgents.map(a => {
+              const on = pickedMine.includes(a.id);
+              const n = a.nodeId ? nodes.find(x => x.id === a.nodeId) : null;
+              return (
+                <div key={a.id} className={`agent-card ${on ? 'on' : ''}`}
+                  onClick={() => setPickedMine(on ? pickedMine.filter(x => x !== a.id) : [...pickedMine, a.id])}>
+                  <Avatar m={{ name: a.name, def: { avatar: a.avatar } }} size="sm" />
+                  <div>
+                    <b>{a.name}</b>
+                    <small>{n ? `${n.name} · ` : ''}{a.dirs.length ? a.dirs.map(d => repoName(d.path)).join('、') : '未绑目录'}</small>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
       {isOwner && <>
-      <div className="provider">AI 成员 · 自定义{onLibrary && <button className="link-btn" onClick={onLibrary}>管理 AI 成员库…</button>}</div>
-      {defs === null ? <div className="muted small">读取中…</div> : !defs.length ? (
-        <div className="muted small">还没有自定义 AI 成员。在 AI 成员库里新建（例如策划、后端开发、代码审查），给它们设定指令、模型和 effort。</div>
-      ) : (
-        <div className="agent-grid">
-          {freeDefs.map(d => {
-            const usable = !d.problems.length && !!d.model;
-            const on = pickedDefs.includes(d.id);
-            return (
-              <div key={d.id} className={`agent-card ${on ? 'on' : ''} ${usable ? '' : 'off'}`} title={usable ? d.description : d.problems.join('；')}
-                onClick={() => usable && setPickedDefs(on ? pickedDefs.filter(x => x !== d.id) : [...pickedDefs, d.id])}>
-                <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
-                <div><b>{d.name}</b><small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? ' · 只读' : ''}` : `不可用：${d.problems[0]}`}</small></div>
-                <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
-              </div>
-            );
-          })}
-          {!freeDefs.length && <div className="muted small">自定义 AI 成员都已在群里。</div>}
+        <div className="provider">AI 角色库（内置与自定义）{onLibrary && <button type="button" className="link-btn" onClick={onLibrary}>管理 AI 成员库…</button>}</div>
+        {defs === null ? <div className="muted small">读取中…</div> : (
+          <div className="agent-grid">
+            {freeDefs.map(d => {
+              const usable = !d.problems.length && !!d.model;
+              const on = pickedDefs.includes(d.id);
+              return (
+                <div key={d.id} className={`agent-card ${on ? 'on' : ''} ${usable ? '' : 'off'}`} title={usable ? d.description : d.problems.join('；')}
+                  onClick={() => usable && setPickedDefs(on ? pickedDefs.filter(x => x !== d.id) : [...pickedDefs, d.id])}>
+                  <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
+                  <div><b>{d.name}</b><small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? ' · 只读' : ''}` : `不可用：${d.problems[0]}`}</small></div>
+                  <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
+                </div>
+              );
+            })}
+            {!freeDefs.length && <div className="muted small">角色库里的 AI 都已在群里。</div>}
+          </div>
+        )}
+
+        {sections.map(s => {
+          const free = s.models.filter(m => !agentNames.has(m.id));
+          return (
+            <Fragment key={s.runtime}>
+              <div className="provider">直接拉模型 · {s.label}{!s.available && <span className="muted"> · {s.reason ?? '不可用'}</span>}</div>
+              {s.available && (
+                <div className="agent-grid">
+                  {free.map(m => (
+                    <div key={m.id} className={`agent-card ${m.id in agents ? 'on' : ''}`} onClick={() => toggleAgent(m.id, m.defaultEffort)}
+                      title={[m.model ? `模型：${m.model}` : '由 Kiro 自动选择模型', m.tags?.strengths.length ? `擅长：${m.tags.strengths.join('、')}` : ''].filter(Boolean).join('\n')}>
+                      <Avatar m={{ name: m.id }} size="sm" /><div><b>{m.id}</b><small>{[m.provider, m.note].filter(Boolean).join(' · ')}</small><TagChips t={m.tags} /></div>
+                      {m.id in agents && m.efforts.length > 0 && (
+                        <select className="eff" value={agents[m.id]} onClick={e => e.stopPropagation()}
+                          onChange={e => setAgents({ ...agents, [m.id]: e.target.value })}>
+                          {m.efforts.map(e => <option key={e}>{e}</option>)}
+                        </select>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {s.available && !free.length && <div className="muted small">这一类的模型都已在群里。</div>}
+            </Fragment>
+          );
+        })}
+        {!catalog.loaded && <div className="muted small field-gap">正在检测本机的 Claude Code、Codex、Kiro、Antigravity……</div>}
+
+        {hubAgentsCount > 0 && (
+          <div className="field member-dir-box">
+            <label className="field-label">
+              <span>为所选 AI 绑定目录</span>
+              <span className="opt">选填 · 加入后也可随时在右侧成员列表中修改</span>
+            </label>
+            <DirListEditor dirs={dirs} onChange={setDirs} quickDirs={quickDirs} ownerDirs={ownerDirs}
+              hint="默认「直接修改」：多个 AI/群聊可同时工作，不互斥锁死；需要隔离时选 worktree 或本群分支。" />
+          </div>
+        )}
+      </>}
+
+      {!isOwner && !availMyAgents.length && (
+        <div className="empty-note">
+          还没有可拉入的个人 AI。
+          <button type="button" className="link-btn" onClick={() => actions.openModal('my-agents')}>去「我的 AI」新建或管理 →</button>
         </div>
       )}
-      {sections.map(s => {
-        const free = s.models.filter(m => !agentNames.has(m.id));
-        return (
-          <Fragment key={s.runtime}>
-            <div className="provider">AI · 模型 · {s.label}{!s.available && <span className="muted"> · {s.reason ?? '不可用'}</span>}</div>
-            {s.available && (
-              <div className="agent-grid">
-                {free.map(m => (
-                  <div key={m.id} className={`agent-card ${m.id in agents ? 'on' : ''}`} onClick={() => toggleAgent(m.id, m.defaultEffort)}
-                    title={[m.model ? `模型：${m.model}` : '由 Kiro 自动选择模型', m.tags?.strengths.length ? `擅长：${m.tags.strengths.join('、')}` : ''].filter(Boolean).join('\n')}>
-                    <Avatar m={{ name: m.id }} size="sm" /><div><b>{m.id}</b><small>{[m.provider, m.note].filter(Boolean).join(' · ')}</small><TagChips t={m.tags} /></div>
-                    {m.id in agents && m.efforts.length > 0 && (
-                      <select className="eff" value={agents[m.id]} onClick={e => e.stopPropagation()}
-                        onChange={e => setAgents({ ...agents, [m.id]: e.target.value })}>
-                        {m.efforts.map(e => <option key={e}>{e}</option>)}
-                      </select>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-            {s.available && !free.length && <div className="muted small">这一类的 AI 都已在群里。</div>}
-          </Fragment>
-        );
-      })}
-      {!catalog.loaded && <div className="muted small field-gap">正在检测本机的 Codex、Kiro、Antigravity……</div>}
+
+      {canManage && <>
+        <div className="provider">邀请同事</div>
+        <div className="agent-grid">
+          {candidates.map(u => (
+            <div key={u.id} className={`agent-card ${selUsers.includes(u.id) ? 'on' : ''}`}
+              onClick={() => setSelUsers(selUsers.includes(u.id) ? selUsers.filter(x => x !== u.id) : [...selUsers, u.id])}>
+              <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.online} /><div><b>{u.name}</b><small>{u.online ? '在线' : '离线'}</small></div>
+            </div>
+          ))}
+        </div>
+        {!candidates.length && <div className="muted small">没有可添加的同事。先在左侧「团队」里生成邀请链接。</div>}
       </>}
-      <div className="provider">同事</div>
-      <div className="agent-grid">
-        {candidates.map(u => (
-          <div key={u.id} className={`agent-card ${sel.includes(u.id) ? 'on' : ''}`}
-            onClick={() => setSel(sel.includes(u.id) ? sel.filter(x => x !== u.id) : [...sel, u.id])}>
-            <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.online} /><div><b>{u.name}</b><small>{u.online ? '在线' : '离线'}</small></div>
-          </div>
-        ))}
-      </div>
-      {!candidates.length && <div className="muted small">没有可添加的同事。先在左侧「团队」里生成邀请链接。</div>}
+
       {error && <div className="error">{error}</div>}
-      <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={busy || !count} onClick={run}>添加{count ? ` ${count} 位` : ''}</button></div>
+      <div className="modal-foot"><button type="button" className="btn ghost" onClick={onClose}>取消</button>
+        <button type="button" className="btn primary" disabled={busy || !count} onClick={run}>添加{count ? ` ${count} 位` : ''}</button></div>
     </Modal>
   );
 }

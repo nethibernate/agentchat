@@ -18,7 +18,7 @@ const OPUS = 'claude-opus-5-5', SONNET = 'claude-sonnet-5-5';
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-c', 'user.name=tester', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' }).trim();
 
-// A fresh repo with one commit, in its own workspace.
+// A fresh repo with one commit, returned as a worktree-mode dir list.
 async function repoWorkspace(files: Record<string, string> = { 'README.md': '# demo\n' }, extraDirs: string[] = []) {
   const repo = join(h.srv.dir, `repo${++n}`);
   mkdirSync(repo);
@@ -26,8 +26,8 @@ async function repoWorkspace(files: Record<string, string> = { 'README.md': '# d
   for (const [f, c] of Object.entries(files)) writeFileSync(join(repo, f), c);
   git(repo, 'add', '-A');
   git(repo, 'commit', '-q', '-m', 'init');
-  const ws = (await h.owner.req('POST', '/api/workspaces', { name: `ws${n}`, dirs: [repo, ...extraDirs] })).data.workspace;
-  return { repo, wsId: ws.id as string };
+  const dirs = [{ path: repo, mode: 'worktree' as const }, ...extraDirs.map(path => ({ path, mode: 'direct' as const }))];
+  return { repo, wsId: dirs };
 }
 const write = (req: TurnRequest, file: string, content: string) => writeFileSync(join(req.cwds[0]!, file), content);
 const sys = async (gid: string) => (await h.messages(gid)).filter(m => m.kind === 'system').map(m => m.body as string);
@@ -100,13 +100,13 @@ test("the merge notice records what changed; the diff of each file can be opened
   assert.equal((await diff(g.id, text.id, 'a.txt')).status, 404);
   assert.equal((await h.owner.req('GET', `/api/groups/${g.id}/diff?message=abc&file=a.txt`)).status, 400);
 
-  // The repository left the workspace: gone.
-  const ws = (await h.owner.req('GET', '/api/workspaces')).data.workspaces.find((w: any) => w.id === wsId);
+  // The repository left the member's bound dirs: gone.
   const plain = join(h.srv.dir, `plain-${n}`);
   mkdirSync(plain);
-  await h.owner.req('PUT', `/api/workspaces/${wsId}`, { name: ws.name, dirs: [plain] });
+  const aiId = g.member('claude-opus-5.5').id;
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}/members/${aiId}`, { dirs: [plain] })).status, 200);
   assert.equal((await diff(g.id, notice.id, 'a.txt')).status, 410);
-  await h.owner.req('PUT', `/api/workspaces/${wsId}`, { name: ws.name, dirs: [repo] });
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}/members/${aiId}`, { dirs: [{ path: repo, mode: 'worktree' }] })).status, 200);
   assert.equal((await diff(g.id, notice.id, 'a.txt')).status, 200);
 
   // Main's history rewritten and the old commits pruned: gone, said plainly.
@@ -240,30 +240,30 @@ test('writes to the main checkout are refused with a hint; reads in the workspac
   assert.equal((await h.cards(g.id)).length, 0, 'no approval requests');
 });
 
-test('a non-git dir has one writer at a time; the other agent runs read-only', async () => {
+test('direct-mode dirs do not mutually lock: concurrent writers both run writable with a peer hint', async () => {
   const docs = join(h.srv.dir, `docs${++n}`);
   mkdirSync(docs);
-  const ws = (await h.owner.req('POST', '/api/workspaces', { name: 'docs', dirs: [docs] })).data.workspace;
-  const g = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5'], ws.id);
+  const g = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5'], [{ path: docs, mode: 'direct' }]);
   const opusIn = gate(), release = gate();
-  const sonnet: { editsAllowed?: boolean; write?: { allow: boolean; message?: string }; read?: { allow: boolean } } = {};
+  const sonnet: { editsAllowed?: boolean; prompt?: string; write?: { allow: boolean; message?: string }; read?: { allow: boolean } } = {};
   script = async function* (req) {
     if (req.model === OPUS) { opusIn.open(); await until(release, req); yield* reply('写完了'); return; }
     sonnet.editsAllowed = req.editsAllowed;
+    sonnet.prompt = req.prompt;
     sonnet.write = await req.approve({ tool: 'Edit', input: { file_path: join(docs, 'a.md') }, signal: req.signal });
     sonnet.read = await req.approve({ tool: 'Read', input: { file_path: join(docs, 'a.md') }, signal: req.signal });
-    yield* reply('只看了一下');
+    yield* reply('我也写了');
   };
   await h.say(g.id, '@claude-opus-5.5 写文档');
   await opusIn.p;
-  await h.say(g.id, '@claude-sonnet-5.5 也看看');
+  await h.say(g.id, '@claude-sonnet-5.5 也改一下');
   await h.until(async () => sonnet.read !== undefined);
   release.open();
   await h.idle(g.id);
-  assert.equal(sonnet.editsAllowed, false);
-  assert.equal(sonnet.write!.allow, false);
-  assert.match(sonnet.write!.message!, /正被 claude-opus-5\.5 修改/);
+  assert.equal(sonnet.editsAllowed, true);
+  assert.equal(sonnet.write!.allow, true);
   assert.equal(sonnet.read!.allow, true);
+  assert.match(sonnet.prompt!, /注意 claude-opus-5\.5 也正在此目录工作/);
 });
 
 test('local changes in main that clash block the merge; the creator is told and a later turn retries', async () => {
@@ -330,9 +330,8 @@ test('worktrees made under an earlier root move to the new one, work in progress
   writeFileSync(join(repo, 'a.txt'), 'a\n');
   git(repo, 'add', '-A');
   git(repo, 'commit', '-q', '-m', 'init');
-  const ws = (await c.req('POST', '/api/workspaces', { name: 'mv', dirs: [repo] })).data.workspace;
-  const g = (await c.req('POST', '/api/groups', { workspaceId: ws.id, name: 'mv' })).data.group;
-  await c.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-opus-5.5' }] });
+  const g = (await c.req('POST', '/api/groups', { name: 'mv' })).data.group;
+  await c.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-opus-5.5', dirs: [{ path: repo, mode: 'worktree' }] }] });
   const settle = async () => { for (let i = 0; i < 200 && !srv.runner.isQuiet(); i++) await new Promise(r => setTimeout(r, 15)); };
   await c.req('POST', `/api/groups/${g.id}/messages`, { body: '开始' });
   await settle();

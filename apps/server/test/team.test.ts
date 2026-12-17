@@ -8,13 +8,13 @@ import { THROTTLE } from '../src/throttle.ts';
 
 let srv: Awaited<ReturnType<typeof startServer>>;
 let owner: Client;
-let wsId: string;
+let folderId: string;
 
 before(async () => {
   srv = await startServer({ lanAddresses: () => [{ ip: '127.0.0.2', iface: '以太网' }] });
   owner = srv.client();
   await owner.req('POST', '/api/setup', { name: 'alice', password: 'password123' });
-  wsId = (await owner.req('POST', '/api/workspaces', { name: 'w', dirs: [srv.plain] })).data.workspace.id;
+  folderId = (await owner.req('POST', '/api/folders', { name: 'w' })).data.folder.id;
 });
 after(async () => { await srv.app.close(); });
 
@@ -47,7 +47,7 @@ test('disabling a member ends their sessions and socket; enabling lets them back
   assert.equal((await again.req('POST', '/api/login', { name: 'bob', password: 'wrong-password' })).status, 401);
 
   // Disabled people cannot be added to groups; the creator cannot be disabled.
-  const gid = (await owner.req('POST', '/api/groups', { workspaceId: wsId, name: 'g' })).data.group.id;
+  const gid = (await owner.req('POST', '/api/groups', { folderId, name: 'g' })).data.group.id;
   assert.equal((await owner.req('POST', `/api/groups/${gid}/members`, { userIds: [bob.id] })).status, 400);
   const me = (await owner.req('GET', '/api/me')).data.user.id;
   assert.equal((await owner.req('PATCH', `/api/users/${me}`, { disabled: true })).status, 400);

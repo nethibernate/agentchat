@@ -49,7 +49,7 @@ test('members get different faces; a definition with an avatar keeps it', async 
   assert.equal(by.writer, '📝');
 
   // The built-in Captain wears its cap.
-  const c = (await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'c', owner: { def: 'captain' } })).data.group;
+  const c = (await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: 'c', owner: { def: 'captain' } })).data.group;
   assert.equal(c.members.find((m: any) => m.name === 'Captain').avatar, 'captain');
 });
 
@@ -57,8 +57,7 @@ test('members get different faces; a definition with an avatar keeps it', async 
 function bareGroup() {
   const db = openDb(':memory:');
   db.prepare("INSERT INTO users (id, name, role, password_hash, created_at) VALUES ('u', 'alice', 'owner', 'x', 0)").run();
-  db.prepare("INSERT INTO workspaces (id, name, created_by, created_at) VALUES ('w', 'w', 'u', 0)").run();
-  db.prepare("INSERT INTO groups (id, workspace_id, name, created_at) VALUES ('g', 'w', 'g', 0)").run();
+  db.prepare("INSERT INTO groups (id, name, created_at) VALUES ('g', 'g', 0)").run();
   db.prepare("INSERT INTO members (id, group_id, kind, user_id, name) VALUES ('h', 'g', 'human', 'u', 'alice')").run();
   return db;
 }

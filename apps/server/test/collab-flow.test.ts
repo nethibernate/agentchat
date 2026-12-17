@@ -33,7 +33,7 @@ beforeEach(() => { h.reset(); script = () => reply('ok'); h.setScript((req, i) =
 
 const AI = 'claude-opus-5.5';
 const collab = async (body: object = {}) => {
-  const r = await h.owner.req('POST', '/api/groups', { name: 'c' + ++n, ...body });
+  const r = await h.owner.req('POST', '/api/groups', { name: 'c' + ++n, collabFlow: true, starterDocs: true, ...body });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   return r.data.group as any;
 };
@@ -114,49 +114,28 @@ test('a Feishu document is imported as a group document, named after its title',
   assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/doc/import`, { url: 'http://x.feishu.cn/docx/abc' })).status, 400);
 });
 
-test('a solo group becomes a collaboration group: its AIs keep their folders and merge into the main checkout', async () => {
+test('any group can toggle collabFlow and featureBranch on/off without losing its AIs or dirs', async () => {
   const g = await h.newGroup([AI]);
-  const r = await h.owner.req('POST', `/api/groups/${g.id}/collab`, {});
+  assert.equal((await h.group(g.id)).collabFlow, false);
+  const r = await h.owner.req('PATCH', `/api/groups/${g.id}`, { collabFlow: true, featureBranch: 'feature/login' });
   assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.equal(r.data.group.mode, 'collab');
-  assert.equal(r.data.group.workspaceId, null);
-  assert.deepEqual(paths(r.data.group), ['config/README.md', 'protocol/README.md', '方案.md', '联调.md', '需求.md']);
-  assert.ok((await notices(g.id)).some(b => b.includes('转成了协作群')));
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/collab`, {})).status, 400, 'only once');
+  assert.equal(r.data.group.collabFlow, true);
+  assert.equal(r.data.group.featureBranch, 'feature/login');
+  assert.ok((await notices(g.id)).some(b => b.includes('开启了四阶段协作流程')));
 
-  // Its folder plan is the workspace's folders, merged into the main checkout as before.
+  // Phases work once collabFlow is enabled, and the AI keeps its bound dirs.
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { phase: 1 })).status, 200);
   const dirs = h.srv.runner['store'].memberDirs(g.member(AI).id) as { path: string; mode: string }[];
-  assert.deepEqual(dirs.map(d => [d.path, d.mode]), [[h.srv.repo, 'follow'], [h.srv.plain, 'follow']]);
+  assert.deepEqual(dirs.map(d => [d.path, d.mode]), [[h.srv.repo, 'direct'], [h.srv.plain, 'direct']]);
 
-  // (The test repository is a bare .git folder, so here it works in the folder itself.)
   let cwds: string[] = [];
   script = async function* (req) { cwds = req.cwds; yield* reply('ok'); };
   await h.say(g.id, `@${AI} 看看`);
   await h.idle(g.id);
   assert.ok(cwds.includes(h.srv.repo) && cwds.includes(h.srv.plain), `still its folders: ${JSON.stringify(cwds)}`);
-  assert.ok(cwds.some(c => c.includes('group-docs')), 'and now the documents');
-});
 
-test('converting waits for working AIs, and a folder another group writes directly blocks it', async () => {
-  // Folders of its own: the test above already made a group follow the harness folders.
-  const own = mkdtempSync(join(h.srv.dir, 'conv-'));
-  const ws = (await h.owner.req('POST', '/api/workspaces', { name: 'conv' + ++n, dirs: [own] })).data.workspace.id as string;
-  const g = await h.newGroup([AI], ws);
-  const other = await h.newGroup([AI], h.wsId);
-  const blocked = await h.owner.req('POST', `/api/groups/${other.id}/collab`, {});
-  assert.equal(blocked.status, 409, 'its folders already belong to the converted group above');
-  assert.match(blocked.data.error, /直接修改/);
-
-  let release!: () => void;
-  const held = new Promise<void>(r => { release = r; });
-  script = async function* () { await held; yield* reply('ok'); };
-  await h.say(g.id, `@${AI} 慢慢做`);
-  await h.until(async () => (await h.group(g.id)).members.some((m: any) => m.state === 'busy'));
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/collab`, {})).status, 409);
-  release();
-  await h.idle(g.id);
-  const r = await h.owner.req('POST', `/api/groups/${g.id}/collab`, { featureBranch: 'feature/login', starterDocs: false });
-  assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.equal(r.data.group.featureBranch, 'feature/login');
-  assert.deepEqual(paths(r.data.group), []);
+  // Turning collabFlow back off succeeds cleanly.
+  const off = await h.owner.req('PATCH', `/api/groups/${g.id}`, { collabFlow: false });
+  assert.equal(off.status, 200);
+  assert.equal(off.data.group.collabFlow, false);
 });

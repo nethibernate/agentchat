@@ -7,8 +7,8 @@ import { GoalSection, PhaseSection, memberStatus } from './Collab.tsx';
 import { DocsPane } from './Docs.tsx';
 import { liveStep } from './Process.tsx';
 import { DrawerList, itemsOf } from './Attention.tsx';
-import { Avatar, ContextLine, ago, hasEfforts, modelLine, repoName, setEffort, setOwner, stopAgent, working } from './parts.tsx';
-import { Modal, useSubmit } from './Modals.tsx';
+import { Avatar, ContextLine, ago, hasEfforts, modelLine, repoName, setEffort, stopAgent, working } from './parts.tsx';
+import { DirListEditor, Modal, serializeDirDrafts, toDirDrafts, useSubmit, type DirDraft } from './Modals.tsx';
 import { Icon } from './Icon.tsx';
 import { useLayout } from './theme/ThemeProvider.tsx';
 
@@ -33,11 +33,12 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
     { id: 'docs', label: '资料', count: docs.length ? String(docs.length) : undefined, hot: drift },
     { id: 'members', label: '成员', count: String(g.members.length) },
   ];
+  const hasBranchDirs = g.members.some(m => m.kind === 'agent' && (m.dirs ?? []).some(d => d.mode === 'branch'));
   const current = tabs.find(t => t.id === tab)?.id ?? (drawer && waiting ? 'todo' : 'tasks');
   const body = (t: Tab) => t === 'todo' ? <DrawerList g={g} />
     : t === 'tasks' ? <Plan g={g} />
     : t === 'docs' ? <DocsPane g={g} />
-    : <><Members g={g} messages={messages} />{g.mode === 'collab' && <GroupBranches g={g} />}{g.worktrees.length > 0 && <section className="plan-copies"><h4 className="plan-h">工作副本 <small>每轮结束自动合并</small></h4><Worktrees g={g} /></section>}</>;
+    : <><Members g={g} messages={messages} />{hasBranchDirs && <GroupBranches g={g} />}{g.worktrees.length > 0 && <section className="plan-copies"><h4 className="plan-h">工作副本 <small>每轮结束自动合并</small></h4><Worktrees g={g} /></section>}</>;
 
   if (inspector === 'sections') {
     const parts: { id: string; label: string; aux?: string; node: React.ReactNode }[] = [
@@ -45,7 +46,7 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
       { id: 'tasks', label: '任务与目标', aux: g.tasks.length ? `${done}/${g.tasks.length}` : undefined, node: <Plan g={g} /> },
       { id: 'docs', label: '资料', aux: docs.length ? String(docs.length) : undefined, node: <DocsPane g={g} /> },
       { id: 'members', label: '成员', aux: String(g.members.length), node: <Members g={g} messages={messages} /> },
-      ...(g.mode === 'collab' && g.worktrees.length ? [{ id: 'branches', label: '本群分支', node: <GroupBranches g={g} /> }] : []),
+      ...(hasBranchDirs ? [{ id: 'branches', label: '本群分支', node: <GroupBranches g={g} bare /> }] : []),
       ...(g.worktrees.length ? [{ id: 'copies', label: '工作副本', aux: '自动合并', node: <Worktrees g={g} /> }] : []),
     ];
     return (
@@ -82,7 +83,7 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
 function Plan({ g }: { g: Group }) {
   return (
     <div className="plan-pane">
-      {g.mode === 'collab' && <section className="plan-phase"><h4 className="plan-h">阶段 <small>每个阶段在人确认资料后结束</small></h4><PhaseSection g={g} /></section>}
+      {g.collabFlow && <section className="plan-phase"><h4 className="plan-h">阶段 <small>每个阶段在人确认资料后结束</small></h4><PhaseSection g={g} /></section>}
       <section className="plan-goal"><GoalSection g={g} part="goal" /></section>
       <section className="plan-tasks"><h4 className="plan-h">任务</h4><TaskBoard g={g} /></section>
       <section className="plan-decisions"><h4 className="plan-h">已定的事 <small>新加入或重新开始的 AI 会看到</small></h4><GoalSection g={g} part="decisions" /></section>
@@ -139,7 +140,7 @@ function TaskCard({ t, g }: { t: Task; g: Group }) {
         </button>
         <div className="t-who">
           {t.status === 'blocked' && waiting ? `等你批准 ${waiting.detail.split('\n')[0]!.slice(0, 40)}` : <>{TASK_TEXT[t.status]} · {who?.name ?? '未指定'}</>}
-          {t.mode === 'read' && ' · 只读'}{g.mode === 'collab' && t.phase > 0 && ` · 阶段 ${t.phase}`}{t.note && <> · {t.note}</>}
+          {t.mode === 'read' && ' · 只读'}{g.collabFlow && t.phase > 0 && ` · 阶段 ${t.phase}`}{t.note && <> · {t.note}</>}
         </div>
         {(t.files ?? []).length > 0 && <div className="t-files" title="这个任务负责的文件或目录">{t.files.join('、')}</div>}
         {open && t.detail && <div className="t-detail">{t.detail}</div>}
@@ -157,22 +158,21 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
   useStore(s => s.catalog);
   const isOwner = me.role === 'owner';
   const [saving, setSaving] = useState<Member | null>(null);
+  const [editingDirs, setEditingDirs] = useState<Member | null>(null);
   const online = new Set(users.filter(u => u.online).map(u => u.id));
   const humans = g.members.filter(m => m.kind === 'human').length;
-  // Collaboration groups: at most one owner, optional. Anyone may set one while
-  // there is none; the person who set it, or a creator, may take it away.
-  const collab = g.mode === 'collab';
+  const agents = g.members.filter(m => m.kind === 'agent');
   const owner = g.members.find(m => m.id === g.ownerId);
-  const ownerSetter = g.ownerBy ? users.find(u => u.id === g.ownerBy)?.name ?? '一位成员' : '创建者';
+  const sole = !owner && agents.length === 1 && humans <= 1 ? agents[0]! : null;
   const canManage = canManageGroup(g, me);
   const canClear = canManage || g.ownerBy === me.id;
   const ownerApi = (method: 'POST' | 'DELETE', body?: object) =>
     api<{ group: Group }>(method, `/api/groups/${g.id}/owner`, body)
       .then(r => actions.onEvent({ type: 'group.upserted', group: r.group }))
       .catch(e => alert((e as Error).message));
-  const collabOwnerAct = (m: Member) => {
+  const ownerAct = (m: Member) => {
     if (m.id === g.ownerId) {
-      return canClear ? <button className="m-act" onClick={() => confirm(`取消 ${m.name} 的群主？之后只有被 @ 的 AI 会回复。`) && ownerApi('DELETE')}>撤销群主</button> : null;
+      return canClear ? <button className="m-act" onClick={() => confirm(`取消 ${m.name} 的群主？${agents.length === 1 && humans <= 1 ? '单 AI 群仍会自动回复。' : '之后只有被 @ 的 AI 会回复。'}`) && ownerApi('DELETE')}>撤销群主</button> : null;
     }
     // Someone else's AI becomes owner only with its owner's say (the server checks too).
     const theirs = !!m.agentOwnerId && m.agentOwnerId !== me.id;
@@ -191,7 +191,10 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
         {g.members.map(m => {
           const st = memberStatus(m, g);
           const live = m.kind === 'agent' && m.state === 'busy' ? liveStep(working(messages, m.id), (g.approvals ?? []).find(a => a.memberId === m.id)) : null;
+          const canEditEffort = m.kind === 'agent' && (isOwner || m.agentOwnerId === me.id);
+          const canEditDirs = m.kind === 'agent' && (m.agentOwnerId ? m.agentOwnerId === me.id : isOwner);
           const canRemove = m.kind === 'agent' && m.state !== 'busy' && (canManage || m.agentOwnerId === me.id || (g.ownerBy === me.id && m.id === g.ownerId) || m.def?.addedBy === me.id);
+          const dirs = m.dirs ?? [];
           return (
             <li key={m.id} className={`member ${m.kind}`}>
               <Avatar m={m} owner={m.id === g.ownerId} online={m.kind === 'human' ? !!m.userId && online.has(m.userId) : undefined} />
@@ -205,49 +208,100 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
                 </div>
                 {m.duty && <div className="m-duty" title={`本群职责（群主写下）：${m.duty}`}>{m.duty}</div>}
                 {m.kind === 'agent' ? (
-                  <div className="m-sub">
-                    {modelLine(m).split(' · ')[0]}
-                    {m.node && <span title={`在 ${m.node.name} 上运行，改那台电脑上的目录`}>{' · '}{m.node.name}</span>}
-                    {hasEfforts(m) && <>{' · '}
-                      {isOwner
-                        ? <select className="eff" aria-label="effort" value={m.effort ?? ''} onChange={e => setEffort(g.id, m.id, e.target.value)}>
-                            {modelOf(m)!.efforts.map(e => <option key={e}>{e}</option>)}
-                          </select>
-                        : m.effort}</>}
-                    {' · '}<span className={st.cls}>{st.text}</span>
-                    {' · '}<button className="link-btn" title="它每一轮做了什么" onClick={() => actions.showSide({ kind: 'member', id: m.id })}>记录</button>
-                  </div>
+                  <>
+                    <div className="m-sub">
+                      {modelLine(m).split(' · ')[0]}
+                      {m.node && <span title={`在 ${m.node.name} 上运行，改那台电脑上的目录`}>{' · '}{m.node.name}</span>}
+                      {hasEfforts(m) && <>{' · '}
+                        {canEditEffort
+                          ? <select className="eff" aria-label="effort" value={m.effort ?? ''} onChange={e => setEffort(g.id, m.id, e.target.value)}>
+                              {modelOf(m)!.efforts.map(e => <option key={e}>{e}</option>)}
+                            </select>
+                          : m.effort}</>}
+                      {' · '}<span className={st.cls}>{st.text}</span>
+                      {' · '}<button className="link-btn" title="它每一轮做了什么" onClick={() => actions.showSide({ kind: 'member', id: m.id })}>记录</button>
+                    </div>
+                    <div className="m-dirs">
+                      {dirs.length > 0 ? dirs.map(d => {
+                        const badge = d.access === 'read' ? '只读参考'
+                          : d.mode === 'worktree' ? 'worktree'
+                          : d.mode === 'branch' ? '本群分支'
+                          : '直接';
+                        return (
+                          <span key={d.path} className={`dir-chip ${d.access === 'read' ? 'ref' : d.mode}`} title={`${d.path}\n${d.access === 'read' ? '只读参考目录' : d.mode === 'direct' ? '直接修改主目录' : d.mode === 'worktree' ? '独立 worktree（每轮合回主目录）' : `本群分支：${d.branch}`}`}>
+                            <Icon name={d.access === 'read' ? 'eye' : 'folder'} />{repoName(d.path)}<em>{badge}</em>
+                          </span>
+                        );
+                      }) : <span className="muted small">未绑目录</span>}
+                      {canEditDirs && m.state !== 'busy' && (
+                        <button className="link-btn" title={`编辑 ${m.name} 绑定的目录和写入模式`} onClick={() => setEditingDirs(m)}>设置目录</button>
+                      )}
+                    </div>
+                  </>
                 ) : (
                   <div className="m-sub">{users.find(u => u.id === m.userId)?.disabled ? '已停用' : m.userId && online.has(m.userId) ? '在线' : '离线'}</div>
                 )}
                 {live && <div className={`m-live ${live.startsWith('等待批准') ? 'waiting' : ''}`} title={live}>{live}</div>}
-                {m.kind === 'agent' && <ContextLine g={g} m={m} canEdit={isOwner} />}
+                {m.kind === 'agent' && <ContextLine g={g} m={m} canEdit={canEditEffort} />}
               </div>
               <span className="m-acts">
                 {m.state === 'busy'
                   ? <button className="m-act stop" onClick={() => stopAgent(g.id, m.id)}>停止</button>
-                  : collab ? m.kind === 'agent' && collabOwnerAct(m)
-                  : isOwner && m.kind === 'agent' && m.id !== g.ownerId && <button className="m-act" onClick={() => setOwner(g.id, m.id)}>设为群主</button>}
+                  : m.kind === 'agent' && ownerAct(m)}
                 {canRemove && <button className="m-act danger" title={`把 ${m.name} 移出本群`} onClick={() => removeAgent(m)}>移出</button>}
               </span>
             </li>
           );
         })}
       </ul>
-      {collab ? (
-        <p className="note">
-          {owner ? `群主 ${owner.name} 由 ${ownerSetter} 设置。没有 @ 任何人的消息交给群主统筹。`
-            : '这个群没有群主：只有被 @ 的 AI 会回复。任何成员都可以把群里一个 AI 设为群主（一个群最多一个）。'}
-          每个人的 AI 只改它主人电脑上的目录，执行命令、联网等操作由它的主人批准。
-        </p>
-      ) : <p className="note">
-        {humans >= 2
-          ? g.listen ? '没有 @ 任何人的消息，群主旁听，需要时才参与。' : '旁听已关：人类之间没有 @ 的消息不叫群主。'
-          : '没有 @ 任何人的消息交给群主统筹。'}
-        每个 AI 在自己的 git 工作副本里改代码，每轮结束自动合并回主目录；执行命令、联网等操作会先请创建者批准。
-      </p>}
+      <p className="note">
+        {owner
+          ? humans >= 2
+            ? g.listen ? `群主 ${owner.name} 会旁听人类对话，需要时参与。` : `旁听已关：人类之间没有 @ 的消息不叫群主 ${owner.name}。`
+            : `没有 @ 任何人的消息交给群主 ${owner.name} 统筹分派。`
+          : sole
+            ? `单 AI 自动回复：没有 @ 任何人的消息直接发给 ${sole.name}。`
+            : '本群没有群主：只有被 @ 的 AI 会回复。可随时把一个 AI 设为群主。'}
+        {' '}每个 AI 仅读写自己绑定的目录，默认直接修改；危险命令交由各自的主人审批。
+      </p>
       {saving && <SaveMemberModal g={g} m={saving} onClose={() => setSaving(null)} />}
+      {editingDirs && <MemberDirsModal g={g} m={editingDirs} onClose={() => setEditingDirs(null)} />}
     </>
+  );
+}
+
+// Edit one AI member's bound directories, write mode (direct/worktree/branch), and read-only ref dirs.
+function MemberDirsModal({ g, m, onClose }: { g: Group; m: Member; onClose: () => void }) {
+  const recentDirs = useStore(s => s.recentDirs);
+  const [dirs, setDirs] = useState<DirDraft[]>(() => toDirDrafts(m.dirs ?? []));
+  const ownerMember = g.members.find(x => x.id === g.ownerId && x.id !== m.id);
+  const ownerDirs = ownerMember && (ownerMember.nodeId ?? null) === (m.nodeId ?? null) ? (ownerMember.dirs ?? []) : [];
+  const groupDirs = g.members.flatMap(x => (x.kind === 'agent' && (x.nodeId ?? null) === (m.nodeId ?? null) ? (x.dirs ?? []).map(d => d.path) : []));
+  const quickDirs = !m.nodeId ? [...new Set([...groupDirs, ...recentDirs.map(r => r.path)])] : [...new Set(groupDirs)];
+  useEffect(() => { if (!m.nodeId) void actions.loadRecentDirs(); }, [m.nodeId]);
+
+  const { busy, error, run } = useSubmit(async () => {
+    const r = await api<{ group: Group }>('PATCH', `/api/groups/${g.id}/members/${m.id}`, {
+      dirs: serializeDirDrafts(dirs),
+    });
+    actions.onEvent({ type: 'group.upserted', group: r.group });
+    void actions.loadRecentDirs();
+    onClose();
+  });
+
+  return (
+    <Modal title={`设置 ${m.name} 的目录`} size="md" onClose={onClose}
+      sub={m.node ? `目录将在「${m.node.name}」上校验，必须是该电脑已放行的路径。` : '改动立即对下一轮对话生效；支持绑定主工作目录和只读参考目录。'}>
+      <div className="field">
+        <DirListEditor dirs={dirs} onChange={setDirs} quickDirs={quickDirs}
+          ownerDirs={!m.nodeId ? ownerDirs : undefined} nodeId={m.nodeId}
+          allowMode={m.def?.access !== 'read'}
+          hint="默认「直接修改」：改动直接落在真实目录，不锁其他群聊；需要隔离时可选 worktree 或本群分支。" />
+      </div>
+      {error && <div className="error">{error}</div>}
+      <div className="modal-foot"><button type="button" className="btn ghost" onClick={onClose}>取消</button>
+        <button type="button" className="btn primary" disabled={busy} onClick={run}>保存</button></div>
+    </Modal>
   );
 }
 
@@ -259,8 +313,10 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
   const [loc, setLoc] = useState(0);
   const [fileId, setFileId] = useState(FILE_ID.test(m.name) ? m.name : '');
   useEffect(() => {
-    api<DefLibrary>('GET', `/api/defs?workspaceId=${g.workspaceId}`).then(setLib).catch(() => setLib({ agents: [], skills: [], locations: [] }));
-  }, [g.workspaceId]);
+    api<DefLibrary>('GET', `/api/defs?groupId=${encodeURIComponent(g.id)}`)
+      .then(l => setLib({ ...l, locations: l.locations.filter(x => x.scope === 'project' || x.scope === 'global') }))
+      .catch(() => setLib({ agents: [], skills: [], locations: [] }));
+  }, [g.id]);
   const { busy, error, run } = useSubmit(async () => {
     const l = lib!.locations[loc]!;
     const body = { scope: l.scope, dir: l.dir, fileId: fileId.trim() };
@@ -299,7 +355,7 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
 
 // Shown in collaboration groups whose AIs work on a group branch. Only the
 // person whose AI it is may switch their main checkout or merge there.
-function GroupBranches({ g }: { g: Group }) {
+function GroupBranches({ g, bare }: { g: Group; bare?: boolean }) {
   const me = useStore(s => s.me)!;
   const [list, setList] = useState<GroupBranch[] | null>(null);
   const [into, setInto] = useState<Record<string, string>>({});
@@ -309,7 +365,10 @@ function GroupBranches({ g }: { g: Group }) {
   const [busy, setBusy] = useState('');
   const curGroup = useRef(g.id);
   curGroup.current = g.id;
-  const key = g.worktrees.map(w => `${w.memberId}${w.lastMergeSha ?? ''}`).join('|');
+  const key = [
+    ...g.worktrees.map(w => `wt:${w.memberId}:${w.lastMergeSha ?? ''}`),
+    ...g.members.flatMap(m => (m.dirs ?? []).filter(d => d.mode === 'branch').map(d => `br:${m.id}:${d.path}:${d.branch}`)),
+  ].join('|');
   useEffect(() => {
     setList(null); setBusy(''); setPrUrls({}); setNotes({}); setRemotePick({});
   }, [g.id]);
@@ -361,13 +420,11 @@ function GroupBranches({ g }: { g: Group }) {
       if (curGroup.current === gid) setBusy('');
     }
   };
-  return (
-    <section className="plan-copies group-branches">
-      <h4 className="plan-h">本群分支 <small>{allDone ? '任务都完成了，可以合并或推送发起 PR' : '在各自电脑的主目录里'}</small></h4>
+  const ul = (
       <ul className="worktrees">
         {list.map(b => {
           const m = g.members.find(x => x.id === b.memberId);
-          const mine = m?.agentOwnerId === me.id;
+          const mine = m?.agentOwnerId === me.id || (me.role === 'owner' && !m?.agentOwnerId && !m?.nodeId);
           const k = b.memberId + b.repo;
           const target = into[k] ?? b.into;
           const remotes = b.remotes ?? [];
@@ -411,6 +468,12 @@ function GroupBranches({ g }: { g: Group }) {
           );
         })}
       </ul>
+  );
+  if (bare) return ul;
+  return (
+    <section className="plan-copies group-branches">
+      <h4 className="plan-h">本群分支 <small>{allDone ? '任务都完成了，可以合并或推送发起 PR' : '在各自电脑的主目录里'}</small></h4>
+      {ul}
     </section>
   );
 }

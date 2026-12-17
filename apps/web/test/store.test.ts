@@ -48,7 +48,7 @@ const mkUser = (over: Partial<User> = {}): User => ({
 });
 
 const mkGroup = (id: string, over: Partial<Group> = {}): Group => ({
-  id, workspaceId: 'w1', mode: 'solo', featureBranch: '', name: `群 ${id}`, goal: '', phase: 0,
+  id, folderId: null, collabFlow: false, featureBranch: '', name: `群 ${id}`, goal: '', phase: 0,
   createdBy: 'u1', ownerId: null, ownerBy: null, state: 'idle', unread: 0,
   permission: 'default', rules: [], budgetUsd: 20, spentUsd: 0, turnBudgetUsd: 0, rounds: 0,
   ownerInvite: 'allow', ownerCreate: 'approve', listen: true,
@@ -252,8 +252,9 @@ test('setMe(null) clears state and resets desktop badge to 0; desktop.onOpen hol
   openHandler!('g2');
   actions.setMe(mkUser());
   fetchHandler = async url => {
-    if (url === '/api/workspaces') return okJson({ workspaces: [{ id: 'w1', name: 'W', createdAt: 1, dirs: [] }] });
-    if (url === '/api/groups') return okJson({ groups: [mkGroup('g1'), mkGroup('g2')] });
+    if (url === '/api/folders') return okJson({ folders: [{ id: 'f1', name: '核心', sortOrder: 1, createdAt: 1 }] });
+    if (url === '/api/recent-dirs') return okJson({ dirs: [] });
+    if (url === '/api/groups') return okJson({ groups: [mkGroup('g1'), mkGroup('g2', { folderId: 'f1' })] });
     if (url === '/api/users') return okJson({ users: [] });
     if (url === '/api/notifications') return okJson({ notifications: [], unread: 0 });
     if (url === '/api/agent-models') return okJson({ models: [], runtimes: [] });
@@ -270,7 +271,8 @@ test('setMe(null) clears state and resets desktop badge to 0; desktop.onOpen hol
   await actions.loadAll();
   assert.equal(getState().activeGroup, null);
   fetchHandler = async url => {
-    if (url === '/api/workspaces') return okJson({ workspaces: [{ id: 'w1', name: 'W', createdAt: 1, dirs: [] }] });
+    if (url === '/api/folders') return okJson({ folders: [{ id: 'f1', name: '核心', sortOrder: 1, createdAt: 1 }] });
+    if (url === '/api/recent-dirs') return okJson({ dirs: [] });
     if (url === '/api/groups') return okJson({ groups: [mkGroup('g-missing')] });
     if (url === '/api/users') return okJson({ users: [] });
     if (url === '/api/notifications') return okJson({ notifications: [], unread: 0 });

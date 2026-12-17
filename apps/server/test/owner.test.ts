@@ -15,11 +15,14 @@ const OPUS = 'claude-opus-5-5', SONNET = 'claude-sonnet-5-5';
 const sysBodies = async (gid: string) => (await h.messages(gid)).filter(m => m.kind === 'system').map(m => m.body as string);
 const textBodies = async (gid: string) => (await h.messages(gid)).filter(m => m.kind === 'text').map(m => m.body as string);
 
-test('the first agent becomes owner; only the creator can change it, and only to an agent', async () => {
+test('owner is optional until set; only the creator can change it, and only to an agent', async () => {
+  const noOwner = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5'], undefined, { setOwner: false });
+  assert.equal((await h.group(noOwner.id)).ownerId, null);
+
   const g = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5']);
   const grp = await h.group(g.id);
   assert.equal(grp.ownerId, g.member('claude-opus-5.5').id);
-  assert.ok((await sysBodies(g.id)).includes('claude-opus-5.5 成为群主，负责统筹本群需求'));
+  assert.ok((await sysBodies(g.id)).includes('alice 将 claude-opus-5.5 设为群主'));
 
   const sonnet = g.member('claude-sonnet-5.5').id;
   assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { ownerId: sonnet })).status, 200);

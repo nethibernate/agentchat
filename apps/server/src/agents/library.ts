@@ -3,22 +3,25 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, re
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { SkillFile } from './host.ts';
+import { samePath } from '../git/worktree.ts';
 import { fileURLToPath } from 'node:url';
 import { Document, isMap, parseDocument } from 'yaml';
 import {
   DEF_SCOPE_LABEL, isReservedName, NAME_RULE, normalizeAvatar, type Access, type AgentDefFields, type AgentDefInfo, type AgentModel, type Catalog, type DefLibrary,
-  type DefLocation, type DefScope, type SkillInfo, type Workspace,
+  type DefLocation, type DefScope, type SkillInfo,
 } from '@agentchat/shared';
 
 // AI member definitions and skills on disk (see docs/custom-agents.md).
 //
-//   project   <workspace dir>/.agentchat/agents/<id>.md      skills: .agentchat/skills/<name>/SKILL.md
-//   workspace <data>/workspaces/<workspace id>/agents/<id>.md        skills/<name>/SKILL.md
-//   global    ~/.agentchat/agents/<id>.md                            skills/<name>/SKILL.md
+//   project   <bound dir>/.agentchat/agents/<id>.md      skills: .agentchat/skills/<name>/SKILL.md
+//   personal  <data>/users/<userId>/agents/<id>.md               skills/<name>/SKILL.md
+//   global    ~/.agentchat/agents/<id>.md                        skills/<name>/SKILL.md
 //   builtin   apps/server/builtin/agents/<id>.md   roles that ship with AgentChat; read-only,
 //             lowest priority (copy one elsewhere and edit it to change it)
 //
 // Files are read when asked (picker, library, every AI turn); nothing watches them.
+
+export const CAPTAIN_DEF = 'captain';
 
 export interface ModelLookup {
   get(id: string): AgentModel | undefined;
@@ -34,12 +37,12 @@ export const catalogLookup = (catalog: () => Catalog | undefined): ModelLookup =
 });
 
 export const ID_RULE = /^[\p{L}\p{N}_.-]{1,64}$/u;
-const SCOPE_ORDER: DefScope[] = ['project', 'personal', 'workspace', 'global', 'builtin'];
+const SCOPE_ORDER: DefScope[] = ['project', 'personal', 'global', 'builtin'];
 // AGENTCHAT_BUILTIN_DIR: the desktop app's bundled server keeps these elsewhere.
 export const BUILTIN_DIR = process.env.AGENTCHAT_BUILTIN_DIR ?? fileURLToPath(new URL('../../builtin', import.meta.url));
 
 // userId: whose personal roles (scope 'personal').
-export interface Where { scope: DefScope; workspaceId?: string; dir?: string | null; userId?: string }
+export interface Where { scope: DefScope; dir?: string | null; userId?: string }
 
 export class DefinitionLibrary {
   constructor(
@@ -48,15 +51,18 @@ export class DefinitionLibrary {
     private builtinDir = BUILTIN_DIR,
   ) {}
 
-  // Folders that hold definitions for a workspace, highest priority first.
+  // Folders that hold definitions for a set of project dirs, highest priority first.
   // These are the places one can write to; the built-in folder is not among them.
-  // With a user, their personal folder comes right after the project folders.
-  // Until AIs run on people's own computers (M12c) it lives on this machine.
-  locations(ws: Workspace | null, userId?: string): DefLocation[] {
+  locations(projectDirs: string[] = [], userId?: string): DefLocation[] {
     const out: DefLocation[] = [];
-    for (const d of ws?.dirs ?? []) out.push({ scope: 'project', dir: d.path, path: join(d.path, '.agentchat') });
+    const seen = new Set<string>();
+    for (const raw of projectDirs) {
+      const k = process.platform === 'win32' ? resolve(raw).toLowerCase() : resolve(raw);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ scope: 'project', dir: raw, path: join(raw, '.agentchat') });
+    }
     if (userId) out.push({ scope: 'personal', dir: null, path: this.personalDir(userId) });
-    if (ws) out.push({ scope: 'workspace', dir: null, path: join(this.dataDir, 'workspaces', ws.id) });
     out.push({ scope: 'global', dir: null, path: this.globalDir });
     return out;
   }
@@ -66,27 +72,24 @@ export class DefinitionLibrary {
     return join(this.dataDir, 'users', userId);
   }
 
-  rootFor(where: Where, ws: Workspace | null): string {
+  rootFor(where: Where, projectDirs: string[] = []): string {
     if (where.scope === 'builtin') return this.builtinDir;
     if (where.scope === 'personal') {
       if (!where.userId) throw new Error('需要指定用户');
       return this.personalDir(where.userId);
     }
     if (where.scope === 'global') return this.globalDir;
-    if (!ws) throw new Error('需要指定工作区');
-    if (where.scope === 'workspace') return join(this.dataDir, 'workspaces', ws.id);
-    const dir = ws.dirs.find(d => d.path === where.dir) ?? (where.dir ? undefined : ws.dirs[0]);
-    if (!dir) throw new Error('项目目录不在这个工作区里');
-    return join(dir.path, '.agentchat');
+    const match = (a: string, b: string) => (process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b));
+    const dir = where.dir ? projectDirs.find(d => match(d, where.dir!)) : projectDirs[0];
+    if (!dir) throw new Error('指定的项目目录不可用');
+    return join(dir, '.agentchat');
   }
 
-  // Everything visible from a workspace (or only global), with shadowing marked.
-  // `lenientModel`: personal roles run on their owner's computer, whose models
-  // the Hub does not have; their model is checked when the AI joins a group.
-  library(ws: Workspace | null, models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): DefLibrary {
-    const skills = this.skills(ws, userId);
+  // Everything visible from these project dirs (or global + personal + builtin), with shadowing marked.
+  library(projectDirs: string[] = [], models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): DefLibrary {
+    const skills = this.skills(projectDirs, userId);
     const agents: AgentDefInfo[] = [];
-    for (const loc of [...this.locations(ws, userId), { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
+    for (const loc of [...this.locations(projectDirs, userId), { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
       const dir = join(loc.path, 'agents');
       const lenient = !!opts.lenientModel && loc.scope === 'personal';
       for (const f of listFiles(dir, '.md')) {
@@ -100,17 +103,17 @@ export class DefinitionLibrary {
       const twin = live.find(b => b !== a && b.name === a.name);
       if (twin) a.warnings.push(`和 ${twin.id}（${scopeLabel(twin.scope)}）同名，不能进同一个群`);
     }
-    return { agents, skills, locations: this.locations(ws, userId) };
+    return { agents, skills, locations: this.locations(projectDirs, userId) };
   }
 
-  // The definition that wins for an id in this workspace.
-  resolve(id: string, ws: Workspace | null, models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): AgentDefInfo | null {
-    return this.library(ws, models, userId, opts).agents.find(a => a.id === id && !a.shadowedBy) ?? null;
+  // The definition that wins for an id.
+  resolve(id: string, projectDirs: string[] = [], models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): AgentDefInfo | null {
+    return this.library(projectDirs, models, userId, opts).agents.find(a => a.id === id && !a.shadowedBy) ?? null;
   }
 
-  skills(ws: Workspace | null, userId?: string): SkillInfo[] {
+  skills(projectDirs: string[] = [], userId?: string): SkillInfo[] {
     const out: SkillInfo[] = [];
-    for (const loc of this.locations(ws, userId)) {
+    for (const loc of this.locations(projectDirs, userId)) {
       const root = join(loc.path, 'skills');
       for (const name of listDirs(root)) {
         const dir = join(root, name);
@@ -128,59 +131,60 @@ export class DefinitionLibrary {
   }
 
   // The skill folders a definition asks for (winning ones only).
-  skillsFor(def: Pick<AgentDefInfo, 'skills'>, ws: Workspace | null, userId?: string): SkillInfo[] {
-    const all = this.skills(ws, userId).filter(s => !s.shadowedBy && !s.problems.length);
+  skillsFor(def: Pick<AgentDefInfo, 'skills'>, projectDirs: string[] = [], userId?: string): SkillInfo[] {
+    const all = this.skills(projectDirs, userId).filter(s => !s.shadowedBy && !s.problems.length);
     return def.skills.map(n => all.find(s => s.name === n)).filter((s): s is SkillInfo => !!s);
   }
 
   // ---- files ----
 
-  fileFor(where: Where, ws: Workspace | null, id: string): string {
+  fileFor(where: Where, projectDirs: string[], id: string): string {
     if (!ID_RULE.test(id)) throw new Error('文件名只能用字母、数字、中文、- _ .');
-    return join(this.rootFor(where, ws), 'agents', `${id}.md`);
+    return join(this.rootFor(where, projectDirs), 'agents', `${id}.md`);
   }
 
-  read(where: Where, ws: Workspace | null, id: string): string {
-    const f = this.fileFor(where, ws, id);
+  read(where: Where, projectDirs: string[], id: string): string {
+    const f = this.fileFor(where, projectDirs, id);
     if (!existsSync(f)) throw new Error('定义文件不存在');
     return readFileSync(f, 'utf8');
   }
 
-  write(where: Where, ws: Workspace | null, id: string, content: string): string {
+  write(where: Where, projectDirs: string[], id: string, content: string): string {
     readOnly(where);
-    const f = this.fileFor(where, ws, id);
+    const f = this.fileFor(where, projectDirs, id);
     mkdirSync(join(f, '..'), { recursive: true });
     writeFileSync(f, content.replace(/\r\n/g, '\n'));
     return f;
   }
 
-  remove(where: Where, ws: Workspace | null, id: string): void {
+  remove(where: Where, projectDirs: string[], id: string): void {
     readOnly(where);
-    const f = this.fileFor(where, ws, id);
+    const f = this.fileFor(where, projectDirs, id);
     if (!existsSync(f)) throw new Error('定义文件不存在');
     rmSync(f);
   }
 
-  exists(where: Where, ws: Workspace | null, id: string): boolean {
-    return existsSync(this.fileFor(where, ws, id));
+  exists(where: Where, projectDirs: string[], id: string): boolean {
+    return existsSync(this.fileFor(where, projectDirs, id));
   }
 
-  skillDir(where: Where, ws: Workspace | null, name: string): string {
+  skillDir(where: Where, projectDirs: string[], name: string): string {
     if (!ID_RULE.test(name)) throw new Error('技能名只能用字母、数字、中文、- _ .');
-    return join(this.rootFor(where, ws), 'skills', name);
+    return join(this.rootFor(where, projectDirs), 'skills', name);
   }
 
-  copySkill(fromDir: string, where: Where, ws: Workspace | null, name: string): string {
+  copySkill(fromDir: string, where: Where, projectDirs: string[], name: string): string {
     readOnly(where);
-    const to = this.skillDir(where, ws, name);
+    const to = this.skillDir(where, projectDirs, name);
+    if (samePath(fromDir, to)) return to;
     mkdirSync(join(to, '..'), { recursive: true });
     cpSync(fromDir, to, { recursive: true, force: true });
     return to;
   }
 
-  writeSkillFiles(where: Where, ws: Workspace | null, name: string, files: { path: string; data: Uint8Array }[]): string {
+  writeSkillFiles(where: Where, projectDirs: string[], name: string, files: { path: string; data: Uint8Array }[]): string {
     readOnly(where);
-    const root = this.skillDir(where, ws, name);
+    const root = this.skillDir(where, projectDirs, name);
     for (const f of files) {
       const rel = f.path.replace(/\\/g, '/').split('/').filter(p => p && p !== '.' && p !== '..');
       if (!rel.length) continue;
@@ -193,7 +197,7 @@ export class DefinitionLibrary {
 }
 
 function readOnly(where: Where): void {
-  if (where.scope === 'builtin') throw new Error('内置角色不能修改；复制到项目、个人、工作区或全局后再改，同名文件会替代内置的');
+  if (where.scope === 'builtin') throw new Error('内置角色不能修改；复制到项目、个人或全局后再改，同名文件会替代内置的');
 }
 
 // ---- parsing ----

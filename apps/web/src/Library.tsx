@@ -6,19 +6,17 @@ import { Avatar } from './parts.tsx';
 import { AvatarPicker } from './avatars.tsx';
 import { Modal, useSubmit } from './Modals.tsx';
 
-// The AI member library (creator): definition files in the project, workspace
-// and global folders, their skills, and importing / exporting them. Built-in
-// roles ship with AgentChat: they can be copied and exported, not edited.
+// The AI member library: definition files in project (.agentchat/), personal,
+// global folders, plus built-in roles (captain, server, client, planner, qa, reviewer).
+// Built-in roles can be copied and exported, not directly edited.
 
-type Where = { scope: DefScope; workspaceId?: string; dir?: string | null };
+type Where = { scope: DefScope; dir?: string | null };
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 const locLabel = (l: DefLocation) => (l.scope === 'project' ? `项目 · ${baseName(l.dir ?? '')}` : SCOPE_LABEL[l.scope]);
-// workspaceId goes along even for global files: the server answers with this workspace's library.
-const whereOf = (l: DefLocation, workspaceId?: string): Where => ({ scope: l.scope, workspaceId, ...(l.scope === 'project' ? { dir: l.dir } : {}) });
-const whereOfDef = (d: AgentDefInfo, workspaceId?: string): Where => ({ scope: d.scope, workspaceId, ...(d.scope === 'project' ? { dir: d.dir } : {}) });
-// Without a workspace (a member, or the collaboration space) the server answers with personal, global and built-in roles.
-const wsq = (workspaceId?: string) => (workspaceId ? `workspaceId=${encodeURIComponent(workspaceId)}` : "");
-const qs = (w: Where & { id?: string }) => new URLSearchParams(Object.entries(w).filter(([, v]) => v != null) as [string, string][]).toString();
+const whereOf = (l: DefLocation): Where => ({ scope: l.scope, ...(l.scope === 'project' ? { dir: l.dir } : {}) });
+const whereOfDef = (d: AgentDefInfo): Where => ({ scope: d.scope, ...(d.scope === 'project' ? { dir: d.dir } : {}) });
+const groupQ = (groupId?: string) => (groupId ? `groupId=${encodeURIComponent(groupId)}` : '');
+const qs = (w: Where & { id?: string; groupId?: string }) => new URLSearchParams(Object.entries(w).filter(([, v]) => v != null && v !== '') as [string, string][]).toString();
 
 const TEMPLATES: { key: string; id: string; fields: AgentDefFields; instructions: string }[] = [
   {
@@ -56,22 +54,22 @@ export async function toBase64(f: File): Promise<string> {
 
 type EditTarget = { where: Where; id: string; isNew: boolean; fields?: AgentDefFields; instructions?: string };
 
-export function LibraryModal({ workspaceId, onClose }: { workspaceId?: string; onClose: () => void }) {
+export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: () => void }) {
   const [lib, setLib] = useState<DefLibrary | null>(null);
   const [edit, setEdit] = useState<EditTarget | null>(null);
   const [panel, setPanel] = useState<null | 'new' | 'import' | 'claude'>(null);
   const [error, setError] = useState('');
-  const load = async () => setLib(await api<DefLibrary>('GET', `/api/defs?${wsq(workspaceId)}`));
-  useEffect(() => { void load(); void actions.loadCatalog(); }, [workspaceId]);
+  const load = async () => setLib(await api<DefLibrary>('GET', `/api/defs?${groupQ(groupId)}`));
+  useEffect(() => { void load(); void actions.loadCatalog(); }, [groupId]);
   const act = async (fn: () => Promise<void>) => { setError(''); try { await fn(); } catch (e) { setError((e as Error).message); } };
 
   const remove = (d: AgentDefInfo) => act(async () => {
     if (!confirm(`删除 ${d.name}（${SCOPE_LABEL[d.scope]}：${d.file}）？已经在群里的这个成员会继续用上次读到的设置。`)) return;
-    setLib(await api<DefLibrary>('DELETE', `/api/defs/file?${qs({ ...whereOfDef(d, workspaceId), id: d.id })}`));
+    setLib(await api<DefLibrary>('DELETE', `/api/defs/file?${qs({ ...whereOfDef(d), id: d.id, groupId })}`));
   });
   const copy = (d: AgentDefInfo, to: DefLocation) => act(async () => {
     const withSkills = d.skills.length > 0 && confirm(`连同它用到的技能（${d.skills.join('、')}）一起复制？`);
-    const body = { from: { ...whereOfDef(d, workspaceId), id: d.id }, to: whereOf(to, workspaceId), withSkills };
+    const body = { from: { ...whereOfDef(d), id: d.id }, to: whereOf(to), groupId, withSkills };
     try {
       setLib(await api<DefLibrary>('POST', '/api/defs/copy', body));
     } catch (e) {
@@ -80,7 +78,7 @@ export function LibraryModal({ workspaceId, onClose }: { workspaceId?: string; o
     }
   });
 
-  if (edit) return <DefEditor workspaceId={workspaceId} lib={lib} target={edit} onClose={() => setEdit(null)} onSaved={l => { setLib(l); setEdit(null); }} />;
+  if (edit) return <DefEditor groupId={groupId} lib={lib} target={edit} onClose={() => setEdit(null)} onSaved={l => { setLib(l); setEdit(null); }} />;
 
   const groups = (lib?.locations ?? []).map(l => ({ loc: l, defs: (lib?.agents ?? []).filter(a => a.scope === l.scope && (l.scope !== 'project' || a.dir === l.dir)) }));
   const builtins = (lib?.agents ?? []).filter(a => a.scope === 'builtin');
@@ -97,27 +95,27 @@ export function LibraryModal({ workspaceId, onClose }: { workspaceId?: string; o
         {d.warnings.map(w => <div key={w} className="c-warn small">⚠ {w}</div>)}
       </div>
       <div className="def-act">
-        {loc && <button className="btn ghost sm" onClick={() => setEdit({ where: whereOfDef(d, workspaceId), id: d.id, isNew: false })}>编辑</button>}
+        {loc && <button className="btn ghost sm" onClick={() => setEdit({ where: whereOfDef(d), id: d.id, isNew: false })}>编辑</button>}
         <select className="btn ghost sm" value="" onChange={e => { const l = lib!.locations[Number(e.target.value)]; if (l) void copy(d, l); }}>
           <option value="">{loc ? '复制到…' : '复制到…（再修改）'}</option>
           {lib!.locations.map((l, i) => (l.path === loc?.path ? null : <option key={l.path} value={i}>{locLabel(l)}</option>))}
         </select>
-        <a className="btn ghost sm" href={`/api/defs/export?${wsq(workspaceId)}&scope=${d.scope}&ids=${encodeURIComponent(d.id)}`} download>导出</a>
+        <a className="btn ghost sm" href={`/api/defs/export?${groupQ(groupId)}&scope=${d.scope}&ids=${encodeURIComponent(d.id)}`} download>导出</a>
         {loc && <button className="btn ghost sm danger" onClick={() => remove(d)}>删除</button>}
       </div>
     </div>
   );
   return (
-    <Modal title="AI 成员库" sub="每个 AI 成员是一个 Markdown 定义文件：名字、说明、模型、effort、指令和技能。同一个文件名在多处出现时，项目 > 工作区 > 全局 > 内置。" onClose={onClose} wide>
+    <Modal title="AI 成员库" sub="每个 AI 成员是一个 Markdown 定义文件：名字、说明、模型、effort、指令和技能。优先级：项目（.agentchat/）> 个人 > 全局 > 内置。" onClose={onClose} wide>
       <div className="lib-bar">
         <button className="btn primary sm" onClick={() => setPanel(panel === 'new' ? null : 'new')}>＋ 新建</button>
         <button className="btn ghost sm" onClick={() => setPanel(panel === 'import' ? null : 'import')}>导入</button>
         <button className="btn ghost sm" onClick={() => setPanel(panel === 'claude' ? null : 'claude')}>从 Claude Code 导入</button>
-        <a className="btn ghost sm" href={`/api/defs/export?${wsq(workspaceId)}`} download>导出全部</a>
+        <a className="btn ghost sm" href={`/api/defs/export?${groupQ(groupId)}`} download>导出全部</a>
       </div>
-      {panel === 'new' && lib && <NewPanel lib={lib} workspaceId={workspaceId} onPick={t => { setPanel(null); setEdit(t); }} />}
-      {panel === 'import' && lib && <ImportPanel lib={lib} workspaceId={workspaceId} onDone={l => { setLib(l); setPanel(null); }} />}
-      {panel === 'claude' && lib && <ClaudePanel lib={lib} workspaceId={workspaceId} onDone={l => { setLib(l); setPanel(null); }} />}
+      {panel === 'new' && lib && <NewPanel lib={lib} onPick={t => { setPanel(null); setEdit(t); }} />}
+      {panel === 'import' && lib && <ImportPanel lib={lib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
+      {panel === 'claude' && lib && <ClaudePanel lib={lib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
       {error && <div className="error">{error}</div>}
       {!lib ? <div className="muted small">读取中…</div> : groups.map(({ loc, defs }) => (
         <section key={loc.path} className="lib-sec">
@@ -159,10 +157,10 @@ function LocationSelect({ lib, value, onChange }: { lib: DefLibrary; value: numb
   );
 }
 
-function NewPanel({ lib, workspaceId, onPick }: { lib: DefLibrary; workspaceId?: string; onPick: (t: EditTarget) => void }) {
+function NewPanel({ lib, onPick }: { lib: DefLibrary; onPick: (t: EditTarget) => void }) {
   const catalog = useStore(s => s.catalog);
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
-  const where = whereOf(lib.locations[loc]!, workspaceId);
+  const where = whereOf(lib.locations[loc]!);
   const defaultModel = catalog.models.find(m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false)?.id ?? 'claude-sonnet-5.5';
   const blank: AgentDefFields = { name: '', description: '', models: [defaultModel], effort: '', skills: [], access: 'write', avatar: '' };
   return (
@@ -176,14 +174,14 @@ function NewPanel({ lib, workspaceId, onPick }: { lib: DefLibrary; workspaceId?:
   );
 }
 
-function ImportPanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceId?: string; onDone: (l: DefLibrary) => void }) {
+function ImportPanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: string; onDone: (l: DefLibrary) => void }) {
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
   const [files, setFiles] = useState<{ name: string; data: string }[]>([]);
   const [paste, setPaste] = useState('');
   const [plan, setPlan] = useState<{ kind: string; id: string; action: string; notes: string[] }[] | null>(null);
   const [overwrite, setOverwrite] = useState(false);
   const all = () => [...files, ...(paste.trim() ? [{ name: `${(paste.match(/^name:\s*(.+)$/m)?.[1] ?? 'pasted').trim()}.md`, data: btoa(unescape(encodeURIComponent(paste))) }] : [])];
-  const body = (dryRun: boolean) => ({ to: whereOf(lib.locations[loc]!, workspaceId), files: all(), overwrite, dryRun });
+  const body = (dryRun: boolean) => ({ to: whereOf(lib.locations[loc]!), groupId, files: all(), overwrite, dryRun });
   const preview = useSubmit(async () => setPlan((await api<{ items: NonNullable<typeof plan> }>('POST', '/api/defs/import', body(true))).items));
   const go = useSubmit(async () => onDone((await api<{ library: DefLibrary }>('POST', '/api/defs/import', body(false))).library));
   return (
@@ -209,14 +207,14 @@ function ImportPanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceI
   );
 }
 
-function ClaudePanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceId?: string; onDone: (l: DefLibrary) => void }) {
+function ClaudePanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: string; onDone: (l: DefLibrary) => void }) {
   const [list, setList] = useState<{ source: string; id: string; content: string; notes: string[]; def: AgentDefInfo }[] | null>(null);
   const [sel, setSel] = useState<string[]>([]);
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
-  useEffect(() => { api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?${wsq(workspaceId)}`).then(r => setList(r.candidates)).catch(() => setList([])); }, []);
+  useEffect(() => { api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?${groupQ(groupId)}`).then(r => setList(r.candidates)).catch(() => setList([])); }, [groupId]);
   const go = useSubmit(async () => {
     const files = (list ?? []).filter(c => sel.includes(c.source)).map(c => ({ name: `${c.id}.md`, data: btoa(unescape(encodeURIComponent(c.content))) }));
-    onDone((await api<{ library: DefLibrary }>('POST', '/api/defs/import', { to: whereOf(lib.locations[loc]!, workspaceId), files })).library);
+    onDone((await api<{ library: DefLibrary }>('POST', '/api/defs/import', { to: whereOf(lib.locations[loc]!), groupId, files })).library);
   });
   return (
     <div className="lib-panel">
@@ -238,8 +236,8 @@ function ClaudePanel({ lib, workspaceId, onDone }: { lib: DefLibrary; workspaceI
   );
 }
 
-function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
-  workspaceId?: string; lib: DefLibrary | null; target: EditTarget; onClose: () => void; onSaved: (l: DefLibrary) => void;
+function DefEditor({ groupId, lib, target, onClose, onSaved }: {
+  groupId?: string; lib: DefLibrary | null; target: EditTarget; onClose: () => void; onSaved: (l: DefLibrary) => void;
 }) {
   const catalog = useStore(s => s.catalog);
   const isPersonal = target.where.scope === 'personal';
@@ -279,20 +277,20 @@ function DefEditor({ workspaceId, lib, target, onClose, onSaved }: {
   const fallback = f.models[1] ?? '';
   // Skills may have been added on disk since the library was opened.
   const [fresh, setFresh] = useState<DefLibrary | null>(lib);
-  useEffect(() => { api<DefLibrary>('GET', `/api/defs?${wsq(workspaceId)}`).then(setFresh).catch(() => {}); }, []);
+  useEffect(() => { api<DefLibrary>('GET', `/api/defs?${groupQ(groupId)}`).then(setFresh).catch(() => {}); }, [groupId]);
   const skillNames = useMemo(() => [...new Set((fresh?.skills ?? []).filter(s => !s.shadowedBy && !s.problems.length).map(s => s.name))], [fresh]);
 
   const save = useSubmit(async () => {
     if (!id.trim()) throw new Error('请填写文件名');
     const body = raw !== null
-      ? { where: target.where, id: id.trim(), create: target.isNew, content: raw }
-      : { where: target.where, id: id.trim(), create: target.isNew, fields: { ...f, models: f.models.filter(Boolean) }, instructions };
+      ? { where: target.where, groupId, id: id.trim(), create: target.isNew, content: raw }
+      : { where: target.where, groupId, id: id.trim(), create: target.isNew, fields: { ...f, models: f.models.filter(Boolean) }, instructions };
     onSaved(await api<DefLibrary>('PUT', '/api/defs/file', body));
   });
   const showRaw = async () => {
     if (raw !== null) { setRaw(null); return; }
     if (target.isNew) { setRaw(`---\nname: ${f.name}\ndescription: ${f.description}\nmodel: ${f.models[0] ?? ''}\n${f.effort ? `effort: ${f.effort}\n` : ''}---\n\n${instructions}\n`); return; }
-    setRaw((await api<{ content: string }>('GET', `/api/defs/file?${qs({ ...target.where, id: target.id })}`)).content);
+    setRaw((await api<{ content: string }>('GET', `/api/defs/file?${qs({ ...target.where, id: target.id, groupId })}`)).content);
   };
   const loc = lib?.locations.find(l => l.scope === target.where.scope && (l.scope !== 'project' || l.dir === target.where.dir));
 

@@ -119,9 +119,8 @@ test('a member whose runtime is not available here says so once, and nothing run
   try {
     const c = srv.client();
     await c.req('POST', '/api/setup', { name: 'alice', password: 'password123' });
-    const ws = (await c.req('POST', '/api/workspaces', { name: 'w', dirs: [srv.plain] })).data.workspace.id;
-    const gid = (await c.req('POST', '/api/groups', { workspaceId: ws, name: 'g' })).data.group.id;
-    await c.req('POST', `/api/groups/${gid}/members`, { agents: [{ id: 'claude-opus-5.5' }, { id: 'api-test' }] });
+    const gid = (await c.req('POST', '/api/groups', { name: 'g' })).data.group.id;
+    await c.req('POST', `/api/groups/${gid}/members`, { agents: [{ id: 'claude-opus-5.5', dirs: [srv.plain] }, { id: 'api-test', dirs: [srv.plain] }] });
     await c.req('POST', `/api/groups/${gid}/messages`, { body: '@api-test 你好' });
     await c.req('POST', `/api/groups/${gid}/messages`, { body: '@api-test 在吗' });
     const deadline = Date.now() + 3000;

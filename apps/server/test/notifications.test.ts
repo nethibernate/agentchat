@@ -41,7 +41,7 @@ test('an AI @-mentioning a person notifies that person, live and in the list', a
 });
 
 test('a person @-mentioning another person notifies only the one mentioned', async () => {
-  const g = (await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'people' })).data.group;
+  const g = (await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: 'people' })).data.group;
   await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] });
   await h.say(g.id, '@bob 看一下需求');
   const b = await notes(bob);

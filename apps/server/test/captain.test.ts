@@ -17,7 +17,7 @@ beforeEach(() => {
   rmSync(join(h.srv.dir, 'global-defs'), { recursive: true, force: true });
 });
 
-const lib = async () => (await h.owner.req('GET', `/api/defs?workspaceId=${h.wsId}`)).data;
+const lib = async () => (await h.owner.req('GET', '/api/defs')).data;
 const sysBodies = async (gid: string) => (await h.messages(gid)).filter(m => m.kind === 'system').map(m => m.body as string);
 const CAPTAIN = '你是 AgentChat 群聊里的 AI 成员 Captain。';
 
@@ -50,26 +50,26 @@ test('the captain ships built in: usable, read-only, cannot be edited, can be co
 
 test('a new group can start with the captain as its owner; an unknown role creates nothing', async () => {
   const before = (await h.owner.req('GET', '/api/groups')).data.groups.length;
-  assert.equal((await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'x', owner: { def: 'nope' } })).status, 400);
+  assert.equal((await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: 'x', owner: { def: 'nope' } })).status, 400);
   assert.equal((await h.owner.req('GET', '/api/groups')).data.groups.length, before);
 
-  const r = await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: '订单导出', owner: { def: 'captain' } });
+  const r = await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: '订单导出', owner: { def: 'captain' } });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   const g = r.data.group;
   const captain = g.members.find((m: any) => m.name === 'Captain');
   assert.equal(g.ownerId, captain.id);
   assert.equal(captain.def.scope, 'builtin');
   assert.equal(captain.def.access, 'read');
-  assert.ok((await sysBodies(g.id)).includes('Captain 成为群主，负责统筹本群需求'));
+  assert.ok((await sysBodies(g.id)).some(b => b.includes('将 Captain 设为群主')));
 
   // Without an owner the group starts with only its creator, as before.
-  const plain = (await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: '空群' })).data.group;
+  const plain = (await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: '空群' })).data.group;
   assert.equal(plain.ownerId, null);
   assert.equal(plain.members.length, 1);
 });
 
 test('the captain gets its instructions, delegates, and writes duties that every roster shows', async () => {
-  const g = (await h.owner.req('POST', '/api/groups', { workspaceId: h.wsId, name: 'g', owner: { def: 'captain' } })).data.group;
+  const g = (await h.owner.req('POST', '/api/groups', { folderId: h.folderId, name: 'g', owner: { def: 'captain' } })).data.group;
   await h.owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-sonnet-5.5' }] });
   const results: { ok: boolean; text: string }[] = [];
   script = async function* (req) {

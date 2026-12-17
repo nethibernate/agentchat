@@ -114,8 +114,8 @@ test('planner → protocol agreed and confirmed → both sides build on their ow
   const { bob, carol } = people;
   const alice = h.owner;
 
-  // ---- set up: the planner opens the group with the requirement and a Captain ----
-  const created = await alice.req('POST', '/api/groups', { name: '登录', featureBranch: 'feature/login', requirement: REQUIREMENT, owner: { def: 'captain' } });
+  // ---- set up: the planner opens the group with the requirement, collabFlow and a Captain ----
+  const created = await alice.req('POST', '/api/groups', { name: '登录', collabFlow: true, starterDocs: true, featureBranch: 'feature/login', requirement: REQUIREMENT, owner: { def: 'captain' } });
   assert.equal(created.status, 200, JSON.stringify(created.data));
   const gid = created.data.group.id as string;
   const cap = created.data.group.members.find((m: any) => m.name === 'Captain');
@@ -125,7 +125,7 @@ test('planner → protocol agreed and confirmed → both sides build on their ow
     const c = computers[p.name]!;
     const a = await p.client.req('POST', '/api/my-agents', { name, defId: 'dev', dirs: [c.repo], nodeId: c.nodeId });
     assert.equal(a.status, 200, JSON.stringify(a.data));
-    const r = await p.client.req('POST', `/api/groups/${gid}/my-agents`, { agentId: a.data.agent.id });
+    const r = await p.client.req('POST', `/api/groups/${gid}/my-agents`, { agentId: a.data.agent.id, dirs: [{ path: c.repo, mode: 'branch' }] });
     assert.equal(r.status, 200, JSON.stringify(r.data));
     assert.deepEqual(r.data.dirs.map((d: any) => [d.mode, d.branch]), [['branch', 'feature/login']]);
   }

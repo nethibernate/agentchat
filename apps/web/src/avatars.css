@@ -62,6 +62,7 @@
 /* The editor's 头像 field: the label on top, then the face as a button. */
 .av-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ac-ink-2); min-width: 0; }
 .av-change { display: inline-flex; align-items: center; gap: 6px; padding: 2px 6px 2px 2px; border: 1px solid var(--ac-line); border-radius: 10px; background: var(--ac-sunk); color: var(--ac-ink-2); font: inherit; font-size: 12px; cursor: pointer; align-self: flex-start; }
+.av-change .avatar::after { display: none; }
 .av-change:hover { border-color: var(--ac-accent); color: var(--ac-ink); }
 /* Inside the editor form, labels are columns; the text chip stays on one line. */
 .def-form .av-chip.text { flex-direction: row; align-items: center; color: var(--ac-ink-2); }

@@ -55,7 +55,7 @@ export class LocalHost implements AgentHost {
     // Skills: Claude Code and Codex load them natively from a generated folder;
     // other runtimes get a list in the prompt and read SKILL.md themselves.
     const skillRoot = skills.length && (kind === 'claude-code' || kind === 'codex') ? this.skillRoot(skills) : undefined;
-    dirs.readRoots = [...skills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
+    dirs.readRoots = [...dirs.refRoots, ...skills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
     if (req.docs?.length || !dirs.cwds.length) {
       const m = this.mirrorDocs(group.id, req.docs ?? []);
       dirs.readRoots.push(m.dir);
@@ -86,7 +86,7 @@ export class LocalHost implements AgentHost {
         const editsAllowed = dirs.editsAllowed && tier !== 'readonly';
         // ACP agents reach the group tools over MCP at a per-turn URL.
         if (kind === 'acp') toolsReg = mcp?.register(spec.tools);
-        const fullAccess = editsAllowed && tier === 'bypass' && !restrictOutside;
+        const fullAccess = editsAllowed && tier === 'bypass' && !restrictOutside && dirs.refRoots.length === 0;
         yield* adapter.run({
           runtime: req.runtime,
           model: spec.model,
@@ -121,13 +121,12 @@ export class LocalHost implements AgentHost {
   // redirects, dir locks), then the group's tier and rules. Every decision
   // except routine workspace reads is written to the audit log.
   private async permit(turn: PrepareRequest, dirs: TurnDirs, req0: ApprovalRequest): Promise<PermitResult> {
-    const { group, me, workspace, permits } = turn;
-    const groupId = group.id, memberId = me.id;
+    const { me, permits } = turn;
+    const memberId = me.id;
     const { tier, rules } = await permits.policy();
-    const roots = [...(workspace?.dirs.map(d => d.path) ?? []), ...turn.dirs.map(d => d.path),
-      ...this.store.listWorktrees(groupId).map(w => w.path), ...(dirs.readRoots ?? [])];
+    const roots = [...turn.dirs.map(d => d.path), ...dirs.trees.map(w => w.path), ...(dirs.readRoots ?? [])];
     // Claude Code reports a "blocked path" for file commands even inside the
-    // working dirs; only a path outside every workspace dir is really outside.
+    // working dirs; only a path outside every bound dir is really outside.
     // For file tools with a relative path (e.g. "../../.env"), resolve it
     // against this turn's cwd for policy checks without mutating req0.input.
     let req = req0.blockedPath && insideAny(req0.blockedPath, roots) ? { ...req0, blockedPath: undefined } : req0;
@@ -139,9 +138,9 @@ export class LocalHost implements AgentHost {
         req = { ...req, input: { ...req.input, [keyName]: resolve(baseCwd, raw) } };
       }
     }
-    const detail = req.blockedPath ? `${summarizeTool(req.tool, req.input)}（工作区外：${req.blockedPath}）` : summarizeTool(req.tool, req.input);
+    const detail = req.blockedPath ? `${summarizeTool(req.tool, req.input)}（工作目录外：${req.blockedPath}）` : summarizeTool(req.tool, req.input);
     const canEdit = dirs.editsAllowed && tier !== 'readonly';
-    const auto = this.workspaces.autoDecide(groupId, workspace, dirs, req, canEdit);
+    const auto = this.workspaces.autoDecide(dirs, req, canEdit);
     if (auto) {
       if (!auto.allow) await permits.audit({ memberId, tool: req.tool, detail, level: 'workspace', reason: auto.message ?? '', decision: 'auto-deny', decidedBy: null });
       return auto;
@@ -162,7 +161,7 @@ export class LocalHost implements AgentHost {
   compact(spec: CompactSpec): Promise<CompactResult> {
     const adapter = this.adapter(spec.runtime);
     if (!adapter?.compact) return Promise.resolve({ ok: false, message: '这个运行方式不支持手动压缩' });
-    const cwd = spec.cwd || spec.workspace?.dirs[0]?.path || process.cwd();
+    const cwd = spec.cwd || process.cwd();
     return adapter.compact({ runtime: spec.runtime, model: spec.model, sessionId: spec.sessionId, cwd, signal: spec.signal });
   }
 

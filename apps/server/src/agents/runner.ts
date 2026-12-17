@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type Group, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type Workspace, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -13,7 +13,7 @@ import type { GroupToolServer } from './mcp-http.ts';
 import type { AgentHost, BranchQuery, DiffQuery, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
 import { samePath } from '../git/worktree.ts';
 import { LocalHost } from './local-host.ts';
-import { catalogLookup, ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
+import { CAPTAIN_DEF, catalogLookup, ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
 import { describeModel } from './model-meta.ts';
 import type { Triage } from './triage.ts';
 import { ListenScheduler } from './listen.ts';
@@ -149,20 +149,12 @@ export class AgentRunner {
   // Read the member's definition again and apply it. Returns null for members
   // added as bare models. A missing or broken file keeps the last snapshot
   // (and says so once); switching to another runtime starts a new session.
-  // Where a member's definition files are looked up. A collaboration group has
-  // no workspace: its folders are the AI's own, and definitions it keeps for
-  // itself live under a folder of its own.
-  private defWorkspace(group: Group, me: Member): Workspace | null {
-    if (group.workspaceId) return this.store.getWorkspace(group.workspaceId);
-    const plan = this.store.memberDirs(me.id);
-    if (!plan.length) return null;
-    return {
-      id: `agent-${me.myAgentId ?? me.id}`, name: group.name, createdAt: 0,
-      dirs: plan.map(d => ({ path: d.path, isGitRepo: d.isGitRepo })),
-    };
+  // Directories where a member's project-level definition and skill files are looked up.
+  private defDirs(me: Member): string[] {
+    return this.store.memberDirs(me.id).map(d => d.path);
   }
 
-  private refreshDefinition(memberId: string, workspace: Workspace | null): { snapshot: DefSnapshot; skills: SkillInfo[]; instructionsChanged: boolean } | null {
+  private refreshDefinition(memberId: string, projectDirs: string[]): { snapshot: DefSnapshot; skills: SkillInfo[]; instructionsChanged: boolean } | null {
     const agent = this.store.getAgent(memberId);
     if (!agent.defId || !agent.snapshot) return null;
     const prev = agent.snapshot;
@@ -174,9 +166,9 @@ export class AgentRunner {
     // An AI on someone's computer is judged by what that computer can run, not by the Hub's list.
     const nodeId = this.store.nodeOfMember(memberId);
     const nodeCatalog = nodeId ? this.nodeModels(nodeId) : undefined;
-    if (nodeId && !nodeCatalog) return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, workspace, userId) : [], instructionsChanged: false };
+    if (nodeId && !nodeCatalog) return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, projectDirs, userId) : [], instructionsChanged: false };
     const lookup = nodeCatalog ? catalogLookup(() => nodeCatalog) : lib?.models;
-    const info = lib && lookup ? lib.library.resolve(agent.defId, workspace, lookup, userId) ?? null : null;
+    const info = lib && lookup ? lib.library.resolve(agent.defId, projectDirs, lookup, userId) ?? null : null;
     const model = info?.model ? lookup!.get(info.model) : undefined;
     if (!lib || !info || info.problems.length || !model) {
       const why = !info ? '定义文件找不到了' : `定义文件有问题：${info.problems.join('；')}`;
@@ -184,7 +176,7 @@ export class AgentRunner {
         this.defNoticed.set(memberId, why);
         this.post(agent.groupId, `⚠ ${agent.name} 的${why}，继续使用上次读到的设置（${prev.model}）。`);
       }
-      return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, workspace, userId) : [], instructionsChanged: false };
+      return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, projectDirs, userId) : [], instructionsChanged: false };
     }
     this.defNoticed.delete(memberId);
     const snapshot: DefSnapshot = {
@@ -192,6 +184,10 @@ export class AgentRunner {
       instructions: info.instructions, skills: info.skills, model: model.id, effort: info.effort,
       ...(info.scope === 'personal' && userId ? { userId } : {}),
       ...(prev.addedBy ? { addedBy: prev.addedBy } : {}),
+      ...(prev.sourceMyAgentId ? { sourceMyAgentId: prev.sourceMyAgentId } : {}),
+      ...(prev.ceiling !== undefined ? { ceiling: prev.ceiling } : {}),
+      ...(prev.shareDiff !== undefined ? { shareDiff: prev.shareDiff } : {}),
+      ...(prev.groupBudgetUsd !== undefined ? { groupBudgetUsd: prev.groupBudgetUsd } : {}),
     };
     if (model.runtime !== agent.runtime && agent.sessionId) {
       // Another program now runs this member: its old conversation cannot be
@@ -201,7 +197,7 @@ export class AgentRunner {
       this.post(agent.groupId, `ℹ ${agent.name} 改用 ${model.id}（${model.client}），开始新的会话。`);
     }
     this.store.updateAgentDef(memberId, snapshot, model, info.effort);
-    return { snapshot, skills: lib.library.skillsFor(info, workspace, userId), instructionsChanged: prev.instructions !== info.instructions };
+    return { snapshot, skills: lib.library.skillsFor(info, projectDirs, userId), instructionsChanged: prev.instructions !== info.instructions };
   }
 
   close(): void {
@@ -238,14 +234,18 @@ export class AgentRunner {
       for (const m of members) this.capNoticed.delete(m.id);
       this.cancelUnclaimed(gid);
       const owner = this.store.owner(gid);
+      const allHumans = members.filter(m => m.kind === 'human');
+      const allAgents = members.filter(m => m.kind === 'agent');
       // With two or more people, a message that @s nobody may be meant for the
       // other people: the owner listens in (or stays out, if switched off).
-      if (!msg.mentions.length && owner && members.filter(m => m.kind === 'human').length >= 2) {
+      if (!msg.mentions.length && owner && allHumans.length >= 2) {
         if (this.store.getGroup(gid, '').listen) this.listen.schedule(gid, msg.id);
         if (changed) this.hub.groupChanged(gid);
         return;
       }
-      const targets = agents.length ? agents : msg.mentions.length ? [] : owner ? [owner] : [];
+      // Sole-AI auto-response: no owner, only 1 AI, and at most 1 human → un-@ goes straight to it.
+      const sole = !owner && allAgents.length === 1 && allHumans.length <= 1 ? allAgents[0]! : null;
+      const targets = agents.length ? agents : msg.mentions.length ? [] : owner ? [owner] : sole ? [sole] : [];
       // The owner reads everything new on its turn, listened-in messages included.
       if (owner && targets.some(t => t.id === owner.id)) this.listen.cancel(gid);
       // A person asking an AI whose account was out of usage: try again now.
@@ -346,16 +346,26 @@ export class AgentRunner {
   // A shared document got a new revision. A notice goes in the chat. When people
   // had confirmed an earlier revision, the AIs that read an older one are @-ed
   // and woken, so nobody keeps building on the old protocol.
-  // For a collaboration group's owner: whose AI each member is, the computer it
-  // runs on, and the folders (and branches) it works in.
+  // For the owner: whose AI each member is, which computer it runs on, and the
+  // folders (with write mode or read-only reference) it works in.
   private whereMembers(members: Member[]): Map<string, string> {
     const out = new Map<string, string>();
+    const modeLabel = (d: MemberDirPlan) => d.access === 'read' ? '只读参考'
+      : d.mode === 'branch' && d.branch ? `分支 ${d.branch}`
+      : d.mode === 'worktree' ? 'worktree'
+      : '直接';
     for (const m of members) {
-      if (m.kind !== 'agent' || !m.myAgentId) continue;
-      const owner = members.find(x => x.kind === 'human' && x.userId === m.agentOwnerId)?.name ?? '不在群里的人';
-      const computer = m.node ? `${m.node.name}${m.node.online ? '' : '，离线'}` : '服务器这台电脑';
-      const dirs = this.store.memberDirs(m.id).map(d => `${d.path}${d.mode === 'branch' && d.branch ? `（分支 ${d.branch}）` : ''}`);
-      out.set(m.id, `${owner} 的 AI · 在 ${computer} · ${dirs.length ? '目录 ' + dirs.join('、') : '没有指定目录'}`);
+      if (m.kind !== 'agent') continue;
+      const dirs = this.store.memberDirs(m.id);
+      const parts: string[] = [];
+      if (m.agentOwnerId) {
+        const who = members.find(x => x.kind === 'human' && x.userId === m.agentOwnerId)?.name ?? '不在群里的人';
+        parts.push(`${who} 的 AI`);
+      }
+      if (m.node) parts.push(`在 ${m.node.name}${m.node.online ? '' : '，离线'}`);
+      if (dirs.length) parts.push('目录 ' + dirs.map(d => `${d.path}（${modeLabel(d)}）`).join('、'));
+      else parts.push('未绑目录');
+      out.set(m.id, parts.join(' · '));
     }
     return out;
   }
@@ -577,15 +587,17 @@ export class AgentRunner {
   }
 
   // The tier a member works at: the group's, but never looser than the
-  // ceiling the owner of a personal AI gave it (readonly < default < full < bypass).
-  // Hub-hosted def roles without myAgentId brought in by a non-owner are clamped
-  // to 'readonly' so they coordinate via group tools without running shell/file writes on the Hub.
+  // ceiling the owner of a personal AI (or spawning personal-AI owner) gave it.
+  // Any AI running directly on the Hub (not a remote node) that belongs to a
+  // non-owner user is clamped to 'readonly' as defense-in-depth.
   tierFor(groupId: string, memberId: string, groupTier = this.store.permission(groupId)): PermissionTier {
     const agent = this.store.getAgent(memberId);
-    const ceiling = agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.ceiling : undefined;
+    const maId = agent.myAgentId ?? agent.snapshot?.sourceMyAgentId;
+    const myAgent = maId ? this.store.myAgentOf(maId) : null;
+    const ceiling = myAgent?.ceiling ?? agent.snapshot?.ceiling;
     let tier = ceiling && TIER_ORDER.indexOf(ceiling) < TIER_ORDER.indexOf(groupTier) ? ceiling : groupTier;
-    if (!agent.myAgentId && !this.store.nodeOfMember(memberId)) {
-      const addedBy = agent.snapshot?.addedBy ?? (this.store.owner(groupId)?.id === memberId ? this.store.ownerBy(groupId) : null);
+    if (!this.store.nodeOfMember(memberId)) {
+      const addedBy = myAgent?.userId ?? agent.agentOwnerId ?? agent.snapshot?.addedBy ?? (this.store.owner(groupId)?.id === memberId ? this.store.ownerBy(groupId) : null);
       if (addedBy && !this.store.isOwnerUser(addedBy)) tier = 'readonly';
     }
     return tier;
@@ -625,10 +637,9 @@ export class AgentRunner {
     if (!agent.sessionId) throw new HttpError(400, `${agent.name} 还没有会话，不需要压缩`);
     const runtime = agent.runtime ?? 'claude-code';
     if (!this.host.canCompact(runtime, this.store.getMember(agent.groupId, memberId))) throw new HttpError(400, `${agent.name} 的运行方式不支持手动压缩；可以「重开会话」`);
-    const group = this.store.getGroup(agent.groupId, '');
     const me = this.store.getMember(agent.groupId, memberId);
-    const workspace = this.defWorkspace(group, me);
-    const cwd = this.store.memberDirs(memberId)[0]?.path ?? workspace?.dirs[0]?.path ?? process.cwd();
+    const memberDirs = this.store.memberDirs(memberId);
+    const cwd = memberDirs.find(d => d.access !== 'read')?.path ?? memberDirs[0]?.path ?? process.cwd();
     const before = agent.context;
     // Hold the member like a turn being set up: a wake() meanwhile queues
     // instead of resuming the same session next to the compaction.
@@ -639,7 +650,7 @@ export class AgentRunner {
     this.store.setAgentState(memberId, 'busy');
     this.hub.groupChanged(agent.groupId);
     try {
-      const r = await this.host.compact({ me, runtime, model: agent.model ?? '', sessionId: agent.sessionId, workspace, cwd, signal: abort.signal });
+      const r = await this.host.compact({ me, runtime, model: agent.model ?? '', sessionId: agent.sessionId, cwd, signal: abort.signal });
       if (r.window) this.store.setContext(memberId, { used: r.used ?? 0, window: r.window, at: Date.now() });
       this.store.addUnlistedSpend(agent.groupId, r.costUsd ?? 0);
       const fmt = (u: { used: number; window: number } | null | undefined) => (u ? (u.window === 100 ? `${u.used}%` : `${Math.round(u.used / 1000)}k`) : '?');
@@ -659,25 +670,42 @@ export class AgentRunner {
 
   // ---- the owner changes the group's membership (M9) ----
 
+  private lookupFor(nodeId?: string | null): ModelLookup | undefined {
+    if (!this.defs) return undefined;
+    const nodeCatalog = nodeId ? this.nodeModels(nodeId) : undefined;
+    return nodeCatalog ? catalogLookup(() => nodeCatalog) : this.defs.models;
+  }
+
   // Definitions the owner could pull in: effective, usable, not in the group yet.
-  // Built-in roles are not offered (the built-in one is the captain, picked by people).
-  invitable(groupId: string, workspace: Workspace | null): AgentDefInfo[] {
+  // Built-in specialist roles (server, client, planner, qa, reviewer) are invitable;
+  // only the built-in captain orchestrator is excluded (picked by people).
+  invitable(groupId: string, projectDirs: string[], nodeId?: string | null, userId?: string): AgentDefInfo[] {
     if (!this.defs) return [];
+    const lookup = this.lookupFor(nodeId);
+    if (!lookup) return [];
     const names = new Set(this.store.members(groupId).map(m => m.name));
-    return this.defs.library.library(workspace, this.defs.models).agents
-      .filter(a => !a.shadowedBy && a.scope !== 'builtin' && !a.problems.length && a.model && !names.has(a.name));
+    return this.defs.library.library(projectDirs, lookup, userId).agents
+      .filter(a => !a.shadowedBy && a.id !== CAPTAIN_DEF && !a.problems.length && a.model && !names.has(a.name));
   }
 
-  // Models the owner may create members on: marked "owner may use" and available here.
-  ownerModels(): AgentModel[] {
-    if (!this.defs) return [];
-    return this.defs.models.all().map(m => this.defs!.models.get(m.id)!).filter(m => m?.ownerUse && this.defs!.models.available(m));
+  // Models the owner may create members on: marked "owner may use" and available on its host.
+  ownerModels(nodeId?: string | null): AgentModel[] {
+    const lookup = this.lookupFor(nodeId);
+    if (!lookup) return [];
+    return lookup.all().map(m => lookup.get(m.id)!).filter(m => m?.ownerUse && lookup.available(m));
   }
 
-  private ownerActions(groupId: string, owner: Member, workspace: Workspace | null): OwnerActions {
+  private ownerActions(groupId: string, owner: Member, projectDirs: string[]): OwnerActions {
     const creators = () => this.store.creatorMembers(groupId);
     const mention = () => creators().map(c => '@' + c.name).join(' ');
     const agents = () => this.store.members(groupId).filter(m => m.kind === 'agent');
+    const ownerNodeId = this.store.nodeOfMember(owner.id);
+    const ownerAgent = this.store.getAgent(owner.id);
+    const ownerMyAgent = ownerAgent.myAgentId ? this.store.myAgentOf(ownerAgent.myAgentId) : null;
+    const ownerUserId = ownerMyAgent?.userId
+      ?? ownerAgent.agentOwnerId ?? ownerAgent.snapshot?.addedBy ?? this.store.ownerBy(groupId)
+      ?? this.store.getGroup(groupId, '').createdBy ?? undefined;
+    const canRecruit = !!ownerNodeId || !ownerUserId || this.store.isOwnerUser(ownerUserId);
     // Do it now, or put a card in front of the creator and do it once approved.
     // `spec`: a new member's settings, which the creator may change on the card.
     const act = (policy: OwnerPolicy, what: string, detail: string, perform: (edits?: MemberEdits) => string, spec?: MemberSpec): string => {
@@ -702,36 +730,61 @@ export class AgentRunner {
       });
       return `已请创建者批准${what}。结果会发到群里，到时会叫你；在那之前先做别的。`;
     };
+    // Inherit the owner's bound working dirs, computer (nodeId), and human owner (addedBy).
     const join = (model: AgentModel, def: { id: string; snapshot: DefSnapshot }, notice: string): string => {
       if (agents().length >= LIMITS.maxAgents) throw new Error(`群里已经有 ${LIMITS.maxAgents} 个 AI 成员，不能再加。`);
       if (this.store.members(groupId).some(m => m.name === def.snapshot.name)) throw new Error(`群里已经有叫 ${def.snapshot.name} 的成员。`);
-      const msgs = this.store.addAgents(groupId, [{ model, def }], owner, true);
+      const ownerDirs = this.store.memberDirs(owner.id);
+      const inherited = ownerMyAgent
+        ? {
+            sourceMyAgentId: ownerMyAgent.id,
+            ceiling: ownerMyAgent.ceiling,
+            shareDiff: ownerMyAgent.shareDiff,
+            ...(ownerMyAgent.groupBudgetUsd > 0 ? { groupBudgetUsd: ownerMyAgent.groupBudgetUsd } : {}),
+          }
+        : {};
+      const snapshot: DefSnapshot = { ...def.snapshot, ...(ownerUserId ? { addedBy: ownerUserId } : {}), ...inherited };
+      const msgs = this.store.addAgents(groupId, [{
+        model,
+        def: { id: def.id, snapshot },
+        nodeId: ownerNodeId,
+        addedBy: ownerUserId ?? null,
+        dirs: ownerDirs,
+      }], owner, true);
       const n = this.store.systemNotice(groupId, `${notice} ${mention()}`.trim(), creators().map(c => c.id));
       this.hub.groupChanged(groupId, [...msgs, n]);
       return `${def.snapshot.name} 已加入群聊，现在可以在回复里 @${def.snapshot.name} 分派任务。`;
     };
     return {
       invite: async (member, reason) => {
+        if (!canRecruit) throw new Error('这个群主运行在服务器本机且不属于创建者，不能自行拉入新 AI；请使用你电脑节点上的群主，或由成员从「添加成员」拉入。');
         const g = this.store.getGroup(groupId, '');
-        const list = this.invitable(groupId, workspace);
+        const lookup = this.lookupFor(ownerNodeId);
+        const list = this.invitable(groupId, projectDirs, ownerNodeId, ownerUserId);
         const d = list.find(a => a.id === member || a.name === member.replace(/^@/, ''));
-        if (!d) throw new Error(`没有可拉入的「${member}」。可以拉入：${list.map(a => a.name).join('、') || '（没有）'}。`);
-        const model = this.defs!.models.get(d.model!)!;
-        const snapshot: DefSnapshot = { scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort };
+        if (!d || !lookup) throw new Error(`没有可拉入的「${member}」。可以拉入：${list.map(a => a.name).join('、') || '（没有）'}。`);
+        const model = lookup.get(d.model!)!;
+        const snapshot: DefSnapshot = {
+          scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar,
+          instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort,
+          ...(d.scope === 'personal' && ownerUserId ? { userId: ownerUserId } : {}),
+        };
         return act(g.ownerInvite, `拉入 ${d.name}`, `${d.name}（${model.id}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? '，只读' : ''}）：${d.description}\n理由：${reason}`,
           () => join(model, { id: d.id, snapshot }, `👑 ${owner.name} 把 ${d.name} 拉进了群聊：${reason}`));
       },
       create: async (spec, reason) => {
+        if (!canRecruit) throw new Error('这个群主运行在服务器本机且不属于创建者，不能自行创建新 AI；请使用你电脑节点上的群主，或由成员从「添加成员」拉入。');
         const g = this.store.getGroup(groupId, '');
+        const lookup = this.lookupFor(ownerNodeId);
         // The same checks for what the owner asked and for the creator's changes.
         const check = (s: NewMemberSpec, afterApproval: boolean) => {
           const name = s.name.trim();
           if (!NAME_RULE.test(name) || isReservedName(name)) throw new Error('成员名需要 1–32 个字符，不能有空格或 @，也不能叫 all / 所有人。');
-          const taken = [...this.store.members(groupId).map(m => m.name), ...this.invitable(groupId, workspace).map(a => a.name)];
+          const taken = [...this.store.members(groupId).map(m => m.name), ...this.invitable(groupId, projectDirs, ownerNodeId, ownerUserId).map(a => a.name)];
           if (taken.includes(name)) throw new Error(`已经有叫 ${name} 的成员或定义；可以直接拉入它，或换个名字。`);
           if (agents().filter(m => m.def?.scope === 'group').length >= LIMITS.maxCreated) throw new Error(`本群已经创建了 ${LIMITS.maxCreated} 个新成员，不能再创建；请人类把需要的保存下来或移出。`);
           // The creator may pick any available model; the owner only those marked "owner may use".
-          const allowed = afterApproval ? (this.defs?.models.all() ?? []).map(m => this.defs!.models.get(m.id)!).filter(m => m && this.defs!.models.available(m)) : this.ownerModels();
+          const allowed = afterApproval ? (lookup?.all() ?? []).map(m => lookup!.get(m.id)!).filter(m => m && lookup!.available(m)) : this.ownerModels(ownerNodeId);
           const model = allowed.find(m => m.id === s.model);
           if (!model) throw new Error(`不能用 ${s.model}。可选：${allowed.map(m => m.id).join('、')}。`);
           const effort = model.efforts.length ? (s.effort && model.efforts.includes(s.effort) ? s.effort : model.defaultEffort) : '';
@@ -791,9 +844,9 @@ export class AgentRunner {
     const groupId = this.store.getAgent(memberId).groupId;
     const group = this.store.getGroup(groupId, '');
     const me = this.store.getMember(groupId, memberId);
-    const workspace = this.defWorkspace(group, me);
+    const projectDirs = this.defDirs(me);
     // A member from a definition file: read the file again (it may have changed).
-    const def = this.refreshDefinition(memberId, workspace);
+    const def = this.refreshDefinition(memberId, projectDirs);
     const agent = this.store.getAgent(memberId);
     const runtime = agent.runtime ?? 'claude-code';
     const kind = runtimeKind(runtime);
@@ -829,29 +882,37 @@ export class AgentRunner {
       }
       return;
     }
-    // A personal AI's owner capped what it may spend in one group, in total.
-    const mine = agent.myAgentId ? this.store.myAgentOf(agent.myAgentId) : null;
-    const cap = mine?.groupBudgetUsd || 0;
+    // A personal AI's owner capped what it may spend in one group, in total (also inherited by spawned helpers).
+    const maId = agent.myAgentId ?? agent.snapshot?.sourceMyAgentId;
+    const mine = maId ? this.store.myAgentOf(maId) : null;
+    const cap = mine?.groupBudgetUsd || agent.snapshot?.groupBudgetUsd || 0;
     const capLeft = cap > 0 ? cap - this.store.memberSpent(memberId) : Infinity;
     if (capLeft <= 0) {
       this.queued.delete(memberId);
       if (!this.capNoticed.has(memberId)) {
         this.capNoticed.add(memberId);
-        const owner = this.store.members(groupId).find(m => m.kind === 'human' && m.userId === mine?.userId);
+        const ownerUid = mine?.userId ?? agent.agentOwnerId ?? agent.snapshot?.addedBy;
+        const owner = this.store.members(groupId).find(m => m.kind === 'human' && m.userId === ownerUid);
         this.post(groupId, `⏸ ${agent.name} 在本群已花费 $${(cap - capLeft).toFixed(2)}，达到它的主人设的上限 $${cap}，暂停回复。在「我的 AI」里提高上限后再 @ 它即可继续。${owner ? ' @' + owner.name : ''}`, owner ? [owner.id] : []);
       }
       return;
     }
-    // Where this member works: its own folder plan in a collaboration group,
-    // the group's workspace dirs otherwise (merged into the main checkout).
-    const plan = this.store.memberDirs(memberId);
-    const turnDirs = (plan.length ? plan : (workspace?.dirs ?? []).map((d): MemberDirPlan => ({ ...d, mode: 'follow', base: '', branch: '' })))
-      .map(d => ({ path: d.path, isGitRepo: d.isGitRepo, mode: d.mode, base: d.base, branch: d.branch, sparse: d.sparse ?? [] }));
+    // Where this member works: its own bound dirs (main writable + optional read-only ref dirs).
+    // Defense-in-depth: a non-owner AI hosted on the Hub never receives Hub-local folders.
+    const nodeId = this.store.nodeOfMember(memberId);
+    const nonOwnerOnHub = !nodeId && (() => {
+      const uid = mine?.userId ?? agent.agentOwnerId ?? agent.snapshot?.addedBy ?? (group.ownerId === memberId ? this.store.ownerBy(groupId) : null);
+      return !!uid && !this.store.isOwnerUser(uid);
+    })();
+    const plan = nonOwnerOnHub ? [] : this.store.memberDirs(memberId);
+    const turnDirs = plan.map(d => ({
+      path: d.path, isGitRepo: d.isGitRepo, mode: d.mode, access: d.access ?? 'write', base: d.base, branch: d.branch, sparse: d.sparse ?? [],
+    }));
     const skills = def?.skills ?? [];
     let prepared: PreparedTurn;
     try {
       prepared = await this.host.prepare({
-        group, me, workspace, dirs: turnDirs, runtime, readOnly: def?.snapshot.access === 'read', skills, permits: this.permits(groupId, memberId),
+        group, me, dirs: turnDirs, runtime, readOnly: def?.snapshot.access === 'read', skills, permits: this.permits(groupId, memberId),
         docs: this.store.allDocs(groupId),
       });
     } catch (e) {
@@ -915,7 +976,7 @@ export class AgentRunner {
         asked = q;
         return '问题会附在你这条回复下面，并通知对方；回答会作为一条新消息 @ 你。现在在回复里说明背景，然后结束本轮。';
       },
-      owner: isOwner ? this.ownerActions(groupId, me, workspace) : undefined,
+      owner: isOwner ? this.ownerActions(groupId, me, projectDirs) : undefined,
       // Feishu: lark-cli runs on the computer hosting this turn (with that user's login and cwd).
       lark: dirs.lark && prepared.runLark ? {
         cwd: dirs.cwd,
@@ -927,6 +988,12 @@ export class AgentRunner {
     const skillRoot = dirs.skillRoot;
     const activeSkills = dirs.skills ?? skills;
     const textFailures: string[] = [];
+    const ownerNodeId = isOwner ? this.store.nodeOfMember(memberId) : null;
+    const ownerUserId = isOwner
+      ? ((agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.userId : undefined)
+        ?? agent.agentOwnerId ?? agent.snapshot?.addedBy ?? this.store.ownerBy(groupId) ?? group.createdBy ?? undefined)
+      : undefined;
+    const canOwnerRecruit = isOwner && (!!ownerNodeId || !ownerUserId || this.store.isOwnerUser(ownerUserId));
 
     try {
       const events = prepared.run({
@@ -939,14 +1006,17 @@ export class AgentRunner {
           updatedInstructions: def?.instructionsChanged && !fresh ? def.snapshot.instructions : undefined,
           skillList: activeSkills.length && !skillRoot ? activeSkills : undefined,
           owner: isOwner ? {
-            invite: group.ownerInvite, create: group.ownerCreate,
-            invitable: group.ownerInvite === 'deny' ? [] : this.invitable(groupId, workspace).map(a => `- ${a.name}（${a.id}，${DEF_SCOPE_LABEL[a.scope]}）：${a.description || '（没有说明）'}（${a.model}${a.effort ? ' · ' + a.effort : ''}${a.access === 'read' ? '，只读' : ''}）`),
-            models: group.ownerCreate === 'deny' ? [] : this.ownerModels().map(describeModel),
+            invite: canOwnerRecruit ? group.ownerInvite : 'deny',
+            create: canOwnerRecruit ? group.ownerCreate : 'deny',
+            invitable: !canOwnerRecruit || group.ownerInvite === 'deny' ? [] : this.invitable(groupId, projectDirs, ownerNodeId, ownerUserId).map(a => `- ${a.name}（${a.id}，${DEF_SCOPE_LABEL[a.scope]}）：${a.description || '（没有说明）'}（${a.model}${a.effort ? ' · ' + a.effort : ''}${a.access === 'read' ? '，只读' : ''}）`),
+            models: !canOwnerRecruit || group.ownerCreate === 'deny' ? [] : this.ownerModels(ownerNodeId).map(describeModel),
           } : undefined,
           listening: isOwner ? listening : undefined,
           omitted,
           canReadFull, canAsk, goal: group.goal, decisions: group.decisions,
-          collab: group.mode === 'collab' ? { phase: group.phase, docs: group.docs, where: this.whereMembers(members) } : undefined,
+          docs: group.docs,
+          where: this.whereMembers(members),
+          collabFlow: group.collabFlow ? { phase: group.phase } : undefined,
           lark: !dirs.lark ? undefined : kind !== 'codex' || codexRev(4) ? 'tool' : 'restart',
         }),
         systemAppend: systemAppend(agent.name, def?.snapshot, kind),

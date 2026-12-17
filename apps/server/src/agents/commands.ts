@@ -55,6 +55,18 @@ export const insideAny = (p: string, roots: string[]) => roots.some(r => {
   const rel = relative(key(r), key(p));
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 });
+export function longestRootMatch(p: string, roots: string[]): { root: string; len: number } | null {
+  const kp = key(p);
+  let best: { root: string; len: number } | null = null;
+  for (const r of roots) {
+    const kr = key(r);
+    const rel = relative(kr, kp);
+    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+      if (!best || kr.length > best.len) best = { root: r, len: kr.length };
+    }
+  }
+  return best;
+}
 export const isAbsLike = (p: string) => isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p);
 export const isTildePath = (p: string) => /^~(?:[\\/]|$)/.test(p);
 export const hasParentEscape = (p: string) => /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p);
@@ -299,3 +311,252 @@ export function classifyCommand(cmd: string, roots: string[]): Classified {
 }
 
 export const atLeast = (l: Level, min: Level) => RANK[l] >= RANK[min];
+
+const SHELL_WRITE_CMDS = new Set([
+  'mkdir', 'md', 'touch', 'new-item', 'ni', 'mv', 'move', 'move-item', 'ren', 'rename', 'rename-item',
+  'set-content', 'sc', 'add-content', 'ac', 'out-file', 'tee', 'chmod', 'chown', 'attrib', 'truncate', 'dd',
+]);
+
+function extractArgValues(args: string[]): string[] {
+  const out: string[] = [];
+  for (const a of args) {
+    if (a.startsWith('-')) {
+      const sep = a.search(/[=:]/);
+      if (sep >= 0) out.push(a.slice(sep + 1).replace(/^["']|["']$/g, ''));
+      else if (/^-[A-Za-z](?:[\\/~$%]|[A-Za-z]:[\\/]|\.\.(?:[\\/]|$))/.test(a)) out.push(a.slice(2).replace(/^["']|["']$/g, ''));
+    } else {
+      out.push(a.replace(/^["']|["']$/g, ''));
+    }
+  }
+  return out.filter(Boolean);
+}
+
+// Detect shell commands that attempt to write, modify, or delete inside any
+// read-only root (`refRoots` or optional `docsDir`), while still permitting
+// read-only inspection (cat, grep, ls, git status, cp FROM refRoot TO writeRoot).
+// For `docsDir` (which may also serve as a fallback cwd when an AI has no bound
+// dirs), explicit file writes/deletes/redirections in `docsDir` are blocked,
+// while unrelated commands (e.g. `git push` with no `-C docsDir`) pass through
+// to the normal permission policy.
+export function shellWritesReadOnly(
+  cmd: string,
+  baseCwd: string | undefined,
+  writeRoots: string[],
+  refRoots: string[],
+  docsDir?: string,
+): string | null {
+  const roRoots = [...refRoots, ...(docsDir ? [docsDir] : [])];
+  if (!roRoots.length) return null;
+  const allRoots = [...writeRoots, ...roRoots];
+  const hitIn = (raw: string, cwd: string | undefined, targets: string[]): string | null => {
+    if (!targets.length) return null;
+    const v = raw.replace(/^["']|["']$/g, '').trim();
+    if (!v || /^(\/dev\/null|\$null|nul)$/i.test(v)) return null;
+    if (isTildePath(v) || hasEnvPathRef(v)) return null;
+    const abs = isAbsLike(v) ? v : (cwd ? resolve(cwd, v) : null);
+    if (!abs) return null;
+    const ro = longestRootMatch(abs, targets);
+    if (!ro) return null;
+    const wr = longestRootMatch(abs, writeRoots);
+    return !wr || ro.len >= wr.len ? ro.root : null;
+  };
+  const roHit = (raw: string, cwd: string | undefined) => hitIn(raw, cwd, roRoots);
+  const refHit = (raw: string, cwd: string | undefined) => hitIn(raw, cwd, refRoots);
+  const mentionsRo = (text: string, cwd: string | undefined, targets: string[]): string | null => {
+    if (!targets.length) return null;
+    // Collapse repeated backslashes (e.g. "D:\\ref\\a") to '/' for literal path scanning inside scripts.
+    const normText = text.replace(/\\+/g, '/');
+    const cmpText = process.platform === 'win32' ? normText.toLowerCase() : normText;
+    const isBoundaryBefore = (ch: string | undefined) => !ch || /[\s"'`(=:,;{[|&]/.test(ch);
+    const isPathStop = /[\s"'`),;}\]|&<>]/;
+    for (const r of targets) {
+      const nr = resolve(r).replace(/\\/g, '/').replace(/\/+$/, '');
+      const cmpRoot = process.platform === 'win32' ? nr.toLowerCase() : nr;
+      let pos = 0;
+      while ((pos = cmpText.indexOf(cmpRoot, pos)) >= 0) {
+        const end = pos + cmpRoot.length;
+        const next = normText[end];
+        if (isBoundaryBefore(normText[pos - 1]) && (!next || next === '/' || isPathStop.test(next))) {
+          let tail = end;
+          while (tail < normText.length && !isPathStop.test(normText[tail]!)) tail++;
+          const hit = hitIn(normText.slice(pos, tail), cwd, targets);
+          if (hit) return hit;
+        }
+        pos = end;
+      }
+      // Nested relative read-only root inside cwd (e.g. cwd=D:/work, target=D:/work/proto).
+      if (cwd) {
+        const rel = relative(key(cwd), key(r)).replace(/\\/g, '/').replace(/\/+$/, '');
+        if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+          const cmpRel = process.platform === 'win32' ? rel.toLowerCase() : rel;
+          let rpos = 0;
+          while ((rpos = cmpText.indexOf(cmpRel, rpos)) >= 0) {
+            const before = normText[rpos - 1];
+            const prevOk = isBoundaryBefore(before)
+              || (before === '/' && normText[rpos - 2] === '.' && isBoundaryBefore(normText[rpos - 3]));
+            const end = rpos + cmpRel.length;
+            const next = normText[end];
+            if (prevOk && (!next || next === '/' || isPathStop.test(next))) {
+              let tail = end;
+              while (tail < normText.length && !isPathStop.test(normText[tail]!)) tail++;
+              const hit = hitIn(normText.slice(rpos, tail), cwd, targets);
+              if (hit) return hit;
+            }
+            rpos = end;
+          }
+        }
+      }
+    }
+    return null;
+  };
+  const redirRe = /(?:^|[\s;|&(])(?:\d+|&)?>>?\s*(?!&)("[^"]+"|'[^']+'|\S+)/g;
+  const pieces = splitCommand(cmd);
+  if (!pieces) {
+    // Command substitution (`$(...)`, backticks, `<(...)`): check redirections,
+    // cwd inside a read-only ref dir, or mutating/script keywords referencing a read-only root.
+    let rm: RegExpExecArray | null;
+    while ((rm = redirRe.exec(cmd))) {
+      const hit = roHit(rm[1]!, baseCwd);
+      if (hit) return hit;
+    }
+    if (baseCwd) {
+      const hit = refHit(baseCwd, undefined);
+      if (hit) return hit;
+    }
+    if (/\b(?:rm|del|erase|rmdir|remove-item|rimraf|unlink|shred|clear-content|mv|move|move-item|cp|copy|copy-item|sed|perl|python|python3|py|node|deno|ruby|awk|tee|set-content|add-content|out-file|mkdir|touch|new-item|git|powershell|pwsh|bash|sh|zsh|cmd|xargs)\b/i.test(cmd)) {
+      const hit = mentionsRo(cmd, baseCwd, roRoots);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  let curCwd = baseCwd;
+  for (const rawPiece of pieces) {
+    let s = rawPiece.trim();
+    for (let k; (k = s.match(/^(if|elseif|elif|else|then|do|done|fi|while|until|foreach|for)\b\s*/i));) s = s.slice(k[0].length);
+    while (/^\([\s\S]*\)$/.test(s)) s = s.slice(1, -1).trim();
+    if (!s) continue;
+
+    // 1. Check all output redirections (`>`, `>>`, `1>`, `2>`, `&>`) in this piece.
+    redirRe.lastIndex = 0;
+    let rm: RegExpExecArray | null;
+    while ((rm = redirRe.exec(s))) {
+      const hit = roHit(rm[1]!, curCwd);
+      if (hit) return hit;
+    }
+
+    let t = tokens(s);
+    while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t = t.slice(1);
+    if (!t.length) continue;
+    const prog = basename(t[0]!).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
+    const args = t.slice(1);
+
+    // 1b. Inline script interpreters & nested shells (python -c, node -e, perl, ruby, awk, bash -c, pwsh, etc.).
+    const isInlineScript = SHELLS.has(prog)
+      || prog === 'perl' || prog === 'ruby' || prog === 'awk' || prog === 'gawk' || prog === 'mawk'
+      || (['python', 'python3', 'py'].includes(prog) && args.includes('-c'))
+      || ((prog === 'node' || prog === 'deno') && args.some(a => a === '-e' || a === '--eval' || a === '-p' || a === '--print' || (prog === 'deno' && a === 'eval')));
+    if (isInlineScript) {
+      if (curCwd) { const hit = refHit(curCwd, undefined); if (hit) return hit; }
+      const hit = mentionsRo(s, curCwd, roRoots);
+      if (hit) return hit;
+      continue;
+    }
+
+    // 2. Track working-directory changes across chained commands.
+    if (prog === 'cd' || prog === 'set-location' || prog === 'sl' || prog === 'pushd' || prog === 'chdir') {
+      const dest = extractArgValues(args)[0];
+      if (dest && !isTildePath(dest) && !hasEnvPathRef(dest)) {
+        curCwd = isAbsLike(dest) ? resolve(dest) : (curCwd ? resolve(curCwd, dest) : undefined);
+      }
+      continue;
+    }
+
+    // 3. Git commands: resolve -C / --work-tree / --git-dir target.
+    if (prog === 'git') {
+      let gitCwd = curCwd;
+      const gitTargets: string[] = [];
+      let i = 0;
+      while (i < args.length && args[i]!.startsWith('-')) {
+        const flag = args[i]!;
+        if (/^(-C|--git-dir|--work-tree)$/.test(flag)) {
+          const val = (args[i + 1] ?? '').replace(/^["']|["']$/g, '');
+          if (val) {
+            gitTargets.push(val);
+            if (flag === '-C' && !isTildePath(val) && !hasEnvPathRef(val)) {
+              gitCwd = isAbsLike(val) ? resolve(val) : (curCwd ? resolve(curCwd, val) : undefined);
+            }
+          }
+          i += 2;
+          continue;
+        }
+        if (flag.startsWith('-C') && flag.length > 2) {
+          const val = flag.slice(2).replace(/^["']|["']$/g, '');
+          gitTargets.push(val);
+          if (!isTildePath(val) && !hasEnvPathRef(val)) {
+            gitCwd = isAbsLike(val) ? resolve(val) : (curCwd ? resolve(curCwd, val) : undefined);
+          }
+          i += 1;
+          continue;
+        }
+        if (/^(--git-dir|--work-tree)=/.test(flag)) {
+          gitTargets.push(flag.slice(flag.indexOf('=') + 1).replace(/^["']|["']$/g, ''));
+          i += 1;
+          continue;
+        }
+        i += flag === '--namespace' || flag === '-c' || flag === '--config-env' ? 2 : 1;
+      }
+      const p = classifyPart(s, allRoots);
+      if (p.level !== 'read') {
+        if (gitCwd) { const hit = refHit(gitCwd, undefined); if (hit) return hit; }
+        for (const gt of gitTargets) { const hit = roHit(gt, curCwd); if (hit) return hit; }
+        for (const v of extractArgValues(args.slice(i + 1))) { const hit = refHit(v, gitCwd); if (hit) return hit; }
+      }
+      continue;
+    }
+
+    // 4. Copy commands: allow copying FROM a read-only ref dir into a writable dir,
+    //    but block copying INTO a read-only ref dir.
+    if (prog === 'cp' || prog === 'copy' || prog === 'copy-item') {
+      let explicitDest: string | null = null;
+      const pos: string[] = [];
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!;
+        if (/^(-t|--target-directory|-destination)$/i.test(a)) { explicitDest = args[++i] ?? ''; continue; }
+        if (/^(--target-directory|-destination)[=:]/i.test(a)) { explicitDest = a.slice(a.search(/[=:]/) + 1); continue; }
+        if (/^-t.+/.test(a)) { explicitDest = a.slice(2); continue; }
+        if (!a.startsWith('-')) pos.push(a);
+      }
+      const dest = explicitDest ?? (pos.length >= 2 ? pos[pos.length - 1]! : (pos.length === 1 && curCwd ? curCwd : null));
+      if (dest) {
+        const hit = roHit(dest, curCwd);
+        if (hit) return hit;
+      }
+      continue;
+    }
+
+    // 5. Direct file-mutating or deleting commands targeting a read-only root.
+    const isMutating = DELETE.has(prog)
+      || SHELL_WRITE_CMDS.has(prog)
+      || (prog === 'sed' && args.some(a => a === '-i' || a.startsWith('-i')))
+      || (prog === 'find' && args.includes('-delete'));
+    if (isMutating) {
+      for (const v of extractArgValues(args)) {
+        const hit = roHit(v, curCwd);
+        if (hit) return hit;
+      }
+      if (curCwd) {
+        const hit = refHit(curCwd, undefined);
+        if (hit) return hit;
+      }
+      continue;
+    }
+
+    // 6. Any other non-read command running with cwd inside a read-only reference dir.
+    const p = classifyPart(s, allRoots);
+    if (p.level !== 'read' && curCwd) {
+      const hit = refHit(curCwd, undefined);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}

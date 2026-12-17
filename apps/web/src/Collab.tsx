@@ -143,7 +143,7 @@ export function PhaseSection({ g }: { g: Group }) {
 }
 
 export function PhaseChip({ g }: { g: Group }) {
-  if (g.mode !== 'collab' || !g.phase) return null;
+  if (!g.collabFlow || !g.phase) return null;
   return <span className="phase-chip" title={`完成条件：${COLLAB_PHASES[g.phase - 1]!.exit}`}>阶段 {phaseName(g.phase)}</span>;
 }
 

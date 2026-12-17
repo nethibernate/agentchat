@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AgentDefInfo, DefLibrary, Group, MyAgent, MemberDirPlan } from '@agentchat/shared';
+import type { AgentDefInfo, DefLibrary, DirAccess, DirMode, Group, MyAgent } from '@agentchat/shared';
 import { DEF_SCOPE_LABEL, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
@@ -24,14 +24,15 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
   const [error, setError] = useState('');
   const groups = useStore(s => s.groups);
   const activeGroup = useStore(s => s.activeGroup);
-  const group = groups.find(g => g.id === activeGroup && g.mode === 'collab');
+  const group = groups.find(g => g.id === activeGroup);
   const nodes = useStore(s => s.nodes);
   const load = async () => setList((await api<{ agents: Listed[] }>('GET', '/api/my-agents')).agents);
   useEffect(() => {
     void load().catch(e => setError((e as Error).message));
     actions.loadNodes().catch(() => {});
-    api<DefLibrary>('GET', '/api/defs').then(l => setRoles(l.agents.filter(a => !a.shadowedBy && ROLE_SCOPES.includes(a.scope)))).catch(() => {});
-  }, []);
+    api<DefLibrary>('GET', activeGroup ? `/api/defs?groupId=${encodeURIComponent(activeGroup)}` : '/api/defs')
+      .then(l => setRoles(l.agents.filter(a => !a.shadowedBy && ROLE_SCOPES.includes(a.scope)))).catch(() => {});
+  }, [activeGroup]);
 
   if (edit) {
     return <AgentForm agent={edit === 'new' ? null : edit} roles={roles} onLibrary={onLibrary}
@@ -43,17 +44,26 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
   };
   return (
     <Modal title="我的 AI" wide onClose={onClose}
-      sub="每个 AI = 一个角色 + 你电脑上的目录。拉进协作群后，它只改你的目录，审批只发给你，权限不会超过你在这里设的上限。">
+      sub="每个 AI = 一个角色 + 你电脑上的常用目录（可不绑目录）。拉进任意群聊后，它只改你配置的目录，审批只发给你，权限不会超过你设的上限。">
       <div className="lib-bar">
         <button className="btn primary sm" onClick={() => setEdit('new')}><Icon name="plus" />新建我的 AI</button>
         <button className="btn ghost sm" onClick={onLibrary}>管理我的角色</button>
       </div>
       {error && <div className="error">{error}</div>}
       {list === null ? <div className="muted small">读取中…</div>
-        : !list.length ? <div className="empty-note">还没有。先新建一个，选角色、填上你本地的代码目录。</div>
+        : !list.length ? <div className="empty-note">还没有。新建一个常用 AI（例如「我的服务端」「我的客户端」），拉进任意群聊即可一键就位。</div>
         : list.map(a => {
           const role = roles.find(r => r.id === a.defId);
           const here = group && a.instances.some(i => i.groupId === group.id);
+          const dirTag = (d: MyAgent['dirs'][number]) => {
+            const tags: string[] = [];
+            if (d.access === 'read') tags.push('只读参考');
+            else if (d.mode === 'worktree') tags.push('worktree');
+            else if (d.mode === 'branch') tags.push('独立分支');
+            if (!d.isGitRepo) tags.push('非 git');
+            if (d.sparse?.length) tags.push(`只检出 ${d.sparse.join('、')}`);
+            return `${repoName(d.path)}${tags.length ? `（${tags.join(' · ')}）` : ''}`;
+          };
           return (
             <div key={a.id} className="def-card">
               <Avatar m={{ name: a.name, def: { avatar: a.avatar || role?.avatar } }} />
@@ -62,7 +72,7 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
                 <div className="def-sub">{(() => {
                   const n = a.nodeId ? nodes.find(x => x.id === a.nodeId) : null;
                   return a.nodeId ? <span className={n?.online ? '' : 'c-err'}>{n ? `${n.name}${n.online ? '' : '（离线）'}` : '电脑已移除'} · </span> : null;
-                })()}{a.dirs.map(d => `${repoName(d.path)}${d.isGitRepo ? '' : '（非 git）'}${d.sparse?.length ? `（只检出 ${d.sparse.join('、')}）` : ''}`).join('、')}</div>
+                })()}{a.dirs.length ? a.dirs.map(dirTag).join('、') : '未绑定目录'}</div>
                 <div className="def-desc">权限上限：{PERMISSION_TIERS[a.ceiling].label} · diff {a.shareDiff ? '上传' : '不上传（只报文件名和行数）'}{a.groupBudgetUsd ? ` · 每群最多 $${a.groupBudgetUsd}` : ''}</div>
                 {a.instances.length > 0 && <div className="muted small">在群：{a.instances.map(i => i.name).join('、')}</div>}
               </div>
@@ -75,17 +85,17 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
             </div>
           );
         })}
-      {!group && list?.length ? <div className="muted small">打开一个协作群后再来这里，就能把 AI 拉进那个群。</div> : null}
+      {!group && list?.length ? <div className="muted small">打开任意一个群聊后再来这里，就能把 AI 拉进那个群。</div> : null}
       <Computers />
     </Modal>
   );
 }
 
-// Bring one AI into the open collaboration group. A git folder defaults to the
-// group's own branch; it may instead follow the main checkout.
+// Bring one AI into the open group. Defaults to each dir's configured mode (usually direct),
+// with optional per-group override to worktree or group branch.
 function JoinButton({ agent, role, group, onDone }: { agent: Listed; role: AgentDefInfo | undefined; group: Group; onDone: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
-  const [modes, setModes] = useState<Record<string, MemberDirPlan['mode']>>({});
+  const [modes, setModes] = useState<Record<string, DirMode>>({});
   const nodeCatalogs = useStore(s => s.nodeCatalogs);
   const hubCatalog = useStore(s => s.catalog);
   useEffect(() => { if (open && agent.nodeId) void actions.loadNodeCatalog(agent.nodeId); }, [open, agent.nodeId]);
@@ -97,7 +107,11 @@ function JoinButton({ agent, role, group, onDone }: { agent: Listed; role: Agent
     : undefined;
   const { busy, error, run } = useSubmit(async () => {
     if (!model) throw new Error('这个角色的模型在你那台电脑上找不到，先编辑角色换一个');
-    const dirs = agent.dirs.map(d => ({ path: d.path, mode: d.isGitRepo ? modes[d.path] ?? 'branch' : 'follow' as const }));
+    const dirs = agent.dirs.map(d => ({
+      path: d.path,
+      access: d.access ?? 'write',
+      mode: d.access === 'read' || !d.isGitRepo ? 'direct' as const : (modes[d.path] ?? d.mode ?? 'direct'),
+    }));
     const r = await api<{ group: Group }>('POST', `/api/groups/${group.id}/my-agents`, { agentId: agent.id, dirs, model });
     actions.onEvent({ type: 'group.upserted', group: r.group });
     setOpen(false);
@@ -110,12 +124,14 @@ function JoinButton({ agent, role, group, onDone }: { agent: Listed; role: Agent
       {agent.dirs.map(d => (
         <div key={d.path} className="dir-row" title={d.path}>
           <span className="grow">{repoName(d.path)}</span>
-          {d.isGitRepo ? (
-            <select value={modes[d.path] ?? 'branch'} onChange={e => setModes({ ...modes, [d.path]: e.target.value as MemberDirPlan['mode'] })}>
-              <option value="branch">合并到 {branch}</option>
-              <option value="follow">直接改主目录当前分支</option>
-            </select>
-          ) : <small className="muted">不是 git 仓库，直接修改</small>}
+          {d.access === 'read' ? <small className="muted">只读参考目录</small>
+            : d.isGitRepo ? (
+              <select value={modes[d.path] ?? d.mode ?? 'direct'} onChange={e => setModes({ ...modes, [d.path]: e.target.value as DirMode })}>
+                <option value="direct">直接修改主目录（默认）</option>
+                <option value="worktree">独立 worktree（每轮自动合回主目录）</option>
+                <option value="branch">本群分支（{branch}）</option>
+              </select>
+            ) : <small className="muted">非 git，直接修改</small>}
         </div>
       ))}
       {!model && <div className="c-warn small">这个角色的模型{agent.nodeId ? '在那台电脑上' : '在这台电脑上'}找不到。先编辑角色换一个，或在「管理我的角色」里把模型改成那台电脑有的。</div>}
@@ -127,19 +143,22 @@ function JoinButton({ agent, role, group, onDone }: { agent: Listed; role: Agent
   );
 }
 
+type AgentDirDraft = { path: string; mode: DirMode; access: DirAccess; sparse: string };
+
 function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
   agent: Listed | null; roles: AgentDefInfo[]; onClose: () => void; onSaved: () => void; onLibrary: () => void;
 }) {
   const [name, setName] = useState(agent?.name ?? '');
   const [defId, setDefId] = useState(agent?.defId ?? roles.find(r => r.scope === 'personal')?.id ?? roles[0]?.id ?? '');
-  // sparse is typed as one line: "Assets/Scripts, Config".
-  const [dirs, setDirs] = useState<{ path: string; sparse: string }[]>(
-    agent?.dirs.map(d => ({ path: d.path, sparse: (d.sparse ?? []).join(', ') })) ?? [{ path: '', sparse: '' }]);
-  const setDir = (i: number, p: Partial<{ path: string; sparse: string }>) => setDirs(dirs.map((x, j) => (j === i ? { ...x, ...p } : x)));
+  const [dirs, setDirs] = useState<AgentDirDraft[]>(
+    agent?.dirs.map(d => ({ path: d.path, mode: d.mode ?? 'direct', access: d.access ?? 'write', sparse: (d.sparse ?? []).join(', ') })) ?? [],
+  );
+  const setDir = (i: number, p: Partial<AgentDirDraft>) => setDirs(dirs.map((x, j) => (j === i ? { ...x, ...p } : x)));
   const [ceiling, setCeiling] = useState<PermissionTier>(agent?.ceiling ?? 'default');
   const [shareDiff, setShareDiff] = useState(agent?.shareDiff ?? false);
   const [budget, setBudget] = useState(String(agent?.groupBudgetUsd ?? 5));
   const nodes = useStore(s => s.nodes);
+  const recentDirs = useStore(s => s.recentDirs);
   const nodeCatalogs = useStore(s => s.nodeCatalogs);
   const hubCatalog = useStore(s => s.catalog);
   const here = useThisComputer();
@@ -152,11 +171,17 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
   const onHere = !!nodeId && nodeId === here?.nodeId;
   const { busy, error, run } = useSubmit(async () => {
     const list = dirs.filter(d => d.path.trim()).map(d => {
-      const sparse = d.sparse.split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean);
-      return sparse.length ? { path: d.path.trim(), sparse } : d.path.trim();
+      const sparse = d.mode === 'branch' ? d.sparse.split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean) : [];
+      return {
+        path: d.path.trim(),
+        access: d.access,
+        mode: d.access === 'read' ? 'direct' as const : d.mode,
+        ...(sparse.length ? { sparse } : {}),
+      };
     });
     const body = { name, defId, dirs: list, ceiling, shareDiff, groupBudgetUsd: Number(budget) || 0, nodeId };
     await api(agent ? 'PUT' : 'POST', agent ? `/api/my-agents/${agent.id}` : '/api/my-agents', body);
+    void actions.loadRecentDirs();
     onSaved();
   });
   const role = roles.find(r => r.id === defId);
@@ -166,11 +191,11 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
     && !role.models.some(w => runCatalog.models.some(m => m.id === w || m.model === w));
   return (
     <Modal title={agent ? `编辑 ${agent.name}` : '新建我的 AI'} onClose={onClose}
-      sub="改动对之后拉进的群生效；已经在群里的会继续用拉进去时的目录。">
+      sub="改动对之后拉进的群生效；已在群里的 AI 可在群成员列表单独修改目录。">
       <div className="field"><label>名字（在群里显示，例如「客户端-小王」）</label>
         <input value={name} autoFocus maxLength={60} onChange={e => setName(e.target.value)} /></div>
       <div className="field"><label>角色</label>
-        {!roles.length ? <div className="muted small">没有可用的角色。<button className="link" onClick={onLibrary}>去新建一个</button></div> : (
+        {!roles.length ? <div className="muted small">没有可用的角色。<button type="button" className="link-btn inline" onClick={onLibrary}>去新建一个</button></div> : (
           <select value={defId} onChange={e => setDefId(e.target.value)}>
             {roles.map(r => <option key={r.file} value={r.id} disabled={!!r.problems.length}>
               {r.name}（{DEF_SCOPE_LABEL[r.scope]}{r.problems.length ? ' · 不可用' : ''}）</option>)}
@@ -189,32 +214,55 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
           ? `目录在 ${node?.name ?? '那台电脑'} 上检查，必须是它用 allow 放行过的目录；保存时那台电脑要在线。`
           : '在下面「我的电脑」里连上自己的电脑后，AI 就能改你本机的代码、用你本机登录的 Claude/Codex。'}</small>
         {roleUnusable && <small className="c-warn">这个角色的模型（{role!.models.join('、')}）在{nodeId ? `「${node?.name ?? '那台电脑'}」` : '这台电脑'}上找不到，拉进群时会被拒绝。换一个角色，或在那台电脑上装好对应的工具。</small>}</div>
-      <div className="field"><label>工作目录（{nodeId ? '那台电脑' : '这台电脑'}上的绝对路径，至少一个）</label>
+      <div className="field"><label>目录（{nodeId ? '那台电脑' : '这台电脑'}上的绝对路径，可留空）</label>
+        <datalist id="my-agent-recent-dirs">{!nodeId && recentDirs.map(r => <option key={r.path} value={r.path} />)}</datalist>
         {dirs.map((d, i) => (
           <div className="dir-entry" key={i}>
             <div className="dir-row">
-              <input value={d.path} placeholder="D:\game\client" aria-label="目录" onChange={e => setDir(i, { path: e.target.value })} />
-              {desktop && <button className="btn ghost" title="选择文件夹" onClick={async () => { const p = await desktop!.pickFolder(d.path || undefined, onHere ? nodeId! : undefined); if (p) setDir(i, { path: p }); }}>浏览…</button>}
-              {dirs.length > 1 && <button className="btn ghost" aria-label="移除" onClick={() => setDirs(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>}
+              <input list={!nodeId ? 'my-agent-recent-dirs' : undefined} value={d.path} placeholder="D:\game\client" aria-label="目录" onChange={e => setDir(i, { path: e.target.value })} />
+              {desktop && <button type="button" className="btn ghost" title="选择文件夹" onClick={async () => { const p = await desktop!.pickFolder(d.path || undefined, onHere ? nodeId! : undefined); if (p) setDir(i, { path: p }); }}>浏览…</button>}
+              <button type="button" className="btn ghost icon" aria-label="移除" title="移除" onClick={() => setDirs(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>
             </div>
-            <input className="sparse-in" value={d.sparse} placeholder="只检出这些目录（可选，git 仓库）：例如 Assets/Scripts, Config"
-              aria-label="只检出这些目录" onChange={e => setDir(i, { sparse: e.target.value })} />
+            <div className="dir-opts">
+              <select aria-label="目录权限" value={d.access} onChange={e => setDir(i, { access: e.target.value as DirAccess, ...(e.target.value === 'read' ? { mode: 'direct' } : {}) })}>
+                <option value="write">工作目录（可读写）</option>
+                <option value="read">只读参考目录（仅查阅）</option>
+              </select>
+              {d.access === 'write' && (
+                <select aria-label="写入模式" value={d.mode} onChange={e => setDir(i, { mode: e.target.value as DirMode })}>
+                  <option value="direct">直接修改（默认）</option>
+                  <option value="worktree">独立 worktree</option>
+                  <option value="branch">本群分支</option>
+                </select>
+              )}
+            </div>
+            {d.access === 'write' && d.mode === 'branch' && (
+              <input className="sparse-in" value={d.sparse} placeholder="只检出这些子目录（选填，大仓库省空间）：例如 Assets/Scripts, Config"
+                aria-label="只检出这些目录" onChange={e => setDir(i, { sparse: e.target.value })} />
+            )}
           </div>
         ))}
-        <button className="btn ghost" onClick={() => setDirs([...dirs, { path: '', sparse: '' }])}>＋ 添加目录</button>
-        <small className="muted">只检出：大仓库（比如 Unity 工程）在群分支的工作副本里只放这些目录和仓库根目录下的文件，省空间、检出快；你的主目录不变。拉进群时定下，之后修改对新拉进的群生效。</small></div>
+        <div className="dir-add-bar">
+          <button type="button" className="btn ghost sm" onClick={() => setDirs([...dirs, { path: '', mode: 'direct', access: 'write', sparse: '' }])}>＋ 添加工作目录</button>
+          <button type="button" className="btn ghost sm" onClick={() => setDirs([...dirs, { path: '', mode: 'direct', access: 'read', sparse: '' }])}>＋ 只读参考目录</button>
+        </div>
+        <small className="muted">默认「直接修改」：改动直接落在真实目录，跨仓库脚本立即可见；需要隔离时可选 worktree 或本群分支。</small></div>
       <div className="field"><label>权限上限（群里设得再宽，也不会超过这里）</label>
         <div className="seg">{TIERS.map(t => (
-          <button key={t} className={ceiling === t ? 'on' : ''} onClick={() => setCeiling(t)}>{PERMISSION_TIERS[t].label}</button>
+          <button key={t} type="button" className={ceiling === t ? 'on' : ''} onClick={() => setCeiling(t)}>{PERMISSION_TIERS[t].label}</button>
         ))}</div></div>
-      <div className="field"><label className="check">
+      <div className="field"><label className={`check-card ${shareDiff ? 'on' : ''}`}>
         <input type="checkbox" checked={shareDiff} onChange={e => setShareDiff(e.target.checked)} />
-        合并后把 diff 发到群里（不勾：只报改了哪些文件、多少行）</label></div>
+        <span>
+          <b>合并后把 diff 发到群里</b>
+          <small>使用 worktree / 分支模式时，不勾则只报改了哪些文件和行数，源码留在自己电脑上</small>
+        </span>
+      </label></div>
       <div className="field"><label>每个群最多花费（美元，0 = 只受群预算限制）</label>
         <input type="number" min={0} step={1} value={budget} onChange={e => setBudget(e.target.value)} /></div>
       {error && <div className="error">{error}</div>}
       <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={busy || !name.trim() || !defId || !dirs.some(d => d.path.trim())} onClick={run}>保存</button></div>
+        <button className="btn primary" disabled={busy || !name.trim() || !defId} onClick={run}>保存</button></div>
     </Modal>
   );
 }

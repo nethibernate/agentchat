@@ -4,6 +4,7 @@ import type { ListenModelState } from './Models.tsx';
 import { api } from './api.ts';
 import { useStore } from './store.ts';
 import { Icon } from './Icon.tsx';
+import { Modal } from './Modals.tsx';
 
 const TIERS: PermissionTier[] = ['readonly', 'default', 'full', 'bypass'];
 const POLICY: Record<OwnerPolicy, string> = { allow: '允许', approve: '需要我批准', deny: '不允许' };
@@ -33,11 +34,6 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
 
   const load = () => { if (canEdit) api<{ entries: AuditEntry[] }>('GET', `/api/groups/${groupId}/audit`).then(r => setEntries(r.entries)).catch(() => setEntries([])); };
   useEffect(load, [groupId, g.rules.length, g.permission]);
-  useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    addEventListener('keydown', k);
-    return () => removeEventListener('keydown', k);
-  }, [onClose]);
 
   const setTier = async (permission: PermissionTier) => {
     if (permission === g.permission || !canEdit) return;
@@ -58,10 +54,7 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
   const who = (id: string | null) => g.members.find(m => m.id === id)?.name ?? '—';
 
   return (
-    <div className="modal-mask" onMouseDown={e => e.target === e.currentTarget && onClose()}>
-      <div className="modal wide">
-        <h3>群权限</h3>
-        <div className="sub">「{g.name}」· {canEdit ? '你可以修改本群权限，立即生效' : '只有群管理员或创建者可以修改'}</div>
+    <Modal title="群权限" wide onClose={onClose} sub={`「${g.name}」· ${canEdit ? '你可以修改本群权限，立即生效' : '只有群管理员或创建者可以修改'}`}>
         {TIERS.map(t => {
           const allowed = canEdit && (t !== 'bypass' || isOwner);
           return (
@@ -101,8 +94,8 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
           <>
             <h4 className="modal-h">操作记录 <small>最近 200 条需要判断权限的操作</small></h4>
             <div className="audit">
-              {entries === null && <div className="muted small">加载中…</div>}
-              {entries?.length === 0 && <div className="muted small">还没有记录</div>}
+              {entries === null && <div className="empty-note">加载中…</div>}
+              {entries?.length === 0 && <div className="empty-note">还没有记录</div>}
               {entries?.map(e => (
                 <div key={e.id} className={`audit-row ${e.decision}`}>
                   <span className="a-time">{new Date(e.createdAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
@@ -116,7 +109,6 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
         )}
         {error && <div className="error">{error}</div>}
         <div className="modal-foot"><button className="btn primary" onClick={onClose}>完成</button></div>
-      </div>
-    </div>
+    </Modal>
   );
 }

@@ -30,19 +30,25 @@ test('unauthenticated requests get 401', async () => {
   assert.equal((await srv.client().req('GET', '/api/groups')).status, 401);
 });
 
-test('workspace requires existing absolute dirs and detects git repos', async () => {
-  const bad = await owner.req('POST', '/api/workspaces', { name: 'w', dirs: ['relative/path'] });
+test('folders organize groups without dirs; member dir validation detects git repos', async () => {
+  const fRes = await owner.req('POST', '/api/folders', { name: '电商后台' });
+  assert.equal(fRes.status, 200);
+  const folderId = fRes.data.folder.id as string;
+  const g = (await owner.req('POST', '/api/groups', { folderId, name: 'dir-check' })).data.group;
+  const bad = await owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-opus-5.5', dirs: ['relative/path'] }] });
   assert.equal(bad.status, 400);
-  const missing = await owner.req('POST', '/api/workspaces', { name: 'w', dirs: [srv.plain + '-nope'] });
+  const missing = await owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-opus-5.5', dirs: [srv.plain + '-nope'] }] });
   assert.equal(missing.status, 400);
-  const ok = await owner.req('POST', '/api/workspaces', { name: '电商后台', dirs: [srv.repo, srv.plain] });
+  const ok = await owner.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-opus-5.5', dirs: [srv.repo, srv.plain] }] });
   assert.equal(ok.status, 200);
-  assert.deepEqual(ok.data.workspace.dirs.map((d: any) => d.isGitRepo), [true, false]);
+  const ai = ok.data.group.members.find((m: any) => m.kind === 'agent');
+  assert.deepEqual(ai.dirs.map((d: any) => d.isGitRepo), [true, false]);
+  assert.deepEqual(ai.dirs.map((d: any) => d.mode), ['direct', 'direct']);
 });
 
 test('invite → member joins → group chat over WebSocket with mentions and unread', async () => {
-  const wsId = (await owner.req('GET', '/api/workspaces')).data.workspaces[0].id;
-  const g = (await owner.req('POST', '/api/groups', { workspaceId: wsId, name: '订单导出' })).data.group;
+  const folderId = (await owner.req('GET', '/api/folders')).data.folders[0].id;
+  const g = (await owner.req('POST', '/api/groups', { folderId, name: '订单导出' })).data.group;
 
   // Invite is one-time.
   const { code } = (await owner.req('POST', '/api/invites')).data;
@@ -50,32 +56,32 @@ test('invite → member joins → group chat over WebSocket with mentions and un
   assert.equal((await bob.req('POST', `/api/invites/${code}/redeem`, { name: '策划-小王', password: 'password123' })).status, 200);
   assert.equal((await srv.client().req('POST', `/api/invites/${code}/redeem`, { name: 'x', password: 'password123' })).status, 410);
 
-  // A member cannot invite, create workspaces, or read a group they are not in.
+  // A member cannot invite, create folders, or read a group they are not in.
   assert.equal((await bob.req('POST', '/api/invites')).status, 403);
-  assert.equal((await bob.req('POST', '/api/workspaces', { name: 'w', dirs: [srv.repo] })).status, 403);
+  assert.equal((await bob.req('POST', '/api/folders', { name: 'w' })).status, 403);
   assert.equal((await bob.req('GET', `/api/groups/${g.id}/messages`)).status, 403);
-  assert.deepEqual((await bob.req('GET', '/api/workspaces')).data.workspaces, []);
+  assert.deepEqual((await bob.req('GET', '/api/folders')).data.folders, []);
 
   const bobSock = await bob.socket();
   const bobId = (await bob.req('GET', '/api/me')).data.user.id;
   await owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] });
-  await bobSock.waitFor(e => e.type === 'workspace.upserted' && e.workspace.id === wsId);
-  assert.equal((await bob.req('GET', '/api/workspaces')).data.workspaces.length, 1);
+  await bobSock.waitFor(e => e.type === 'folder.upserted' && e.folder.id === folderId);
+  assert.equal((await bob.req('GET', '/api/folders')).data.folders.length, 1);
 
   const aliceSock = await owner.socket();
   const sent = await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@alice 规则是 60 秒内重连' });
   assert.equal(sent.status, 200);
 
   const got = await aliceSock.waitFor(e => e.type === 'message.created' && e.message.id === sent.data.message.id);
-  const members = (await owner.req('GET', '/api/groups')).data.groups[0].members;
-  const aliceMember = members.find((m: any) => m.name === 'alice');
+  const gNow = (await owner.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id);
+  const aliceMember = gNow.members.find((m: any) => m.name === 'alice');
   assert.deepEqual(got.message.mentions, [aliceMember.id]);
 
   // Alice has bob's message unread; bob, who joined later, only has the
   // "invited" notice — history from before he joined is not unread.
-  assert.equal((await owner.req('GET', '/api/groups')).data.groups[0].unread, 1);
+  assert.equal((await owner.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id).unread, 1);
   await owner.req('POST', `/api/groups/${g.id}/read`, { messageId: sent.data.message.id });
-  assert.equal((await owner.req('GET', '/api/groups')).data.groups[0].unread, 0);
+  assert.equal((await owner.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id).unread, 0);
   // The sender has no unread for their own message.
   assert.equal((await bob.req('GET', '/api/groups')).data.groups[0].unread, 0);
 
@@ -88,8 +94,7 @@ test('mentions match the longest member name only', async () => {
   const { openDb } = await import('../src/db.ts');
   const db = openDb(':memory:');
   db.prepare(`INSERT INTO users (id, name, role, password_hash, created_at) VALUES ('u','u','owner',NULL,0)`).run();
-  db.prepare(`INSERT INTO workspaces VALUES ('w','w','u',0)`).run();
-  db.prepare(`INSERT INTO groups (id, workspace_id, name, created_at) VALUES ('g','w','g',0)`).run();
+  db.prepare(`INSERT INTO groups (id, name, created_at) VALUES ('g','g',0)`).run();
   for (const [id, n] of [['a', 'claude-opus'], ['b', 'claude-opus-5.5'], ['c', 'kiro']]) {
     db.prepare(`INSERT INTO members (id, group_id, kind, name) VALUES (?, 'g', 'agent', ?)`).run(id!, n!);
   }
@@ -100,8 +105,8 @@ test('mentions match the longest member name only', async () => {
 });
 
 test('incremental message catch-up (?after=) and per-group substring search', async () => {
-  const wsId = (await owner.req('GET', '/api/workspaces')).data.workspaces[0].id;
-  const g = (await owner.req('POST', '/api/groups', { workspaceId: wsId, name: '搜索与增量' })).data.group;
+  const folderId = (await owner.req('GET', '/api/folders')).data.folders[0].id;
+  const g = (await owner.req('POST', '/api/groups', { folderId, name: '搜索与增量' })).data.group;
   const m1 = (await owner.req('POST', `/api/groups/${g.id}/messages`, { body: '第一条：登录接口报错 LoginError' })).data.message;
   const m2 = (await owner.req('POST', `/api/groups/${g.id}/messages`, { body: '第二条：无关闲聊' })).data.message;
   const m3 = (await owner.req('POST', `/api/groups/${g.id}/messages`, { body: '第三条：已修复 loginerror 问题' })).data.message;
@@ -151,8 +156,7 @@ test('saveStreaming strips costUsd and finishMessage credits spent_usd accuratel
   const { openDb } = await import('../src/db.ts');
   const db = openDb(':memory:');
   db.prepare(`INSERT INTO users (id, name, role, password_hash, created_at) VALUES ('u','u','owner',NULL,0)`).run();
-  db.prepare(`INSERT INTO workspaces VALUES ('w','w','u',0)`).run();
-  db.prepare(`INSERT INTO groups (id, workspace_id, name, created_at) VALUES ('g','w','g',0)`).run();
+  db.prepare(`INSERT INTO groups (id, name, created_at) VALUES ('g','g',0)`).run();
   db.prepare(`INSERT INTO members (id, group_id, kind, name) VALUES ('a','g','agent','A')`).run();
   const s = new Store(db);
 

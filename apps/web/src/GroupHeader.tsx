@@ -122,20 +122,26 @@ export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode 
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
   useOutside(box, open, () => setOpen(false));
+  const toggleCollabFlow = async () => {
+    setOpen(false);
+    try { await api('PATCH', `/api/groups/${g.id}`, { collabFlow: !g.collabFlow }); }
+    catch (e) { alert((e as Error).message); }
+  };
   return (
     <span className="head-actions">
       {extra}
       <button className={`icon-btn${searching ? ' on' : ''}`} title="搜索本群消息" onClick={() => actions.showSide(searching ? null : { kind: 'search' })}><Icon name="search" /></button>
       <button className="icon-btn narrow-only" title="任务、成员与目标" onClick={() => actions.toggleInspector()}><Icon name="sidebar" /></button>
-      {g.mode === 'collab' && <button className="icon-btn" title="拉我的 AI 进群" onClick={() => actions.openModal('my-agents')}><Icon name="bot" /></button>}
-      {canManage && <button className="icon-btn" title={isOwner ? '添加成员' : '邀请同事进群'} onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>}
+      <button className="icon-btn" title="拉我的 AI 进群" onClick={() => actions.openModal('my-agents')}><Icon name="bot" /></button>
+      {canManage && <button className="icon-btn" title={isOwner ? '添加 AI 或邀请同事' : '邀请同事进群'} onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>}
       <span className="more-wrap" ref={box}>
         <button className="icon-btn" title="更多" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="more" /></button>
         {open && (
           <div className="menu">
             <button onClick={() => { setOpen(false); actions.openModal('permissions'); }}><Icon name="shield" />群权限与操作记录</button>
             {canManage && <button onClick={() => { setOpen(false); actions.openModal('budget'); }}><Icon name="coins" />预算</button>}
-            {isOwner && g.mode !== 'collab' && <button onClick={() => { setOpen(false); actions.openModal('collab'); }}><Icon name="users" />转成协作群…</button>}
+            {isOwner && <button onClick={() => { setOpen(false); actions.openModal('move-folder'); }}><Icon name="folder" />移动到分组…</button>}
+            {canManage && <button onClick={toggleCollabFlow}><Icon name="flag" />{g.collabFlow ? '关闭四阶段流程' : '开启四阶段流程'}</button>}
             {canManage && <button className="danger" onClick={() => { setOpen(false); deleteGroup(g); }}><Icon name="trash" />删除群聊</button>}
           </div>
         )}
@@ -181,7 +187,7 @@ function TitleHeader({ g, messages }: { g: Group; messages: Message[] | undefine
 function TabsHeader({ g }: { g: Group }) {
   const tabs = useStore(s => s.tabs);
   const groups = useStore(s => s.groups);
-  const ws = useStore(s => s.workspaces.find(w => w.id === g.workspaceId));
+  const folder = useStore(s => s.folders.find(f => f.id === g.folderId));
   const open = tabs.map(id => groups.find(x => x.id === id)).filter((x): x is Group => !!x);
   return (
     <header className="group-head head-tabs">
@@ -195,7 +201,7 @@ function TabsHeader({ g }: { g: Group }) {
         ))}
       </nav>
       <div className="crumbs">
-        <span className="crumb">{ws?.name}</span><Icon name="right" /><TitleEditor group={g} />
+        <span className="crumb">{folder?.name ?? '全部群聊'}</span><Icon name="right" /><TitleEditor group={g} />
         {g.goal && <span className="crumb-goal" title={g.goal}><b>目标</b>{g.goal}</span>}
         <HeaderActions g={g} />
       </div>
@@ -226,16 +232,16 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
       </div>
       <div className="crew">
         {agents.map(m => <CrewCard key={m.id} g={g} m={m} messages={messages} asks={asksHere} />)}
-        {!agents.length && <div className="crew-card empty">群里还没有 AI。{g.mode === 'collab'
-          ? <button className="link-btn" onClick={() => actions.openModal('my-agents')}>拉我的 AI 进来</button>
-          : isOwner && <button className="link-btn" onClick={() => actions.openModal('members')}>添加成员</button>}</div>}
+        {!agents.length && <div className="crew-card empty">群里还没有 AI。{isOwner
+          ? <button className="link-btn" onClick={() => actions.openModal('members')}>添加 AI 成员</button>
+          : <button className="link-btn" onClick={() => actions.openModal('my-agents')}>拉我的 AI 进来</button>}</div>}
         <div className="crew-card humans">
           {humans.map(h => {
             const u = users.find(x => x.id === h.userId);
             return <div key={h.id} className="human-row"><Avatar m={h} size="xs" /><span>{h.name}</span><i className={`presence ${u?.online ? 'on' : ''}`} /></div>;
           })}
-          {g.mode === 'collab' && !!agents.length && <button className="crew-add" onClick={() => actions.openModal('my-agents')}><Icon name="bot" />拉我的 AI 进群</button>}
-          {canManage && <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />拉人进群</button>}
+          <button className="crew-add" onClick={() => actions.openModal('my-agents')}><Icon name="bot" />拉我的 AI</button>
+          {canManage && <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />添加成员</button>}
         </div>
       </div>
     </header>

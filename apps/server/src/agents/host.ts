@@ -1,4 +1,4 @@
-import type { Approval, AuditEntry, BranchOp, BranchOpResult, DirMode, Group, GroupBranch, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, Workspace, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { Approval, AuditEntry, BranchOp, BranchOpResult, DirAccess, DirMode, Group, GroupBranch, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from './adapter.ts';
 import type { TreeOutcome } from './workspace.ts';
 
@@ -24,14 +24,13 @@ export interface PermitHooks {
   ask(req: ApprovalRequest, detail: string, reason: string, kind: Approval['kind'], rule: string | null, auditId: number): Promise<PermitResult>;
 }
 
-// One folder a member works in this turn, and where its work is merged.
-// Solo groups take these from the group's workspace (always 'follow'); a
-// collaboration group takes them from the AI's own folder plan.
+// One folder a member works in (or references read-only) this turn.
 export interface TurnDirSpec {
   path: string;
   isGitRepo: boolean;
   mode: DirMode;
-  base: string;               // 'branch' mode: what the group branch starts from ('' = the main checkout's HEAD)
+  access: DirAccess;          // 'write' (main working dir) | 'read' (read-only reference dir)
+  base: string;               // 'branch' mode: what the group branch starts from ('' = main checkout's HEAD)
   branch: string;             // 'branch' mode: the group branch for this repository
   sparse?: string[];          // 'branch' mode: the folders its worktree checks out; empty = all
 }
@@ -49,7 +48,6 @@ export interface SkillBundle {
 export interface PrepareRequest {
   group: Group;
   me: Member;
-  workspace: Workspace | null; // null in a collaboration group: the folders come with the AI
   dirs: TurnDirSpec[];
   runtime: Runtime;
   readOnly: boolean;          // the member's definition says it only reads
@@ -105,8 +103,7 @@ export interface CompactSpec {
   runtime: Runtime;
   model: string;
   sessionId: string;
-  workspace: Workspace | null;
-  cwd: string;                // where the session lives (a bound folder in a collaboration group)
+  cwd: string;
   signal: AbortSignal;
 }
 

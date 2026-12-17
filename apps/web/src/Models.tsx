@@ -74,7 +74,7 @@ export function ModelsModal({ onClose }: { onClose: () => void }) {
             <span className="muted small">{listen.effective ? `当前使用 ${listen.effective}` : '当前由群主自己判断'}</span>
           </div>
         )}
-        <div className="muted small">每个群可以在 🛡 群权限里关掉旁听。判断模型的花费计入群预算。</div>
+        <div className="muted small sec-note">每个群可以在 🛡 群权限里关掉旁听。判断模型的花费计入群预算。</div>
       </section>
       {error && <div className="error">{error}</div>}
       {modelSections(catalog).map(s => (
@@ -125,7 +125,7 @@ function TagEditor({ m, onCancel, onSave }: { m: AgentModel; onCancel: () => voi
   const [note, setNote] = useState(t.note);
   const opts = <K extends string>(labels: Record<K, string>) => (Object.keys(labels) as K[]).map(k => <option key={k} value={k}>{labels[k]}</option>);
   return (
-    <div className="def-card">
+    <div className="def-card def-card-edit">
       <div className="def-info">
         <b>{m.id}</b>
         <div className="def-form tags-form">
@@ -138,11 +138,11 @@ function TagEditor({ m, onCancel, onSave }: { m: AgentModel; onCancel: () => voi
         </div>
       </div>
       <div className="def-act">
+        <button className="btn ghost sm" onClick={onCancel}>取消</button>
         <button className="btn primary sm" onClick={() => onSave({
           capability, cost, speed, context: context.trim(), note: note.trim(),
           strengths: strengths.split(/[、,，\s]+/).map(s => s.trim()).filter(Boolean).slice(0, 12),
         })}>保存</button>
-        <button className="btn ghost sm" onClick={onCancel}>取消</button>
       </div>
     </div>
   );

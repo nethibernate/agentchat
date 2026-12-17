@@ -164,6 +164,7 @@ export class RemoteHost implements AgentHost {
     const nodeId = this.store.nodeOfMember(me.id);
     const node = nodeId ? this.store.nodeById(nodeId) : null;
     const c = nodeId ? this.nodes.get(nodeId) : undefined;
+    if (node?.deleted) return `${me.name} 绑定的电脑「${node.name}」已被移除，它已停用。请在「我的 AI」里重新选择一台电脑或将其移出群聊。`;
     if (!c) return `${me.name} 运行在${node ? `「${node.name}」` : '它主人的电脑'}上，那台电脑现在不在线，它暂时不会回复。`;
     if (!c.kinds.includes(runtimeKind(runtime))) return `${me.name} 的运行方式（${runtime}）在「${c.name}」上不可用，它不会回复。`;
     return null;
@@ -317,8 +318,10 @@ export class RemoteHost implements AgentHost {
 
   async fileDiff(q: DiffQuery): Promise<{ diff: string; truncated: boolean } | null> {
     const id = this.store.nodeOfMember(q.memberId);
+    const node = id ? this.store.nodeById(id) : null;
     const c = id ? this.nodes.get(id) : undefined;
-    if (!c) throw new HttpError(409, `${(id && this.store.nodeById(id)?.name) || '那台电脑'}现在不在线，暂时无法查看具体代码改动`);
+    if (node?.deleted) throw new HttpError(409, `绑定的电脑「${node.name}」已被移除，无法查看代码改动`);
+    if (!c) throw new HttpError(409, `${node?.name || '那台电脑'}现在不在线，暂时无法查看具体代码改动`);
     try {
       return await c.peer.request<{ diff: string; truncated: boolean } | null>('diff.get', q);
     } catch (e) {

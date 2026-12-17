@@ -377,14 +377,82 @@ const MIGRATIONS: string[] = [
   ALTER TABLE groups ADD COLUMN created_by TEXT REFERENCES users(id) ON DELETE SET NULL;
   UPDATE groups SET created_by = (SELECT id FROM users WHERE role = 'owner' ORDER BY created_at LIMIT 1) WHERE created_by IS NULL;
   `,
+  // v27 → v28: unified group model — replace workspaces with pure group_folders,
+  // drop solo/collab mode split (collab_flow is an optional group toggle),
+  // default member_dirs to direct editing with optional read-only ref dirs,
+  // track per-user recent_dirs, and allow any member to bind node_id / added_by.
+  `
+  CREATE TABLE group_folders (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE recent_dirs (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    is_git_repo INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, path)
+  );
+  INSERT INTO group_folders (id, name, sort_order, created_at)
+    SELECT id, name, rowid, created_at FROM workspaces;
+  CREATE TABLE groups_v28 (
+    id TEXT PRIMARY KEY,
+    folder_id TEXT REFERENCES group_folders(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'idle',
+    created_at INTEGER NOT NULL,
+    agent_rounds INTEGER NOT NULL DEFAULT 0,
+    owner_member_id TEXT,
+    budget_usd REAL NOT NULL DEFAULT 20,
+    spent_usd REAL NOT NULL DEFAULT 0,
+    permission TEXT NOT NULL DEFAULT 'default',
+    owner_invite TEXT NOT NULL DEFAULT 'allow',
+    owner_create TEXT NOT NULL DEFAULT 'approve',
+    listen INTEGER NOT NULL DEFAULT 1,
+    unlisted_spent_usd REAL NOT NULL DEFAULT 0,
+    turn_budget_usd REAL NOT NULL DEFAULT 5,
+    goal TEXT NOT NULL DEFAULT '',
+    collab_flow INTEGER NOT NULL DEFAULT 0,
+    feature_branch TEXT NOT NULL DEFAULT '',
+    owner_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    phase INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL
+  );
+  INSERT INTO groups_v28 (id, folder_id, name, state, created_at, agent_rounds, owner_member_id, budget_usd, spent_usd,
+      permission, owner_invite, owner_create, listen, unlisted_spent_usd, turn_budget_usd, goal, collab_flow, feature_branch, owner_by, phase, created_by)
+    SELECT id, workspace_id, name, state, created_at, agent_rounds, owner_member_id, budget_usd, spent_usd,
+      permission, owner_invite, owner_create, listen, unlisted_spent_usd, turn_budget_usd, goal,
+      CASE WHEN mode = 'collab' AND phase > 0 THEN 1 ELSE 0 END, feature_branch, owner_by, phase, created_by FROM groups;
+  DROP TABLE groups;
+  ALTER TABLE groups_v28 RENAME TO groups;
+  DROP TABLE IF EXISTS workspace_dirs;
+  DROP TABLE IF EXISTS workspaces;
+  ALTER TABLE member_dirs ADD COLUMN access TEXT NOT NULL DEFAULT 'write';
+  UPDATE member_dirs SET mode = 'direct' WHERE mode = 'follow';
+  ALTER TABLE members ADD COLUMN node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL;
+  ALTER TABLE members ADD COLUMN added_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+  `,
+  // v28 → v29: soft-delete nodes so removing a computer disables its AIs
+  // instead of ON DELETE SET NULL falling back to Hub LocalHost; also drop
+  // any orphan v1 tables recreated by pre-fix restarts.
+  `
+  ALTER TABLE nodes ADD COLUMN deleted_at INTEGER;
+  DROP TABLE IF EXISTS workspace_dirs;
+  DROP TABLE IF EXISTS workspaces;
+  `,
 ];
 
 export function openDb(file: string): DB {
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
-  db.exec(SCHEMA); // the v1 schema; CREATE IF NOT EXISTS
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   let version = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
-  if (version === 0) version = 1;
+  if (version === 0) {
+    db.exec(SCHEMA); // the v1 schema; CREATE IF NOT EXISTS
+    version = 1;
+  }
   // A migration that rebuilds a table must drop it without its children
   // cascading away, and DROP TABLE's implicit DELETE follows foreign keys
   // whenever they are on. They are switched off for the whole upgrade and

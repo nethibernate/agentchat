@@ -294,9 +294,8 @@ test('a streaming reply is saved as it goes; after a restart it keeps what it ha
   try {
     const c = a.client();
     await c.req('POST', '/api/setup', { name: 'alice', password: 'password123' });
-    const ws = (await c.req('POST', '/api/workspaces', { name: 'w', dirs: [a.plain] })).data.workspace.id;
-    const g = (await c.req('POST', '/api/groups', { workspaceId: ws, name: 'g' })).data.group;
-    await c.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-opus-5.5' }] });
+    const g = (await c.req('POST', '/api/groups', { name: 'g' })).data.group;
+    await c.req('POST', `/api/groups/${g.id}/members`, { agents: [{ id: 'claude-opus-5.5', dirs: [a.plain] }] });
     await c.req('POST', `/api/groups/${g.id}/messages`, { body: '开始' });
     await h.until(async () => fake.turns.length === 1);
     await sleep(200); // a few flushes

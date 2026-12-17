@@ -4,13 +4,13 @@ import { z } from 'zod';
 import { DOC_LIMITS, type BranchOp, type FileDiff, type Member, type User } from '@agentchat/shared';
 import { larkCli, larkFetchDoc } from './agents/lark.ts';
 import type { AgentRunner } from './agents/runner.ts';
-import { REQUIREMENT_DOC, starterDocs } from './agents/starter-docs.ts';
+import { REQUIREMENT_DOC } from './agents/starter-docs.ts';
 import { repoName } from './agents/workspace.ts';
 import { safeBranch, safeRemote, samePath } from './git/worktree.ts';
 import type { Hub } from './hub.ts';
 import { HttpError, type Store } from './store.ts';
 
-// Shared group documents, Feishu doc import, collab conversion, worktree cleanup,
+// Shared group documents, Feishu doc import, worktree cleanup,
 // group branches (checkout / merge / push), and merged file diffs.
 
 const DIFF_MAX_CHARS = 1_000_000;   // one file's diff sent to the browser at most
@@ -26,7 +26,7 @@ export interface DocRouteCtx {
 }
 
 export function registerDocRoutes(app: FastifyInstance, ctx: DocRouteCtx) {
-  const { store, hub, runner, requireUser, requireOwner, requireMember, isGroupAdmin } = ctx;
+  const { store, hub, runner, requireUser, requireMember, isGroupAdmin } = ctx;
 
   // ---- shared documents ----
   // Every member reads and writes them. A person's write needs no consent: the
@@ -50,29 +50,6 @@ export function registerDocRoutes(app: FastifyInstance, ctx: DocRouteCtx) {
     const r = store.writeDoc(id, path, body, note, me.name);
     if (r.changed) runner.docChanged(id, r.doc, { name: me.name, agent: false }, r.created);
     return { doc: r.doc, group: store.getGroup(id, user.id) };
-  });
-
-  // A solo group becomes a collaboration group (creators only: it changes who may bring AIs in).
-  app.post('/api/groups/:id/collab', async req => {
-    const user = requireOwner(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
-    const actor = requireMember(id, user);
-    const body = z.object({ featureBranch: z.string().trim().max(200).default(''), starterDocs: z.boolean().default(true) }).parse(req.body ?? {});
-    const group = store.getGroup(id, user.id);
-    if (group.mode === 'collab') throw new HttpError(400, '这个群已经是协作群');
-    if (group.members.some(m => m.state === 'busy')) throw new HttpError(409, '有 AI 正在工作，等它们这一轮结束再转');
-    for (const d of store.getWorkspace(group.workspaceId!).dirs) {
-      const holder = store.followHolder(d.path, id, null);
-      if (holder) throw new HttpError(409, `${d.path} 正被群「${holder.groupName}」直接修改。先让那个群改用自己的分支，再转协作群。`);
-    }
-    const msgs = [store.convertToCollab(id, body.featureBranch, actor)];
-    if (body.starterDocs && !store.listDocs(id).length) {
-      const docs = starterDocs('');
-      for (const d of docs) store.writeDoc(id, d.path, d.body, '骨架', user.name);
-      msgs.push(store.systemNotice(id, `📄 ${user.name} 建好了资料：${docs.map(d => d.path).join('、')}。各方按这几份资料对齐，确认后再实现`, []));
-    }
-    hub.groupChanged(id, msgs);
-    return { group: store.getGroup(id, user.id) };
   });
 
   // A Feishu document, read on this computer with lark-cli, saved as a group document.
@@ -171,7 +148,8 @@ export function registerDocRoutes(app: FastifyInstance, ctx: DocRouteCtx) {
     const actor = requireMember(id, user);
     const m = store.members(id).find(x => x.id === body.memberId);
     if (!m) throw new HttpError(404, '没有这个成员');
-    if (m.agentOwnerId !== user.id) throw new HttpError(403, `只有 ${m.name} 的主人能操作那台电脑上的主目录`);
+    const canOperate = m.agentOwnerId === user.id || (user.role === 'owner' && !m.agentOwnerId && !m.nodeId);
+    if (!canOperate) throw new HttpError(403, `只有 ${m.name} 的主人能操作那台电脑上的主目录`);
     const info = (await runner.groupBranches(id)).find(b => b.memberId === m.id && (b.repo === body.repo || samePath(b.repo, body.repo)));
     if (!info) throw new HttpError(404, '这个目录不在本群分支上');
     const branchOp: BranchOp = op === 'checkout'
@@ -210,17 +188,23 @@ export function registerDocRoutes(app: FastifyInstance, ctx: DocRouteCtx) {
     const sha = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
     if (!sha.test(merge.base) || !sha.test(merge.tip)) throw new HttpError(400, '合并记录不完整');
     const g = store.getGroup(id, user.id);
-    // Personal AIs keep their code private unless their owner enabled shareDiff.
+    // Personal AIs (and any remote-node AI, including helpers spawned by an owner AI)
+    // keep their code private unless their owner explicitly enabled shareDiff.
     const author = g.members.find(m => m.id === merge.memberId);
-    const myAgent = author?.myAgentId ? store.myAgentOf(author.myAgentId) : null;
-    if (myAgent && myAgent.userId !== user.id && !myAgent.shareDiff) {
-      throw new HttpError(403, `${author?.name ?? myAgent.name} 的主人没有开启「合并后把 diff 发到群里」，只有主人可以查看具体代码改动`);
+    const authorAgent = author?.kind === 'agent' ? store.getAgent(author.id) : null;
+    const maId = author?.myAgentId ?? authorAgent?.snapshot?.sourceMyAgentId ?? null;
+    const myAgent = maId ? store.myAgentOf(maId) : null;
+    const authorNodeId = author ? store.nodeOfMember(author.id) : null;
+    const authorOwnerId = myAgent?.userId ?? author?.agentOwnerId ?? (authorNodeId ? store.nodeById(authorNodeId)?.userId : null) ?? null;
+    const shareDiff = myAgent ? myAgent.shareDiff : authorAgent?.snapshot?.shareDiff;
+    const isPrivate = (myAgent && !myAgent.shareDiff)
+      || (authorNodeId != null && shareDiff !== true)
+      || shareDiff === false;
+    if (isPrivate && authorOwnerId !== user.id) {
+      throw new HttpError(403, `${author?.name ?? myAgent?.name ?? '该 AI'} 的主人没有开启「合并后把 diff 发到群里」，只有主人可以查看具体代码改动`);
     }
-    // The repository must still be one this group's members work in (a
-    // workspace dir, or one of a member's bound folders).
-    const known = g.workspaceId
-      ? store.getWorkspace(g.workspaceId).dirs.some(d => samePath(d.path, merge.repo))
-      : g.members.some(m => m.kind === 'agent' && store.memberDirs(m.id).some(d => d.path === merge.repo || samePath(d.path, merge.repo)));
+    // The repository must still be one of this group's members' bound folders.
+    const known = g.members.some(m => m.kind === 'agent' && store.memberDirs(m.id).some(d => d.path === merge.repo || samePath(d.path, merge.repo)));
     if (!known) throw new HttpError(410, '这个目录已经不在本群成员的目录里了');
     if (file.binary) return { path: file.path, diff: '', binary: true, truncated: false };
     const d = await runner.fileDiff({ memberId: merge.memberId, repo: merge.repo, base: merge.base, tip: merge.tip, path: file.path, maxChars: DIFF_MAX_CHARS });

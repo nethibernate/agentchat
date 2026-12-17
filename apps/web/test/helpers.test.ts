@@ -21,7 +21,7 @@ const { fmtDuration, liveStep, stepKind, stepsSummary } = await import('../src/P
 const { preview, sortGroups } = await import('../src/GroupList.tsx');
 
 const mkGroup = (over: Partial<Group> = {}): Group => ({
-  id: 'g1', workspaceId: 'w1', mode: 'solo', featureBranch: '', name: '测试群', goal: '', phase: 0,
+  id: 'g1', folderId: null, collabFlow: false, featureBranch: '', name: '测试群', goal: '', phase: 0,
   createdBy: 'u1', ownerId: null, ownerBy: null, state: 'idle', unread: 0,
   permission: 'default', rules: [], budgetUsd: 20, spentUsd: 0, turnBudgetUsd: 0, rounds: 0,
   ownerInvite: 'allow', ownerCreate: 'approve', listen: true,
@@ -158,11 +158,11 @@ test('shared helpers: canManageGroup, mentionsAll, and isReservedName', () => {
   const bob = { id: 'u2', role: 'member' as const };
   const carol = { id: 'u3', role: 'member' as const };
 
-  assert.equal(canManageGroup({ mode: 'solo', createdBy: 'u2' }, bob), false);
-  assert.equal(canManageGroup({ mode: 'solo', createdBy: 'u1' }, owner), true);
-  assert.equal(canManageGroup({ mode: 'collab', createdBy: 'u2' }, bob), true);
-  assert.equal(canManageGroup({ mode: 'collab', createdBy: 'u2' }, carol), false);
-  assert.equal(canManageGroup({ mode: 'collab', createdBy: 'u2' }, owner), true);
+  assert.equal(canManageGroup({ createdBy: 'u1' }, bob), false);
+  assert.equal(canManageGroup({ createdBy: 'u1' }, owner), true);
+  assert.equal(canManageGroup({ createdBy: 'u2' }, bob), true);
+  assert.equal(canManageGroup({ createdBy: 'u2' }, carol), false);
+  assert.equal(canManageGroup({ createdBy: 'u2' }, owner), true);
 
   assert.equal(mentionsAll('@all 请看下'), true);
   assert.equal(mentionsAll('麻烦 @所有人 确认'), true);

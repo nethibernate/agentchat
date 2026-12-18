@@ -274,7 +274,7 @@ export class RemoteHost implements AgentHost {
     const nodeId = this.store.nodeOfMember(me.id);
     const node = nodeId ? this.store.nodeById(nodeId) : null;
     const c = nodeId ? this.nodes.get(nodeId) : undefined;
-    if (node?.deleted) return `${me.name} 绑定的电脑「${node.name}」已被移除，它已停用。请在「我的 AI」里重新选择一台电脑或将其移出群聊。`;
+    if (node?.deleted) return `${me.name} 绑定的电脑「${node.name}」已被移除，它已停用。请将其移出群聊后重新选择可用电脑拉入。`;
     if (!c) return `${me.name} 运行在${node ? `「${node.name}」` : '它主人的电脑'}上，那台电脑现在不在线，它暂时不会回复。`;
     if (!c.kinds.includes(runtimeKind(runtime))) return `${me.name} 的运行方式（${runtime}）在「${c.name}」上不可用，它不会回复。`;
     return null;

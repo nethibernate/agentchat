@@ -253,22 +253,18 @@ test('remote node owner inviting a built-in role inherits nodeId and remote dirs
   await nodeAgent.attach(new Peer(ws as unknown as Wire), 'bob-host');
 
   try {
-    // Bob saves a remote Captain on his laptop with work + read-only ref dirs.
-    const saved = await bob.client.req('POST', '/api/my-agents', {
-      name: '我的主控',
-      defId: 'captain',
-      nodeId,
-      dirs: [{ path: nodeWork, mode: 'direct' }, { path: nodeRef, access: 'read' }],
-    });
-    assert.equal(saved.status, 200, JSON.stringify(saved.data));
-
-    // Bob creates a group, brings his Captain in, and sets it as owner.
+    // Bob creates a group, pulls his remote Captain directly onto his laptop with work + read-only ref dirs, and sets it as owner.
     const created = await bob.client.req('POST', '/api/groups', { name: 'remote-inherit' });
     assert.equal(created.status, 200);
     const gid = created.data.group.id as string;
-    const joined = await bob.client.req('POST', `/api/groups/${gid}/my-agents`, { agentId: saved.data.agent.id });
+    const joined = await bob.client.req('POST', `/api/groups/${gid}/members`, {
+      agents: [{
+        def: 'captain', name: '我的主控', nodeId,
+        dirs: [{ path: nodeWork, mode: 'direct' }, { path: nodeRef, access: 'read' }],
+      }],
+    });
     assert.equal(joined.status, 200, JSON.stringify(joined.data));
-    assert.equal((await bob.client.req('POST', `/api/groups/${gid}/owner`, { memberId: joined.data.memberId })).status, 200);
+    assert.equal((await bob.client.req('POST', `/api/groups/${gid}/owner`, { memberId: joined.data.memberIds[0] })).status, 200);
 
     let invited = false;
     nodeScript = async function* (req) {
@@ -363,14 +359,17 @@ test('group folders CRUD, member dir editing, recent-dirs, busy 409, and cross-u
   });
   assert.equal(badNode.status, 404, 'non-owner cannot attach another user node even with empty dirs');
 
-  // Non-owner cannot bind Hub-local dirs via /api/my-agents either.
-  const badMyAgent = await bob.client.req('POST', '/api/my-agents', {
-    name: 'bob-hub-leak', defId: 'server', dirs: [h.srv.repo], nodeId: null, ceiling: 'full',
+  // /api/my-agents has been removed (404), and non-owner without a paired node cannot pull Hub-local AIs via /api/groups/:id/members.
+  const gone = await bob.client.req('POST', '/api/my-agents', { name: 'bob-hub-leak', defId: 'server', dirs: [h.srv.repo] });
+  assert.equal(gone.status, 404, '/api/my-agents must be removed');
+  const bobGrp = (await bob.client.req('POST', '/api/groups', { name: 'bob-no-node' })).data.group;
+  const badMember = await bob.client.req('POST', `/api/groups/${bobGrp.id}/members`, {
+    agents: [{ def: 'server', name: 'bob-hub-leak', dirs: [h.srv.repo], ceiling: 'full' }],
   });
-  assert.equal(badMyAgent.status, 403, 'non-owner cannot bind Hub-local dirs in /api/my-agents');
+  assert.equal(badMember.status, 403, 'non-owner without paired node cannot pull Hub-local AI via /api/groups/:id/members');
 });
 
-test('reopening a migrated DB does not recreate dropped workspaces tables', () => {
+test('reopening a migrated DB does not recreate dropped workspaces or my_agents tables', () => {
   const dbPath = join(makeDir('db-reopen'), 'agentchat.db');
   const db1 = openDb(dbPath);
   db1.close();
@@ -379,6 +378,7 @@ test('reopening a migrated DB does not recreate dropped workspaces tables', () =
     const tables = (db2.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map(r => r.name);
     assert.ok(!tables.includes('workspaces'), 'workspaces must not be recreated on restart');
     assert.ok(!tables.includes('workspace_dirs'), 'workspace_dirs must not be recreated on restart');
+    assert.ok(!tables.includes('my_agents'), 'my_agents must not be recreated on restart');
     assert.ok(tables.includes('group_folders') && tables.includes('recent_dirs'));
   } finally {
     db2.close();
@@ -404,10 +404,11 @@ test('removing a paired node disables its AIs permanently instead of falling bac
     allowedDirs: () => [nodeWork], catalog: new ModelCatalog({ detect: false }),
   }).attach(new Peer(ws as unknown as Wire), 'bob-gone-host');
 
-  const saved = await bob.client.req('POST', '/api/my-agents', { name: '离线前AI', defId: 'server', dirs: [nodeWork], nodeId });
-  assert.equal(saved.status, 200);
   const g = (await bob.client.req('POST', '/api/groups', { name: 'delnode-group' })).data.group;
-  assert.equal((await bob.client.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id })).status, 200);
+  const joined = await bob.client.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'server', name: '离线前AI', dirs: [nodeWork], nodeId }],
+  });
+  assert.equal(joined.status, 200, JSON.stringify(joined.data));
 
   // Delete bob's node: existing AI must NOT fall back to Hub LocalHost.
   assert.equal((await bob.client.req('DELETE', `/api/nodes/${nodeId}`)).status, 200);
@@ -421,9 +422,11 @@ test('removing a paired node disables its AIs permanently instead of falling bac
   assert.equal(h.fake.turns.length, 0, 'deleted-node AI must never run on Hub LocalHost');
   assert.equal(nodeFake.turns.length, 0);
 
-  // Trying to add the same AI into another group while its node is removed fails with 400.
+  // Trying to add an AI targeting the deleted node into another group fails with 404.
   const g2 = (await bob.client.req('POST', '/api/groups', { name: 'delnode-group-2' })).data.group;
-  assert.equal((await bob.client.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: saved.data.agent.id })).status, 400);
+  assert.equal((await bob.client.req('POST', `/api/groups/${g2.id}/members`, {
+    agents: [{ def: 'server', name: '离线前AI', dirs: [nodeWork], nodeId }],
+  })).status, 404);
 });
 
 test('shell writes, deletes, redirections, and nested read-only ref subdirs are blocked across all tiers', async () => {
@@ -513,19 +516,20 @@ test('remote owner spawned helpers inherit ceiling and shareDiff=false; Hub-loca
   }).attach(new Peer(ws as unknown as Wire), 'bob-sec-host');
 
   try {
-    // 1. Bob's personal Captain has ceiling='default' and shareDiff=false, in a 'full'-permission group using branch mode.
-    const saved = await bob.client.req('POST', '/api/my-agents', {
-      name: '私有船长', defId: 'captain', nodeId, ceiling: 'default', shareDiff: false,
-      dirs: [{ path: nodeRepo, mode: 'branch' }],
-    });
-    assert.equal(saved.status, 200, JSON.stringify(saved.data));
+    // 1. Bob's remote Captain has ceiling='default' and shareDiff=false, in a 'full'-permission group using branch mode.
     const g = (await h.owner.req('POST', '/api/groups', { name: 'inherit-priv', permission: 'full' })).data.group;
     assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bob.userId] })).status, 200);
-    const joined = await bob.client.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: nodeRepo, mode: 'branch', branch: 'feature/priv' }] });
+    const joined = await bob.client.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{
+        def: 'captain', name: '私有船长', nodeId, ceiling: 'default', shareDiff: false,
+        dirs: [{ path: nodeRepo, mode: 'branch', branch: 'feature/priv' }],
+      }],
+    });
     assert.equal(joined.status, 200, JSON.stringify(joined.data));
+    const capId = joined.data.memberIds[0] as string;
     // Hub owner cannot steal bob's personal AI as group owner via PATCH /api/groups/:id either.
-    assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { ownerId: joined.data.memberId })).status, 403);
-    assert.equal((await bob.client.req('POST', `/api/groups/${g.id}/owner`, { memberId: joined.data.memberId })).status, 200);
+    assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { ownerId: capId })).status, 403);
+    assert.equal((await bob.client.req('POST', `/api/groups/${g.id}/owner`, { memberId: capId })).status, 200);
 
     let invited = false;
     let helperDangerousPending = false;
@@ -643,13 +647,13 @@ test('personal AI owner can reset and compact their own remote AI, while non-own
   }).attach(new Peer(ws as unknown as Wire), 'bob-ctl-host');
 
   try {
-    const saved = await bob.client.req('POST', '/api/my-agents', { name: '自助AI', defId: 'server', dirs: [nodeWork], nodeId });
-    assert.equal(saved.status, 200);
     const g = (await h.owner.req('POST', '/api/groups', { name: 'self-ctl-group', agents: [{ id: 'claude-opus-5.5' }] })).data.group;
     assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bob.userId, carol.userId] })).status, 200);
-    const joined = await bob.client.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id });
-    assert.equal(joined.status, 200);
-    const bobMid = joined.data.memberId as string;
+    const joined = await bob.client.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'server', name: '自助AI', dirs: [nodeWork], nodeId }],
+    });
+    assert.equal(joined.status, 200, JSON.stringify(joined.data));
+    const bobMid = joined.data.memberIds[0] as string;
     const aliceMid = g.members.find((m: any) => m.name === 'claude-opus-5.5').id as string;
 
     // Run one turn on bob's AI so it gets a sessionId for compact/reset.

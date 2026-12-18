@@ -153,7 +153,7 @@ export interface RecentDir {
   lastUsedAt: number;
 }
 
-// ---- directories & my AI ----
+// ---- directories & computers ----
 // Each AI member binds its own directories (usually one main directory plus
 // optional read-only reference directories).
 // How a writable folder is modified:
@@ -163,46 +163,32 @@ export interface RecentDir {
 export type DirMode = 'direct' | 'worktree' | 'branch';
 export type DirAccess = 'write' | 'read';
 
-export interface MyAgentDir {
-  path: string;
-  isGitRepo: boolean;
-  mode?: DirMode;             // default 'direct'
-  access?: DirAccess;         // 'write' (main working dir, default) | 'read' (read-only reference dir)
-  // git sparse-checkout ('branch' mode): a group's worktree checks out only
-  // these folders (relative, '/'-separated) plus root files. Empty = everything.
-  sparse?: string[];
-}
-
-export interface MyAgent {
-  id: string;
-  userId: string;
-  name: string;
-  defId: string;              // library definition id (Markdown file)
-  dirs: MyAgentDir[];
-  ceiling: PermissionTier;    // the strictest tier this AI may ever run at
-  shareDiff: boolean;         // upload merged diffs (false: names and line counts only)
-  groupBudgetUsd: number;     // most this AI may spend in one group; 0 = only the group budget
-  avatar: string;
-  nodeId: string | null;      // the computer it runs on; null = the computer running AgentChat
-  createdAt: number;
-}
-
 // A person's computer connected to AgentChat: their AIs run there,
 // on their own folders, with their own CLI logins.
+// ceiling / shareDiff / groupBudgetUsd are defaults applied when pulling an AI
+// onto this computer into a group (each may be overridden on join).
 export interface NodeInfo {
   id: string;
   name: string;               // e.g. "小王的笔记本"
   online: boolean;
   lastSeenAt: number | null;
   createdAt: number;
+  ceiling: PermissionTier;    // default strictest permission tier ('default')
+  shareDiff: boolean;         // default: upload merged diffs to group (false)
+  groupBudgetUsd: number;     // default per-group spend cap per AI (5; 0 = only group budget)
 }
 
 // The folder plan of one AI member inside a group (may be changed any time when idle).
-export interface MemberDirPlan extends MyAgentDir {
+export interface MemberDirPlan {
+  path: string;
+  isGitRepo: boolean;
   mode: DirMode;
   access: DirAccess;
   base: string;               // 'branch' mode: the branch the group branch starts from ('' = main checkout's HEAD)
   branch: string;             // 'branch' mode: the group branch for this repository
+  // git sparse-checkout ('branch' mode): a group's worktree checks out only
+  // these folders (relative, '/'-separated) plus root files. Empty = everything.
+  sparse?: string[];
 }
 
 // running: an agent is working; need-user: something waits on a person
@@ -216,11 +202,13 @@ export interface Member {
   id: string;
   kind: 'human' | 'agent';
   userId: string | null;
-  myAgentId: string | null; // agents created from a preset in my_agents
   agentOwnerId?: string | null; // the user who owns / brought in this AI; they approve its requests
   nodeId?: string | null;   // remote computer id this AI runs on (null = Hub)
   node?: { name: string; online: boolean } | null; // display status of its computer
   dirs?: MemberDirPlan[];   // agents only: bound working dirs and read-only reference dirs
+  ceiling?: PermissionTier | null; // optional strictest permission tier for this AI
+  shareDiff?: boolean;      // whether merged diffs are visible to other group members
+  groupBudgetUsd?: number;  // optional per-group spend cap for this AI (0 = only group budget)
   name: string;
   model: string | null;   // agents only: the model id passed to the runtime
   runtime: Runtime | null; // agents only: which program runs it

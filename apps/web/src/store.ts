@@ -7,7 +7,7 @@ import { desktop } from './desktop.ts';
 
 export type { UserInfo } from '@agentchat/shared';
 
-export type ModalKind = 'folder-new' | 'folder-edit' | 'move-folder' | 'group' | 'team' | 'settings' | 'env' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'my-agents';
+export type ModalKind = 'folder-new' | 'folder-edit' | 'move-folder' | 'group' | 'team' | 'settings' | 'env' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'computers';
 // The side panel next to the chat: a turn's steps, a member's turns, a merge's changes, or message search.
 export type SideView = ProcessView | DiffView | { kind: 'search' };
 
@@ -309,8 +309,10 @@ export const actions = {
     set({ users: (await api<{ users: UserInfo[] }>('GET', '/api/users')).users });
   },
 
-  async loadNodes() {
-    set({ nodes: (await api<{ nodes: NodeInfo[] }>('GET', '/api/nodes')).nodes });
+  async loadNodes(): Promise<NodeInfo[]> {
+    const { nodes } = await api<{ nodes: NodeInfo[] }>('GET', '/api/nodes');
+    set({ nodes });
+    return nodes;
   },
 
   // The models on one of my computers. Asked of that computer (the Hub only relays);
@@ -445,18 +447,19 @@ function notified(n: AppNotification) {
   systemNotify(n.title, n.body, n.groupId);
 }
 
-// The catalog entry for an agent member (its name is the model id).
+// The catalog entry for an agent member (its name is the model id, or custom name with m.model).
 // Remote-node members look up their own computer's catalog first.
-export const modelOf = (m: Pick<Member, 'name'> & { def?: Member['def']; nodeId?: string | null }): AgentModel | undefined => {
+export const modelOf = (m: Pick<Member, 'name'> & { model?: string | null; def?: Member['def']; nodeId?: string | null }): AgentModel | undefined => {
   const id = m.def?.modelId ?? m.name;
-  const fromNode = m.nodeId ? state.nodeCatalogs[m.nodeId]?.models.find(x => x.id === id) : undefined;
-  return fromNode ?? state.catalog.models.find(x => x.id === id);
+  const pick = (list: AgentModel[] | undefined) =>
+    list?.find(x => x.id === id) ?? (m.model ? list?.find(x => x.id === m.model || x.model === m.model) : undefined);
+  return (m.nodeId ? pick(state.nodeCatalogs[m.nodeId]?.models) : undefined) ?? pick(state.catalog.models);
 };
 
 const RUNTIME_LABEL: Record<string, string> = { 'claude-code': 'Claude Code', codex: 'Codex CLI', 'acp:kiro': 'Kiro CLI', 'acp:antigravity': 'Antigravity CLI' };
 // Which program runs an agent member, for the member list and the @ popup.
 // Members from a definition file show the model they run on instead.
-export function clientOf(m: Pick<Member, 'name' | 'runtime'> & { def?: Member['def']; nodeId?: string | null }): string {
+export function clientOf(m: Pick<Member, 'name' | 'runtime'> & { model?: string | null; def?: Member['def']; nodeId?: string | null }): string {
   if (m.def) return `${m.def.modelId}${m.def.access === 'read' ? ' · 只读' : ''}`;
   const model = modelOf(m);
   if (model) return model.client;

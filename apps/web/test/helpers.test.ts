@@ -145,7 +145,7 @@ test('GroupList: sortGroups prioritizes state buckets and preview cleans system 
   );
 
   const g = mkGroup({
-    members: [{ id: 'm1', kind: 'agent', userId: null, myAgentId: null, name: '小助', model: 'sonnet', runtime: 'claude-code', effort: null, def: null, context: null, state: 'idle', duty: '', avatar: '' }],
+    members: [{ id: 'm1', kind: 'agent', userId: null, name: '小助', model: 'sonnet', runtime: 'claude-code', effort: null, def: null, context: null, state: 'idle', duty: '', avatar: '' }],
   });
   assert.equal(preview(g, null), '');
   assert.equal(preview(g, mkMsg({ kind: 'system', senderId: null, body: '🚀 alice 把本群分支推送到了 origin' })), 'alice 把本群分支推送到了 origin');

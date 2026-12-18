@@ -188,20 +188,20 @@ export function registerDocRoutes(app: FastifyInstance, ctx: DocRouteCtx) {
     const sha = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
     if (!sha.test(merge.base) || !sha.test(merge.tip)) throw new HttpError(400, '合并记录不完整');
     const g = store.getGroup(id, user.id);
-    // Personal AIs (and any remote-node AI, including helpers spawned by an owner AI)
-    // keep their code private unless their owner explicitly enabled shareDiff.
+    // Remote-node AIs (and any AI whose owner kept shareDiff off) keep their
+    // code diffs private so only their owner can inspect concrete changes.
+    // Fail closed if the authoring AI was removed from the group.
     const author = g.members.find(m => m.id === merge.memberId);
-    const authorAgent = author?.kind === 'agent' ? store.getAgent(author.id) : null;
-    const maId = author?.myAgentId ?? authorAgent?.snapshot?.sourceMyAgentId ?? null;
-    const myAgent = maId ? store.myAgentOf(maId) : null;
-    const authorNodeId = author ? store.nodeOfMember(author.id) : null;
-    const authorOwnerId = myAgent?.userId ?? author?.agentOwnerId ?? (authorNodeId ? store.nodeById(authorNodeId)?.userId : null) ?? null;
-    const shareDiff = myAgent ? myAgent.shareDiff : authorAgent?.snapshot?.shareDiff;
-    const isPrivate = (myAgent && !myAgent.shareDiff)
-      || (authorNodeId != null && shareDiff !== true)
-      || shareDiff === false;
-    if (isPrivate && authorOwnerId !== user.id) {
-      throw new HttpError(403, `${author?.name ?? myAgent?.name ?? '该 AI'} 的主人没有开启「合并后把 diff 发到群里」，只有主人可以查看具体代码改动`);
+    if (!author || author.kind !== 'agent') {
+      throw new HttpError(410, '该 AI 成员已移出群聊，无法查看这次合并的代码改动');
+    }
+    const authorAgent = store.getAgent(author.id);
+    const authorNodeId = store.nodeOfMember(author.id);
+    const authorOwnerId = author.agentOwnerId ?? (authorNodeId ? store.nodeById(authorNodeId)?.userId : null) ?? null;
+    const isPrivate = authorAgent.shareDiff === false || (authorNodeId != null && authorAgent.shareDiff !== true);
+    const denied = !authorNodeId && !authorOwnerId ? user.role !== 'owner' : authorOwnerId !== user.id;
+    if (isPrivate && denied) {
+      throw new HttpError(403, `${author.name} 的主人没有开启「合并后把 diff 发到群里」，只有主人可以查看具体代码改动`);
     }
     // The repository must still be one of this group's members' bound folders.
     const known = g.members.some(m => m.kind === 'agent' && store.memberDirs(m.id).some(d => d.path === merge.repo || samePath(d.path, merge.repo)));

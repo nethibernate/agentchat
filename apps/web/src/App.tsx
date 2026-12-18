@@ -123,13 +123,13 @@ export function App() {
         await actions.loadNodes();
         actions.toast({
           kind: 'ok',
-          modal: 'my-agents',
+          modal: 'computers',
           title: needRepair ? '本机节点已重新连上' : '本机节点已自动连上',
           body: needRepair
             ? '检测到原节点在服务端已失效，已自动为你重新配对这台电脑。'
-            : '点此打开「我的 AI」绑定本机目录，即可把本机 AI 拉进任意群聊。',
+            : '进群点「添加成员」即可直接拉入你的 AI；点此可调整默认防护设置与放行目录。',
         });
-      } catch { /* non-fatal: user can still pair manually in MyAgents */ }
+      } catch { /* non-fatal: user can still pair manually in Computers */ }
     })();
     return () => { live = false; };
   }, [me?.id]);

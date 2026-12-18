@@ -132,8 +132,7 @@ export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode 
       {extra}
       <button className={`icon-btn${searching ? ' on' : ''}`} title="搜索本群消息" onClick={() => actions.showSide(searching ? null : { kind: 'search' })}><Icon name="search" /></button>
       <button className="icon-btn narrow-only" title="任务、成员与目标" onClick={() => actions.toggleInspector()}><Icon name="sidebar" /></button>
-      <button className="icon-btn" title="拉我的 AI 进群" onClick={() => actions.openModal('my-agents')}><Icon name="bot" /></button>
-      {canManage && <button className="icon-btn" title={isOwner ? '添加 AI 或邀请同事' : '邀请同事进群'} onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>}
+      <button className="icon-btn" title={canManage ? '添加成员（拉 AI 或邀请同事）' : '拉 AI 进群'} onClick={() => actions.openModal('members')}><Icon name="userplus" /></button>
       <span className="more-wrap" ref={box}>
         <button className="icon-btn" title="更多" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="more" /></button>
         {open && (
@@ -216,7 +215,6 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
   const humans = g.members.filter(m => m.kind === 'human');
   const users = useStore(s => s.users);
   const me = useStore(s => s.me)!;
-  const isOwner = me.role === 'owner';
   const canManage = canManageGroup(g, me);
   const { attention } = useLayout();
   const asksHere = attention.includes('crew');
@@ -232,16 +230,13 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
       </div>
       <div className="crew">
         {agents.map(m => <CrewCard key={m.id} g={g} m={m} messages={messages} asks={asksHere} />)}
-        {!agents.length && <div className="crew-card empty">群里还没有 AI。{isOwner
-          ? <button className="link-btn" onClick={() => actions.openModal('members')}>添加 AI 成员</button>
-          : <button className="link-btn" onClick={() => actions.openModal('my-agents')}>拉我的 AI 进来</button>}</div>}
+        {!agents.length && <div className="crew-card empty">群里还没有 AI。<button className="link-btn" onClick={() => actions.openModal('members')}>添加 AI 成员</button></div>}
         <div className="crew-card humans">
           {humans.map(h => {
             const u = users.find(x => x.id === h.userId);
             return <div key={h.id} className="human-row"><Avatar m={h} size="xs" /><span>{h.name}</span><i className={`presence ${u?.online ? 'on' : ''}`} /></div>;
           })}
-          <button className="crew-add" onClick={() => actions.openModal('my-agents')}><Icon name="bot" />拉我的 AI</button>
-          {canManage && <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />添加成员</button>}
+          <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />{canManage ? '添加成员' : '拉 AI 进群'}</button>
         </div>
       </div>
     </header>

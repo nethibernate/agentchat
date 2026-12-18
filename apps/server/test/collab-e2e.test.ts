@@ -123,11 +123,12 @@ test('planner → protocol agreed and confirmed → both sides build on their ow
   assert.equal((await alice.req('POST', `/api/groups/${gid}/members`, { userIds: [bob!.id, carol!.id] })).status, 200);
   for (const [p, name] of [[bob!, '客户端AI'], [carol!, '服务端AI']] as const) {
     const c = computers[p.name]!;
-    const a = await p.client.req('POST', '/api/my-agents', { name, defId: 'dev', dirs: [c.repo], nodeId: c.nodeId });
-    assert.equal(a.status, 200, JSON.stringify(a.data));
-    const r = await p.client.req('POST', `/api/groups/${gid}/my-agents`, { agentId: a.data.agent.id, dirs: [{ path: c.repo, mode: 'branch' }] });
+    const r = await p.client.req('POST', `/api/groups/${gid}/members`, {
+      agents: [{ def: 'dev', name, nodeId: c.nodeId, dirs: [{ path: c.repo, mode: 'branch' }] }],
+    });
     assert.equal(r.status, 200, JSON.stringify(r.data));
-    assert.deepEqual(r.data.dirs.map((d: any) => [d.mode, d.branch]), [['branch', 'feature/login']]);
+    const added = r.data.group.members.find((m: any) => m.name === name);
+    assert.deepEqual(added.dirs.map((d: any) => [d.mode, d.branch]), [['branch', 'feature/login']]);
   }
   const mains = { bob: git(computers.bob!.repo, 'rev-parse', 'HEAD'), carol: git(computers.carol!.repo, 'rev-parse', 'HEAD') };
 

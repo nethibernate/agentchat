@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type MemberDirPlan, type Message, type MyAgentDir, type User } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
 import { safeBranch, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -281,7 +281,7 @@ export async function buildApp(opts: AppOptions) {
     if (nodeId) store.getNode(user.id, nodeId);
     if (!rawDirs.length) return [];
     if (!nodeId && user.role !== 'owner') {
-      throw new HttpError(403, '只有创建者可以给本机 AI 绑定服务器目录；请使用你的电脑节点或「我的 AI」');
+      throw new HttpError(403, '只有创建者可以给本机 AI 绑定服务器目录；请先在「我的电脑」配对你的电脑节点');
     }
     const want = rawDirs.map(d => (typeof d === 'string' ? { path: d } : d));
     const checked = nodeId
@@ -351,149 +351,12 @@ export async function buildApp(opts: AppOptions) {
     return { ok: true };
   });
 
+  // ---- recent directories (scoped per computer node, '' = local Hub) ----
   app.get('/api/recent-dirs', async req => {
     const user = requireUser(req);
-    return { dirs: store.listRecentDirs(user.id) };
-  });
-
-  // ---- my AI: a person's reusable AI presets ----
-  app.get('/api/my-agents', async req => {
-    const user = requireUser(req);
-    return {
-      agents: store.listMyAgents(user.id).map(a => ({ ...a, instances: store.instancesOf(a.id) })),
-    };
-  });
-
-  const myAgentBody = z.object({
-    name,
-    defId: z.string().regex(ID_RULE, '定义 id 只能用字母、数字、中文、- _ .'),
-    // Zero or more folders, each with optional default write mode, access, and sparse paths.
-    dirs: z.array(z.union([
-      z.string().trim().min(1).max(4096),
-      z.object({
-        path: z.string().trim().min(1).max(4096),
-        mode: dirMode.optional(),
-        access: dirAccess.optional(),
-        sparse: sparsePaths.optional(),
-      }),
-    ])).max(20).default([]),
-    ceiling: tier.default('default'),
-    shareDiff: z.boolean().default(false),
-    groupBudgetUsd: z.number().min(0).max(10_000).default(5),   // 0 = only the group budget limits it
-    avatar: z.string().max(40).optional(),
-    nodeId: z.string().nullable().default(null),   // runs on one of my computers; null = on the Hub's
-  });
-  // Folders of an AI on one of my computers are checked there, not here.
-  // Non-owners cannot bind Hub-local folders (nodeId === null with dirs).
-  const myAgentInput = async (user: User, body: z.infer<typeof myAgentBody>) => {
-    if (body.nodeId) store.getNode(user.id, body.nodeId);
-    const want = body.dirs.map(d => (typeof d === 'string' ? { path: d } : d));
-    if (!want.length) return { ...body, dirs: [] as MyAgentDir[] };
-    if (!body.nodeId && user.role !== 'owner') {
-      throw new HttpError(403, '只有创建者可以给本机 AI 绑定服务器目录；请先配对并选择你的电脑节点');
-    }
-    const checked = body.nodeId
-      ? await checkDirsOnNode(nodes, store, user.id, body.nodeId, want.map(d => d.path))
-      : want.map(d => checkDir(d.path));
-    const dirs: MyAgentDir[] = checked.map((c, i) => {
-      const w = want[i]!;
-      const access = w.access ?? 'write';
-      const mode = access === 'read' || !c.isGitRepo ? 'direct' : (w.mode ?? 'direct');
-      const sparse = w.sparse ?? [];
-      if (sparse.length && !c.isGitRepo) throw new HttpError(400, `${c.path} 不是 git 仓库，不能只检出部分目录`);
-      return { path: c.path, isGitRepo: c.isGitRepo, mode, access, ...(sparse.length ? { sparse } : {}) };
-    });
-    return { ...body, dirs };
-  };
-
-  app.post('/api/my-agents', async req => {
-    const user = requireUser(req);
-    const body = myAgentBody.parse(req.body);
-    return { agent: store.saveMyAgent(user.id, await myAgentInput(user, body)) };
-  });
-
-  app.put('/api/my-agents/:id', async req => {
-    const user = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
-    store.getMyAgent(user.id, id);
-    const body = myAgentBody.parse(req.body);
-    return { agent: store.saveMyAgent(user.id, { ...await myAgentInput(user, body), id }) };
-  });
-
-  app.delete('/api/my-agents/:id', async req => {
-    const user = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
-    const { archived } = store.deleteMyAgent(user.id, id);
-    return { ok: true, archived };
-  });
-
-  // Bring one of my AIs into any group. Each folder defaults to direct editing
-  // (or its preset mode) and may optionally use an isolated worktree or group branch.
-  app.post('/api/groups/:id/my-agents', async req => {
-    const user = requireUser(req);
-    const { id } = z.object({ id: z.string() }).parse(req.params);
-    const actor = requireMember(id, user);
-    const group = store.getGroup(id, user.id);
-    const body = z.object({
-      agentId: z.string(),
-      dirs: z.array(z.object({
-        path: z.string(),
-        mode: dirMode.optional(),
-        access: dirAccess.optional(),
-        base: z.string().trim().max(200).optional(),
-        branch: z.string().trim().max(200).optional(),
-        sparse: sparsePaths.optional(),
-      })).optional(),
-      effort: z.string().optional(),
-      // The model the person picked, from their own computer's list. The Hub
-      // records it as given; whether it can run is decided where it runs.
-      model: z.object({
-        id: z.string().min(1).max(200), model: z.string().max(200).default(''), runtime: z.string().min(1).max(200),
-        provider: z.string().max(100).default(''), client: z.string().max(100).default(''),
-        efforts: z.array(z.string().max(20)).max(20).default([]), defaultEffort: z.string().max(20).default(''),
-      }).optional(),
-      modelPinned: z.boolean().optional(),
-    }).parse(req.body);
-    const agent = store.getMyAgent(user.id, body.agentId);
-    if (agent.nodeId && store.nodeById(agent.nodeId)?.deleted) {
-      throw new HttpError(400, `「${agent.name}」绑定的电脑已被移除，请先在「我的 AI」里重新选择一台电脑`);
-    }
-    if (!agent.nodeId && agent.dirs.length > 0 && user.role !== 'owner') {
-      throw new HttpError(403, '只有创建者可以把绑定了服务器本机目录的 AI 拉进群；请先配对你的电脑节点');
-    }
-    if (store.members(id).some(m => m.myAgentId === agent.id)) throw new HttpError(409, `${agent.name} 已经在这个群里了`);
-    if (group.members.some(m => m.kind === 'agent' && m.name === agent.name)) throw new HttpError(409, `群里已经有叫 ${agent.name} 的成员`);
-    const g8 = id.slice(0, 8);
-    const fallbackBranch = group.featureBranch || `agentchat/${g8}/group`;
-    const plan: MemberDirPlan[] = agent.dirs.map(d => {
-      const want = body.dirs?.find(x => samePath(x.path, d.path));
-      const access = want?.access ?? d.access ?? 'write';
-      const mode = access === 'read' || !d.isGitRepo ? 'direct' : (want?.mode ?? d.mode ?? 'direct');
-      if (mode === 'branch') {
-        const branch = want?.branch?.trim() || fallbackBranch;
-        if (!safeBranch(branch)) throw new HttpError(400, `分支名不对：${branch}`);
-        return { path: d.path, isGitRepo: d.isGitRepo, mode, access, base: want?.base ?? '', branch, sparse: want?.sparse ?? d.sparse ?? [] };
-      }
-      return { path: d.path, isGitRepo: d.isGitRepo, mode, access, base: '', branch: '', sparse: [] };
-    });
-    const { def: d, lookup: defLookup } = await resolveUserDef(agent.defId, agent.nodeId ? [] : agent.dirs.map(x => x.path), user, { nodeId: agent.nodeId, lenientModel: true });
-    if (!d) throw new HttpError(400, `找不到 ${agent.name} 的 AI 成员定义：${agent.defId}`);
-    if (d.problems.length) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
-    const model = (body.model as AgentModel | undefined) ?? (d.model ? (defLookup.get(d.model) ?? catalog.get(d.model)) : undefined);
-    if (!model) throw new HttpError(400, `「${d.name}」的模型 ${d.model ?? '（没写）'} 不在请求里，这台 Hub 上也不认识。先在「我的 AI」里重新选一个模型`);
-    const modelPinned = !!body.modelPinned || (!!body.model && !!d.model && body.model.id !== d.model);
-    const snapshot = {
-      scope: d.scope, name: agent.name, description: d.description, access: d.access, avatar: agent.avatar || d.avatar,
-      instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort,
-      ...(modelPinned ? { modelPinned: true } : {}),
-      ...(d.scope === 'personal' ? { userId: user.id } : {}),
-    };
-    const msgs = store.addAgents(id, [{
-      model, effort: body.effort, def: { id: d.id, snapshot }, myAgentId: agent.id, nodeId: agent.nodeId, addedBy: user.id, dirs: plan,
-    }], actor);
-    hub.groupChanged(id, msgs);
-    const member = store.members(id).find(m => m.myAgentId === agent.id)!;
-    return { group: store.getGroup(id, user.id), memberId: member.id, dirs: plan };
+    const { nodeId } = z.object({ nodeId: z.string().optional() }).parse(req.query);
+    if (nodeId) store.getNode(user.id, nodeId);
+    return { dirs: store.listRecentDirs(user.id, nodeId ?? '') };
   });
 
   registerNodeRoutes(app, {
@@ -581,11 +444,12 @@ export async function buildApp(opts: AppOptions) {
     };
   };
 
-  // Node-first target selection for a def-based group owner: if the caller named a
-  // node, verify ownership & connectivity; if a non-owner omitted nodeId while
-  // having paired node(s), bind to their online node so the owner AI runs on
-  // their own computer instead of falling back to the Hub host.
-  const resolveOwnerNodeId = (user: User, explicit: string | null | undefined): string | null => {
+  // Resolve which computer runs an AI brought in by `user`:
+  //   - Explicit nodeId → verify ownership and that the node is online (404/409).
+  //   - Omitted by non-owner → auto-bind to their online paired node (409 if all paired nodes offline).
+  //     When `requireNodeForMember` is true, non-owners with 0 paired nodes are rejected (403)
+  //     so regular members cannot spawn general-purpose Hub-hosted AIs.
+  const resolveTargetNodeId = (user: User, explicit: string | null | undefined, requireNodeForMember = false): string | null => {
     if (explicit) {
       store.getNode(user.id, explicit);
       if (!nodes.get(explicit)) throw new HttpError(409, '所选电脑节点当前不在线，请先启动你的桌面客户端后再试');
@@ -595,11 +459,60 @@ export async function buildApp(opts: AppOptions) {
       const list = store.listNodes(user.id);
       if (list.length > 0) {
         const online = nodes.onlineForUser(user.id);
-        if (!online) throw new HttpError(409, `「${list[0]!.name}」当前不在线，请先启动你的桌面客户端，或暂不设群主`);
+        if (!online) throw new HttpError(409, `「${list[0]!.name}」当前不在线，请先启动你的桌面客户端后再试`);
         return online.nodeId;
+      }
+      if (requireNodeForMember) {
+        throw new HttpError(403, '只有创建者可以添加服务器本机 AI；请先在「我的电脑」配对你的电脑后再拉 AI 进群');
       }
     }
     return null;
+  };
+
+  // Effective guardrails for a newly added AI member: inherits the computer
+  // node's defaults when running on a node, overridable per join.
+  // On a remote node, ceiling is never null (unbounded), so null falls back to node default.
+  const resolveGuardrails = (
+    nodeId: string | null,
+    over: { ceiling?: PermissionTier | null; shareDiff?: boolean; groupBudgetUsd?: number },
+  ) => {
+    const node = nodeId ? store.nodeById(nodeId) : null;
+    return {
+      ceiling: over.ceiling != null ? over.ceiling : (node ? node.ceiling : null),
+      shareDiff: over.shareDiff !== undefined ? over.shareDiff : (node ? node.shareDiff : true),
+      groupBudgetUsd: over.groupBudgetUsd !== undefined ? over.groupBudgetUsd : (node ? node.groupBudgetUsd : 0),
+    };
+  };
+
+  const agentInputItem = z.object({
+    id: z.string().optional(),
+    def: z.string().optional(),
+    name: name.optional(),
+    modelId: z.string().optional(),
+    effort: z.string().optional(),
+    dirs: z.array(dirInputItem).max(20).optional(),
+    nodeId: z.string().nullable().optional(),
+    ceiling: tier.nullable().optional(),
+    shareDiff: z.boolean().optional(),
+    groupBudgetUsd: z.number().min(0).max(10_000).optional(),
+  }).refine(a => !!a.id !== !!a.def, '每个 AI 选模型或定义其中一个');
+
+  // Resolve a bare model id against either a remote node's catalog or the Hub's catalog.
+  const resolveBareModel = async (modelId: string, nodeId: string | null): Promise<AgentModel> => {
+    if (nodeId) {
+      const nodeCat = await nodes.ensureModels(nodeId);
+      const model = nodeCat?.models.find(m => m.id === modelId);
+      if (!model) throw new HttpError(400, `这台电脑上没有模型：${modelId}`);
+      const rt = nodeCat?.runtimes.find(r => r.runtime === model.runtime);
+      if (rt && !rt.available) throw new HttpError(400, `${modelId} 暂不可用：${rt.reason ?? ''}`);
+      return model;
+    }
+    if (!catalog.get(modelId)) await catalog.refreshIfStale();
+    const model = catalog.get(modelId);
+    if (!model) throw new HttpError(400, `未知模型：${modelId}`);
+    const rt = catalog.snapshot().runtimes.find(r => r.runtime === model.runtime);
+    if (rt && !rt.available) throw new HttpError(400, `${modelId} 暂不可用：${rt.reason ?? ''}`);
+    return model;
   };
 
   // ---- group owner (orchestrator): optional, at most one ----
@@ -613,32 +526,37 @@ export async function buildApp(opts: AppOptions) {
     const body = z.object({
       def: z.string().optional(),
       memberId: z.string().optional(),
+      name: name.optional(),
       modelId: z.string().optional(),
       effort: z.string().optional(),
       dirs: z.array(dirInputItem).max(20).optional(),
       nodeId: z.string().nullable().optional(),
+      ceiling: tier.nullable().optional(),
+      shareDiff: z.boolean().optional(),
+      groupBudgetUsd: z.number().min(0).max(10_000).optional(),
     }).refine(b => !!b.def !== !!b.memberId, '选一个角色，或群里已有的一个 AI').parse(req.body);
     const current = store.owner(id);
     if (current) throw new HttpError(409, `群主已经是 ${current.name}，一个群只能有一个群主。先取消再设置`);
     const msgs: Message[] = [];
     let memberId = body.memberId;
     if (body.def) {
-      const nodeId = resolveOwnerNodeId(user, body.nodeId);
+      const nodeId = resolveTargetNodeId(user, body.nodeId, false);
       const fallbackBranch = group.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
       const dirs = await resolveMemberDirs(user, nodeId, body.dirs ?? [], fallbackBranch);
       const projDirs = [...dirs.filter(() => !nodeId).map(d => d.path), ...groupProjectDirs(id)];
       const pick = await defPick(body.def, projDirs, user, { effort: body.effort, modelId: body.modelId, nodeId });
-      if (store.members(id).some(m => m.kind === 'agent' && m.name === pick.def.snapshot.name)) {
-        throw new HttpError(409, `群里已经有叫 ${pick.def.snapshot.name} 的成员`);
+      const displayName = body.name ?? pick.def.snapshot.name;
+      if (store.members(id).some(m => m.name === displayName)) {
+        throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
       }
+      const guard = resolveGuardrails(nodeId, body);
       const before = new Set(store.members(id).map(m => m.id));
-      msgs.push(...store.addAgents(id, [{ ...pick, nodeId, addedBy: user.id, dirs }], actor));
+      msgs.push(...store.addAgents(id, [{ ...pick, name: displayName, nodeId, addedBy: user.id, dirs, ...guard }], actor));
       memberId = store.members(id).find(m => !before.has(m.id) && m.kind === 'agent')!.id;
     } else {
       const m = store.getMember(id, memberId!);
       // An AI someone else brought in becomes the owner only with its owner's say.
-      const mine = m.myAgentId ? store.myAgentOf(m.myAgentId)?.userId : undefined;
-      if (mine && mine !== user.id) throw new HttpError(403, `${m.name} 属于别人，只有它的主人可以把它设为群主`);
+      if (m.agentOwnerId && m.agentOwnerId !== user.id) throw new HttpError(403, `${m.name} 属于别人，只有它的主人可以把它设为群主`);
     }
     msgs.push(store.setOwner(id, memberId!, actor, user.id));
     hub.groupChanged(id, msgs);
@@ -665,23 +583,20 @@ export async function buildApp(opts: AppOptions) {
       permission: tier.optional(),
       collabFlow: z.boolean().default(false),
       featureBranch: z.string().trim().max(200).optional(),
-      // Optional initial owner AI (e.g. captain or any role), with optional working dirs and model override.
+      // Optional initial owner AI (e.g. captain or any role), with optional working dirs, model override, and guardrails.
       owner: z.object({
         def: z.string(),
+        name: name.optional(),
         modelId: z.string().optional(),
         effort: z.string().optional(),
         dirs: z.array(dirInputItem).max(20).optional(),
         nodeId: z.string().nullable().optional(),
+        ceiling: tier.nullable().optional(),
+        shareDiff: z.boolean().optional(),
+        groupBudgetUsd: z.number().min(0).max(10_000).optional(),
       }).optional(),
-      // Optional initial non-owner AI(s) (Hub owner only; e.g. single-AI quick chat).
-      agents: z.array(z.object({
-        id: z.string().optional(),
-        def: z.string().optional(),
-        modelId: z.string().optional(),
-        effort: z.string().optional(),
-        dirs: z.array(dirInputItem).max(20).optional(),
-        nodeId: z.string().nullable().optional(),
-      }).refine(a => !!a.id !== !!a.def, '每个 AI 选模型或定义其中一个')).max(8).optional(),
+      // Optional initial non-owner AI(s) (runs on Hub for owner, or on caller's online node).
+      agents: z.array(agentInputItem).max(8).optional(),
       starterDocs: z.boolean().default(false),
       requirement: z.string().max(DOC_LIMITS.body).default(''),
     }).parse(req.body);
@@ -692,31 +607,39 @@ export async function buildApp(opts: AppOptions) {
     if (body.permission === 'bypass' && user.role !== 'owner') {
       throw new HttpError(403, '只有创建者可以开启「全部放行」');
     }
-    if (body.agents?.length && user.role !== 'owner') {
-      throw new HttpError(403, '只有创建者可以添加本机共享 AI；建群后可以从「我的 AI」拉入你的 AI');
-    }
     const tempBranch = body.featureBranch?.trim() || 'agentchat/group';
-    const ownerNodeId = body.owner ? resolveOwnerNodeId(user, body.owner.nodeId) : null;
+    const ownerNodeId = body.owner ? resolveTargetNodeId(user, body.owner.nodeId, false) : null;
     const ownerDirs = body.owner ? await resolveMemberDirs(user, ownerNodeId, body.owner.dirs ?? [], tempBranch) : [];
     const ownerPick = body.owner
       ? await defPick(body.owner.def, ownerNodeId ? [] : ownerDirs.map(d => d.path), user, { effort: body.owner.effort, modelId: body.owner.modelId, nodeId: ownerNodeId })
       : null;
+    const ownerGuard = body.owner ? resolveGuardrails(ownerNodeId, body.owner) : null;
 
-    const agentPlans: { pick: { model: AgentModel; effort?: string; def?: { id: string; snapshot: Awaited<ReturnType<typeof defPick>>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[] }[] = [];
+    const plannedNames = new Set<string>([user.name]);
+    if (ownerPick) {
+      const ownerDisplayName = body.owner?.name ?? ownerPick.def.snapshot.name;
+      if (plannedNames.has(ownerDisplayName)) throw new HttpError(409, `群里已经有叫 ${ownerDisplayName} 的成员`);
+      plannedNames.add(ownerDisplayName);
+    }
+
+    const agentPlans: { pick: { model: AgentModel; name?: string; effort?: string; def?: { id: string; snapshot: Awaited<ReturnType<typeof defPick>>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
     if (body.agents?.length) {
-      if (body.agents.some(a => a.id && !catalog.get(a.id))) await catalog.refreshIfStale();
-      const catalogNow = catalog.snapshot();
       for (const a of body.agents) {
-        const nodeId = a.nodeId ?? null;
+        const nodeId = resolveTargetNodeId(user, a.nodeId, true);
         const dirs = await resolveMemberDirs(user, nodeId, a.dirs ?? [], tempBranch);
+        const guard = resolveGuardrails(nodeId, a);
         if (a.def) {
-          agentPlans.push({ pick: await defPick(a.def, nodeId ? [] : dirs.map(d => d.path), user, { effort: a.effort, modelId: a.modelId, nodeId }), nodeId, dirs });
+          const picked = await defPick(a.def, nodeId ? [] : dirs.map(d => d.path), user, { effort: a.effort, modelId: a.modelId, nodeId });
+          const displayName = a.name ?? picked.def.snapshot.name;
+          if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
+          plannedNames.add(displayName);
+          agentPlans.push({ pick: { ...picked, name: displayName }, nodeId, dirs, guard });
         } else {
-          const model = catalog.get(a.id!);
-          if (!model) throw new HttpError(400, `未知模型：${a.id}`);
-          const rt = catalogNow.runtimes.find(r => r.runtime === model.runtime);
-          if (rt && !rt.available) throw new HttpError(400, `${a.id} 暂不可用：${rt.reason ?? ''}`);
-          agentPlans.push({ pick: { model, effort: a.effort }, nodeId, dirs });
+          const model = await resolveBareModel(a.id!, nodeId);
+          const displayName = a.name ?? model.id;
+          if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
+          plannedNames.add(displayName);
+          agentPlans.push({ pick: { model, name: displayName, effort: a.effort }, nodeId, dirs, guard });
         }
       }
     }
@@ -734,13 +657,13 @@ export async function buildApp(opts: AppOptions) {
       msgs.push(store.systemNotice(id, `📄 ${user.name} 建好了资料：${docs.map(d => d.path).join('、')}。${body.requirement.trim() ? '需求已经写进 需求.md，' : ''}各方按资料对齐推进`, []));
     }
     const me = store.memberForUser(id, user.id)!;
-    if (ownerPick) {
-      msgs.push(...store.addAgents(id, [{ ...ownerPick, nodeId: ownerNodeId, addedBy: user.id, dirs: fixBranch(ownerDirs) }], me));
+    if (ownerPick && ownerGuard) {
+      msgs.push(...store.addAgents(id, [{ ...ownerPick, ...(body.owner?.name ? { name: body.owner.name } : {}), nodeId: ownerNodeId, addedBy: user.id, dirs: fixBranch(ownerDirs), ...ownerGuard }], me));
       const picked = store.members(id).find(m => m.kind === 'agent');
       if (picked) msgs.push(store.setOwner(id, picked.id, me, user.id));
     }
     if (agentPlans.length) {
-      msgs.push(...store.addAgents(id, agentPlans.map(p => ({ ...p.pick, nodeId: p.nodeId, addedBy: user.id, dirs: fixBranch(p.dirs) })), me));
+      msgs.push(...store.addAgents(id, agentPlans.map(p => ({ ...p.pick, nodeId: p.nodeId, addedBy: user.id, dirs: fixBranch(p.dirs), ...p.guard })), me));
     }
     hub.groupChanged(id, msgs);
     return { group: store.getGroup(id, user.id) };
@@ -803,8 +726,7 @@ export async function buildApp(opts: AppOptions) {
     if (body.phase !== undefined) { const n = store.setPhase(id, body.phase, actor.name); if (n) msgs.push(n); }
     if (body.ownerId !== undefined) {
       const target = store.getMember(id, body.ownerId);
-      const mine = target.myAgentId ? store.myAgentOf(target.myAgentId)?.userId : undefined;
-      if (mine && mine !== user.id) throw new HttpError(403, `${target.name} 属于别人，只有它的主人可以把它设为群主`);
+      if (target.agentOwnerId && target.agentOwnerId !== user.id) throw new HttpError(403, `${target.name} 属于别人，只有它的主人可以把它设为群主`);
       msgs.push(store.setOwner(id, body.ownerId, actor));
     }
     if (body.budgetUsd !== undefined) { msgs.push(store.setBudget(id, body.budgetUsd, actor)); runner.budgetChanged(id); }
@@ -819,24 +741,20 @@ export async function buildApp(opts: AppOptions) {
     return { group: store.getGroup(id, user.id) };
   });
 
+  // Unified "add members" endpoint:
+  //   - Any group member can pull their own AIs in (Hub owner locally or on a node;
+  //     regular members on their paired online node — never onto Hub host).
+  //   - Inviting human colleagues (`userIds`) requires group admin.
   app.post('/api/groups/:id/members', async req => {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    const actor = requireGroupAdmin(id, user);
+    const actor = requireMember(id, user);
     const body = z.object({
       userIds: z.array(z.string()).default([]),
-      // id: a model from the catalog; def: an AI member definition file (by id).
-      agents: z.array(z.object({
-        id: z.string().optional(),
-        def: z.string().optional(),
-        modelId: z.string().optional(),
-        effort: z.string().optional(),
-        dirs: z.array(dirInputItem).max(20).optional(),
-        nodeId: z.string().nullable().optional(),
-      }).refine(a => !!a.id !== !!a.def, '每个 AI 选模型或定义其中一个')).default([]),
+      agents: z.array(agentInputItem).default([]),
     }).refine(b => b.userIds.length + b.agents.length > 0, '至少选择一个成员').parse(req.body);
-    if (body.agents.length > 0 && user.role !== 'owner') {
-      throw new HttpError(403, '只有创建者可以添加本机共享 AI；你可以邀请同事，每人从「我的 AI」拉入自己的 AI');
+    if (body.userIds.length > 0 && !isGroupAdmin(id, user)) {
+      throw new HttpError(403, '只有群创建者或管理员可以邀请同事进群');
     }
     const users = body.userIds.map(uid => {
       const u = auth.getUser(uid);
@@ -844,34 +762,44 @@ export async function buildApp(opts: AppOptions) {
       if (u.disabled) throw new HttpError(400, `${u.name} 的账号已停用`);
       return { id: u.id, name: u.name, role: u.role };
     });
-    // Only look again (slow) when a requested model is not known yet.
-    if (body.agents.some(a => a.id && !catalog.get(a.id))) await catalog.refreshIfStale();
-    const catalogNow = catalog.snapshot();
     const gCur = store.getGroup(id, user.id);
+    for (const u of users) {
+      if (gCur.members.some(m => m.userId !== u.id && m.name === u.name)) {
+        throw new HttpError(409, `群里已经有叫 ${u.name} 的成员，请先移出或改名后再邀请`);
+      }
+    }
+    const existingNames = new Set([...gCur.members.map(m => m.name), ...users.map(u => u.name)]);
     const fallbackBranch = gCur.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
     const baseProjDirs = groupProjectDirs(id);
     const picks = [];
     for (const a of body.agents) {
-      const nodeId = a.nodeId ?? null;
+      const nodeId = resolveTargetNodeId(user, a.nodeId, true);
       const dirs = await resolveMemberDirs(user, nodeId, a.dirs ?? [], fallbackBranch);
+      const guard = resolveGuardrails(nodeId, a);
       if (a.def) {
         const projDirs = [...(nodeId ? [] : dirs.map(d => d.path)), ...baseProjDirs];
-        picks.push({ ...await defPick(a.def, projDirs, user, { effort: a.effort, modelId: a.modelId, nodeId }), nodeId, addedBy: user.id, dirs });
+        const picked = await defPick(a.def, projDirs, user, { effort: a.effort, modelId: a.modelId, nodeId });
+        const displayName = a.name ?? picked.def.snapshot.name;
+        if (existingNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
+        existingNames.add(displayName);
+        picks.push({ ...picked, name: displayName, nodeId, addedBy: user.id, dirs, ...guard });
       } else {
-        const model = catalog.get(a.id!);
-        if (!model) throw new HttpError(400, `未知模型：${a.id}`);
-        const rt = catalogNow.runtimes.find(r => r.runtime === model.runtime);
-        if (rt && !rt.available) throw new HttpError(400, `${a.id} 暂不可用：${rt.reason ?? ''}`);
-        picks.push({ model, effort: a.effort, nodeId, addedBy: user.id, dirs });
+        const model = await resolveBareModel(a.id!, nodeId);
+        const displayName = a.name ?? model.id;
+        if (existingNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
+        existingNames.add(displayName);
+        picks.push({ model, name: displayName, effort: a.effort, nodeId, addedBy: user.id, dirs, ...guard });
       }
     }
+    const before = new Set(store.members(id).map(m => m.id));
     const msgs = [...store.addHumans(id, users, actor), ...store.addAgents(id, picks, actor)];
+    const memberIds = store.members(id).filter(m => !before.has(m.id) && m.kind === 'agent').map(m => m.id);
     const group = store.getGroup(id, user.id);
     // New human members should see the folder this group sits in.
     const folder = group.folderId ? store.getFolder(group.folderId) : null;
     if (folder) for (const u of users) hub.send(u.id, { type: 'folder.upserted', folder });
     hub.groupChanged(id, msgs);
-    return { group };
+    return { group, memberIds };
   });
 
   app.patch('/api/groups/:id/members/:memberId', async req => {
@@ -881,33 +809,49 @@ export async function buildApp(opts: AppOptions) {
     const body = z.object({
       effort: z.string().optional(),
       dirs: z.array(dirInputItem).max(20).optional(),
-    }).refine(b => b.effort !== undefined || b.dirs !== undefined, '至少修改一项').parse(req.body);
+      ceiling: tier.nullable().optional(),
+      shareDiff: z.boolean().optional(),
+      groupBudgetUsd: z.number().min(0).max(10_000).optional(),
+    }).refine(b => Object.values(b).some(v => v !== undefined), '至少修改一项').parse(req.body);
     const target = store.getMember(id, memberId);
     if (target.kind !== 'agent') throw new HttpError(400, '只能修改 AI 成员的设置');
+    const mNodeId = store.nodeOfMember(memberId);
     const canEditMember = user.role === 'owner' || target.agentOwnerId === user.id;
     if (!canEditMember) throw new HttpError(403, '只有这个 AI 的主人或创建者可以修改它的设置');
+    // Actual execution host determines who controls dirs & guardrails:
+    // remote-node AI belongs to its node owner; Hub-hosted AI belongs to Hub owner.
+    const isAiOwner = mNodeId ? target.agentOwnerId === user.id : user.role === 'owner';
     const msgs: Message[] = [];
     if (body.effort !== undefined) {
-      const mNodeId = store.nodeOfMember(memberId);
       const modelKey = target.def?.modelId ?? target.name;
       const nodeCat = mNodeId ? await nodes.ensureModels(mNodeId) : undefined;
-      const modelMeta = nodeCat?.models.find(m => m.id === modelKey) ?? catalog.get(modelKey);
+      const findModel = (list: AgentModel[] | undefined) =>
+        list?.find(m => m.id === modelKey) ?? (target.model ? list?.find(m => m.id === target.model || m.model === target.model) : undefined);
+      const modelMeta = findModel(nodeCat?.models) ?? catalog.get(modelKey) ?? findModel(catalog.snapshot().models);
       msgs.push(store.setEffort(id, memberId, body.effort, actor, modelMeta));
     }
     if (body.dirs !== undefined) {
-      if (target.agentOwnerId && target.agentOwnerId !== user.id) {
-        throw new HttpError(403, '只有这个 AI 的主人可以修改它的工作目录');
-      }
+      if (!isAiOwner) throw new HttpError(403, '只有这个 AI 的主人可以修改它的工作目录');
       if (runner.isRunning(memberId) || target.state === 'busy') {
         throw new HttpError(409, `${target.name} 正在工作，等它这一轮结束或先停止它再修改目录`);
       }
-      const nodeId = store.nodeOfMember(memberId);
       const group = store.getGroup(id, user.id);
       const fallbackBranch = group.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
-      const plan = await resolveMemberDirs(user, nodeId, body.dirs, fallbackBranch);
-      store.saveMemberDirs(id, memberId, plan, !nodeId ? user.id : undefined);
+      const plan = await resolveMemberDirs(user, mNodeId, body.dirs, fallbackBranch);
+      store.saveMemberDirs(id, memberId, plan, user.id);
       const fmt = (d: MemberDirPlan) => `${d.path}${d.access === 'read' ? '（只读参考）' : d.mode === 'worktree' ? '（worktree）' : d.mode === 'branch' ? `（分支 ${d.branch}）` : ''}`;
       msgs.push(store.systemNotice(id, `${actor.name} 更新了 ${target.name} 的工作目录${plan.length ? '：' + plan.map(fmt).join('、') : '（已清空）'}`));
+    }
+    if (body.ceiling !== undefined || body.shareDiff !== undefined || body.groupBudgetUsd !== undefined) {
+      if (!isAiOwner) throw new HttpError(403, '只有这个 AI 的主人可以修改它的防护设置');
+      if (mNodeId && body.ceiling === null) throw new HttpError(400, '远程电脑上的 AI 必须设置权限上限');
+      store.updateMemberGuardrails(id, memberId, {
+        ...(body.ceiling !== undefined ? { ceiling: body.ceiling } : {}),
+        ...(body.shareDiff !== undefined ? { shareDiff: body.shareDiff } : {}),
+        ...(body.groupBudgetUsd !== undefined ? { groupBudgetUsd: body.groupBudgetUsd } : {}),
+      });
+      if (body.groupBudgetUsd !== undefined) runner.budgetChanged(id);
+      if (body.ceiling !== undefined) runner.permissionChanged(id, store.permission(id), user.name);
     }
     hub.groupChanged(id, msgs);
     return { group: store.getGroup(id, user.id) };

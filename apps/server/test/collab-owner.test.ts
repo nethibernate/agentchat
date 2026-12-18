@@ -58,7 +58,7 @@ async function group() {
   return g.id as string;
 }
 
-// bob's own role, saved in his personal folder, and an AI of his built on it (running on bob's node).
+// bob's own role, saved on bob's node, and a local dir allowed on bob's node.
 async function bobsAgent(name: string) {
   const id = 'bob-role' + ++n;
   const r = await bob.req('PUT', '/api/defs/file', {
@@ -70,17 +70,15 @@ async function bobsAgent(name: string) {
   mkdirSync(dir);
   writeFileSync(join(dir, 'a.txt'), 'x');
   bobAllowed.push(dir);
-  const a = await bob.req('POST', '/api/my-agents', { name, defId: id, dirs: [dir], nodeId: bobNodeId });
-  assert.equal(a.status, 200, JSON.stringify(a.data));
-  return { agent: a.data.agent as any, dir, roleId: id };
+  return { name, dir, roleId: id };
 }
 
 const members = async (gid: string) => (await h.group(gid)).members as any[];
 
 test('a collaboration group starts without an owner, and an AI nobody @s stays quiet', async () => {
   const gid = await group();
-  const { agent, dir } = await bobsAgent('服务器AI');
-  assert.equal((await bob.req('POST', `/api/groups/${gid}/my-agents`, { agentId: agent.id, dirs: [{ path: dir, mode: 'direct' }] })).status, 200);
+  const { name, dir, roleId } = await bobsAgent('服务器AI');
+  assert.equal((await bob.req('POST', `/api/groups/${gid}/members`, { agents: [{ def: roleId, name, nodeId: bobNodeId, dirs: [{ path: dir, mode: 'direct' }] }] })).status, 200);
   assert.equal((await h.group(gid)).ownerId, null);
   await h.say(gid, '大家看下这个需求');
   await new Promise(r => setTimeout(r, 200));
@@ -107,8 +105,8 @@ test('any member can bring in the one owner; a second is refused until the first
 
 test('only the AI\'s owner may make it the group owner', async () => {
   const gid = await group();
-  const { agent, dir } = await bobsAgent('策划AI');
-  await bob.req('POST', `/api/groups/${gid}/my-agents`, { agentId: agent.id, dirs: [{ path: dir, mode: 'direct' }] });
+  const { name, dir, roleId } = await bobsAgent('策划AI');
+  await bob.req('POST', `/api/groups/${gid}/members`, { agents: [{ def: roleId, name, nodeId: bobNodeId, dirs: [{ path: dir, mode: 'direct' }] }] });
   const mid = (await members(gid)).find(m => m.name === '策划AI').id;
   assert.equal((await h.owner.req('POST', `/api/groups/${gid}/owner`, { memberId: mid })).status, 403);
   assert.equal((await bob.req('POST', `/api/groups/${gid}/owner`, { memberId: mid })).status, 200);
@@ -125,8 +123,8 @@ test('a member who did not set the owner cannot take it away', async () => {
 
 test('an AI\'s approval goes to its owner: the creator cannot decide it, and bob cannot set "always allow"', async () => {
   const gid = await group();
-  const { agent, dir } = await bobsAgent('改代码AI');
-  await bob.req('POST', `/api/groups/${gid}/my-agents`, { agentId: agent.id, dirs: [{ path: dir, mode: 'direct' }] });
+  const { name, dir, roleId } = await bobsAgent('改代码AI');
+  await bob.req('POST', `/api/groups/${gid}/members`, { agents: [{ def: roleId, name, nodeId: bobNodeId, dirs: [{ path: dir, mode: 'direct' }] }] });
   let got: unknown;
   bobScript = async function* (req) { got = await bash(req, 'git push origin main'); yield* reply('ok'); };
   await h.say(gid, '@改代码AI 推上去');

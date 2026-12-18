@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BranchOpResult, DefLibrary, Group, GroupBranch, Member, Message, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { BranchOpResult, DefLibrary, Group, GroupBranch, Member, Message, RecentDir, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import { canManageGroup, DEF_SCOPE_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
@@ -8,7 +8,8 @@ import { DocsPane } from './Docs.tsx';
 import { liveStep } from './Process.tsx';
 import { DrawerList, itemsOf } from './Attention.tsx';
 import { Avatar, ContextLine, ago, hasEfforts, modelLine, repoName, setEffort, stopAgent, working } from './parts.tsx';
-import { DirListEditor, Modal, serializeDirDrafts, toDirDrafts, useSubmit, type DirDraft } from './Modals.tsx';
+import { DirListEditor, GuardrailsEditor, Modal, serializeDirDrafts, toDirDrafts, useSubmit, type DirDraft, type GuardrailDraft } from './Modals.tsx';
+import { desktop } from './desktop.ts';
 import { Icon } from './Icon.tsx';
 import { useLayout } from './theme/ThemeProvider.tsx';
 
@@ -206,7 +207,7 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
           const st = memberStatus(m, g);
           const live = m.kind === 'agent' && m.state === 'busy' ? liveStep(working(messages, m.id), (g.approvals ?? []).find(a => a.memberId === m.id)) : null;
           const canEditEffort = m.kind === 'agent' && (isOwner || m.agentOwnerId === me.id);
-          const canEditDirs = m.kind === 'agent' && (m.agentOwnerId ? m.agentOwnerId === me.id : isOwner);
+          const canEditDirs = m.kind === 'agent' && (m.nodeId ? m.agentOwnerId === me.id : isOwner);
           const canRemove = m.kind === 'agent' && m.state !== 'busy' && (canManage || m.agentOwnerId === me.id || (g.ownerBy === me.id && m.id === g.ownerId) || m.def?.addedBy === me.id);
           const dirs = m.dirs ?? [];
           return (
@@ -248,7 +249,7 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
                         );
                       }) : <span className="muted small">未绑目录</span>}
                       {canEditDirs && m.state !== 'busy' && (
-                        <button className="link-btn" title={`编辑 ${m.name} 绑定的目录和写入模式`} onClick={() => setEditingDirs(m)}>设置目录</button>
+                        <button className="link-btn" title={`编辑 ${m.name} 的目录与个人防护设置`} onClick={() => setEditingDirs(m)}>设置</button>
                       )}
                     </div>
                   </>
@@ -279,39 +280,69 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
         {' '}每个 AI 仅读写自己绑定的目录，默认直接修改；危险命令交由各自的主人审批。
       </p>
       {saving && <SaveMemberModal g={g} m={saving} onClose={() => setSaving(null)} />}
-      {editingDirs && <MemberDirsModal g={g} m={editingDirs} onClose={() => setEditingDirs(null)} />}
+      {editingDirs && <MemberSettingsModal g={g} m={editingDirs} onClose={() => setEditingDirs(null)} />}
     </>
   );
 }
 
-// Edit one AI member's bound directories, write mode (direct/worktree/branch), and read-only ref dirs.
-function MemberDirsModal({ g, m, onClose }: { g: Group; m: Member; onClose: () => void }) {
-  const recentDirs = useStore(s => s.recentDirs);
+// Edit one AI member's bound directories, write mode, and personal guardrails.
+function MemberSettingsModal({ g, m, onClose }: { g: Group; m: Member; onClose: () => void }) {
+  const hubRecentDirs = useStore(s => s.recentDirs);
+  const [nodeRecentDirs, setNodeRecentDirs] = useState<RecentDir[]>([]);
+  const [allowFor, setAllowFor] = useState<string | undefined>(undefined);
   const [dirs, setDirs] = useState<DirDraft[]>(() => toDirDrafts(m.dirs ?? []));
+  const [guard, setGuard] = useState<GuardrailDraft>(() => ({
+    ceiling: m.ceiling ?? null,
+    shareDiff: m.shareDiff ?? !m.nodeId,
+    budget: String(m.groupBudgetUsd ?? 0),
+  }));
   const ownerMember = g.members.find(x => x.id === g.ownerId && x.id !== m.id);
   const ownerDirs = ownerMember && (ownerMember.nodeId ?? null) === (m.nodeId ?? null) ? (ownerMember.dirs ?? []) : [];
   const groupDirs = g.members.flatMap(x => (x.kind === 'agent' && (x.nodeId ?? null) === (m.nodeId ?? null) ? (x.dirs ?? []).map(d => d.path) : []));
-  const quickDirs = !m.nodeId ? [...new Set([...groupDirs, ...recentDirs.map(r => r.path)])] : [...new Set(groupDirs)];
-  useEffect(() => { if (!m.nodeId) void actions.loadRecentDirs(); }, [m.nodeId]);
+  const recentList = m.nodeId ? nodeRecentDirs : hubRecentDirs;
+  const quickDirs = [...new Set([...groupDirs, ...recentList.map(r => r.path)])];
 
+  useEffect(() => {
+    if (!m.nodeId) {
+      void actions.loadRecentDirs();
+      return;
+    }
+    api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(m.nodeId)}`)
+      .then(r => setNodeRecentDirs(r.dirs)).catch(() => {});
+    if (desktop) {
+      desktop.node.status().then(st => {
+        if (st?.paired && st.nodeId === m.nodeId) setAllowFor(m.nodeId!);
+      }).catch(() => {});
+    }
+  }, [m.nodeId]);
+
+  const initialDirs = serializeDirDrafts(toDirDrafts(m.dirs ?? []));
   const { busy, error, run } = useSubmit(async () => {
+    const nextDirs = serializeDirDrafts(dirs);
+    const dirsChanged = JSON.stringify(nextDirs) !== JSON.stringify(initialDirs);
     const r = await api<{ group: Group }>('PATCH', `/api/groups/${g.id}/members/${m.id}`, {
-      dirs: serializeDirDrafts(dirs),
+      ...(dirsChanged ? { dirs: nextDirs } : {}),
+      ceiling: guard.ceiling,
+      shareDiff: guard.shareDiff,
+      groupBudgetUsd: Math.max(0, Number(guard.budget) || 0),
     });
     actions.onEvent({ type: 'group.upserted', group: r.group });
-    void actions.loadRecentDirs();
+    if (dirsChanged && !m.nodeId) void actions.loadRecentDirs();
     onClose();
   });
 
   return (
-    <Modal title={`设置 ${m.name} 的目录`} size="md" onClose={onClose}
-      sub={m.node ? `目录将在「${m.node.name}」上校验，必须是该电脑已放行的路径。` : '改动立即对下一轮对话生效；支持绑定主工作目录和只读参考目录。'}>
+    <Modal title={`${m.name} 设置`} size="md" onClose={onClose}
+      sub={m.node ? `目录将在「${m.node.name}」上校验，必须是该电脑已放行的路径。` : '改动立即对下一轮对话生效；支持绑定主工作目录、只读参考目录与本群个人防护。'}>
       <div className="field">
+        <label className="field-label"><span>工作目录与只读参考目录</span></label>
         <DirListEditor dirs={dirs} onChange={setDirs} quickDirs={quickDirs}
-          ownerDirs={!m.nodeId ? ownerDirs : undefined} nodeId={m.nodeId}
+          ownerDirs={ownerDirs} nodeId={m.nodeId} allowFor={allowFor}
           allowMode={m.def?.access !== 'read'}
           hint="默认「直接修改」：改动直接落在真实目录，不锁其他群聊；需要隔离时可选 worktree 或本群分支。" />
       </div>
+      <GuardrailsEditor value={guard} onChange={setGuard} allowUnsetCeiling={!m.nodeId} isRemoteNode={!!m.nodeId}
+        onNodeDefaults={m.nodeId ? () => { onClose(); actions.openModal('computers'); } : undefined} />
       {error && <div className="error">{error}</div>}
       <div className="modal-foot"><button type="button" className="btn ghost" onClick={onClose}>取消</button>
         <button type="button" className="btn primary" disabled={busy} onClick={run}>保存</button></div>
@@ -530,7 +561,7 @@ function Worktrees({ g }: { g: Group }) {
         <span>{usage === null ? '正在计算占用…' : total ? `共占 ${fmtBytes(total)}` : '没有占用空间'}
           {allDone && total > 0 && <small>任务都完成了，可以清理工作副本释放空间</small>}</span>
         {mine.length > 0 && <button className="btn sm" disabled={busy} onClick={() => clean(me.role === 'owner' ? undefined : [...new Set(mine.map(w => w.memberId))])}>
-          {busy ? '清理中…' : me.role === 'owner' ? '全部清理' : '清理我的 AI 的'}</button>}
+          {busy ? '清理中…' : me.role === 'owner' ? '全部清理' : '清理我拉入的'}</button>}
       </div>
       <ul className="worktrees">
         {g.worktrees.map(w => {

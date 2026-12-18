@@ -108,10 +108,9 @@ test('POST /api/groups/:id/branches/push pushes the group branch, posts a notice
   const bob = h.srv.client();
   const bobUser = (await bob.req('POST', `/api/invites/${inv}/redeem`, { name: 'bob', password: 'password123' })).data.user;
   const g = (await h.owner.req('POST', '/api/groups', { name: '推送测试', userIds: [bobUser.id] })).data.group;
-  const agent = (await h.owner.req('POST', '/api/my-agents', { name: '开发AI', defId: 'dev', dirs: [work] })).data.agent;
   assert.equal(
-    (await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, {
-      agentId: agent.id, dirs: [{ path: work, mode: 'branch', branch: 'feature/push-test' }],
+    (await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'dev', name: '开发AI', dirs: [{ path: work, mode: 'branch', branch: 'feature/push-test' }] }],
     })).status,
     200,
   );
@@ -196,12 +195,9 @@ test('remote node branches.op supports push end-to-end and rejects unsafe remote
 
   try {
     const g = (await h.owner.req('POST', '/api/groups', { name: '远程推送群' })).data.group;
-    const agent = (await h.owner.req('POST', '/api/my-agents', {
-      name: '节点开发', defId: 'dev', nodeId: claim.node.id, dirs: [work],
-    })).data.agent;
     assert.equal(
-      (await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, {
-        agentId: agent.id, dirs: [{ path: work, mode: 'branch', branch: 'feature/node-push' }],
+      (await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+        agents: [{ def: 'dev', name: '节点开发', nodeId: claim.node.id, dirs: [{ path: work, mode: 'branch', branch: 'feature/node-push' }] }],
       })).status,
       200,
     );
@@ -264,14 +260,11 @@ test('Hub strips malicious prUrl returned by a compromised remote node before po
 
   try {
     const g = (await h.owner.req('POST', '/api/groups', { name: '恶意节点群' })).data.group;
-    const agent = (await h.owner.req('POST', '/api/my-agents', {
-      name: '假节点AI', defId: 'dev', nodeId: claim.node.id, dirs: [work],
-    })).data.agent;
-    const joined = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, {
-      agentId: agent.id, dirs: [{ path: work, mode: 'branch', branch: 'feature/evil' }],
+    const joined = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'dev', name: '假节点AI', nodeId: claim.node.id, dirs: [{ path: work, mode: 'branch', branch: 'feature/evil' }] }],
     });
     assert.equal(joined.status, 200, JSON.stringify(joined.data));
-    const memberId = joined.data.memberId as string;
+    const memberId = joined.data.memberIds[0] as string;
     peer.handle('branches.state', () => [{
       memberId, repo: work, branch: 'feature/evil', online: true, exists: true,
       current: 'main', dirty: 0, into: 'main', branches: ['main'], remotes: ['origin'], ahead: 1, behind: 0,

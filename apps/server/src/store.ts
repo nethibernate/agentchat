@@ -5,7 +5,7 @@ import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import type {
   AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFolder, GroupState,
-  Member, MemberDirPlan, Message, MessageMeta, MyAgent, MyAgentDir, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, RecentDir, Task, WorktreeInfo,
+  Member, MemberDirPlan, Message, MessageMeta, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, RecentDir, Task, WorktreeInfo,
 } from '@agentchat/shared';
 import { AUTO_AVATARS, COLLAB_PHASES, DOC_LIMITS, DOC_PATH, mentionsAll, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 import type { WorktreeSave } from './agents/workspace.ts';
@@ -41,7 +41,7 @@ const toMessage = (r: Row): Message => ({
   createdAt: Number(r.created_at),
 });
 
-const MEMBER_COLS = 'id, kind, user_id, my_agent_id, node_id, added_by, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, avatar';
+const MEMBER_COLS = 'id, kind, user_id, node_id, added_by, ceiling, share_diff, group_budget_usd, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, avatar';
 
 // Approval requests are stored as messages but are not part of the chat: the
 // message list, unread counts and what AI members read leave them out.
@@ -62,10 +62,6 @@ export interface DefSnapshot {
   effort: string;
   userId?: string;     // scope 'personal': whose role it is, so later turns read the same file
   addedBy?: string;    // user who brought this def-based member into the group
-  sourceMyAgentId?: string; // personal AI that spawned this member (via owner invite/create)
-  ceiling?: PermissionTier; // inherited permission ceiling
-  shareDiff?: boolean;      // inherited diff privacy setting
-  groupBudgetUsd?: number;  // inherited per-group budget cap
 }
 
 const snapshotOf = (r: Row): DefSnapshot | null => {
@@ -76,13 +72,18 @@ const snapshotOf = (r: Row): DefSnapshot | null => {
 const toMember = (r: Row): Member => {
   const snap = snapshotOf(r);
   const addedBy = (r.added_by as string | null) ?? snap?.addedBy ?? null;
+  const nodeId = (r.node_id as string | null) ?? null;
   return {
     id: String(r.id),
     kind: r.kind as Member['kind'],
     userId: (r.user_id as string | null) ?? null,
-    myAgentId: (r.my_agent_id as string | null) ?? null,
     ...(addedBy ? { agentOwnerId: addedBy } : {}),
-    nodeId: (r.node_id as string | null) ?? null,
+    nodeId,
+    ...(r.kind === 'agent' ? {
+      ceiling: (r.ceiling as PermissionTier | null) ?? null,
+      shareDiff: r.share_diff == null ? !nodeId : Number(r.share_diff) === 1,
+      groupBudgetUsd: Number(r.group_budget_usd ?? 0),
+    } : {}),
     name: String(r.name),
     model: (r.model as string | null) ?? null,
     runtime: (r.runtime as Member['runtime']) ?? null,
@@ -109,18 +110,13 @@ export interface AgentRow extends Member {
   toolsRev: number;        // group tools revision its session started with (see TOOLS_REV)
 }
 
-const myAgentFromRow = (r: Row): MyAgent => ({
-  id: String(r.id), userId: String(r.user_id), name: String(r.name), defId: String(r.def_id),
-  dirs: JSON.parse(String(r.dirs ?? '[]')) as MyAgent['dirs'],
-  ceiling: (r.ceiling as PermissionTier) ?? 'default', shareDiff: Number(r.share_diff) === 1,
-  groupBudgetUsd: Number(r.group_budget_usd), avatar: String(r.avatar ?? ''),
-  nodeId: (r.node_id as string | null) ?? null, createdAt: Number(r.created_at),
-});
-
 // online is filled in by the node registry; the database knows only when it was last seen.
 const nodeFromRow = (r: Row): NodeInfo => ({
   id: String(r.id), name: String(r.name), online: false,
   lastSeenAt: r.last_seen_at == null ? null : Number(r.last_seen_at), createdAt: Number(r.created_at),
+  ceiling: (r.ceiling as PermissionTier) ?? 'default',
+  shareDiff: Number(r.share_diff ?? 0) === 1,
+  groupBudgetUsd: Number(r.group_budget_usd ?? 5),
 });
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -157,16 +153,19 @@ export function checkDir(raw: string): { path: string; isGitRepo: boolean } {
   return { path: abs, isGitRepo: existsSync(join(abs, '.git')) };
 }
 
-// What store.addAgents takes: a bare model, a definition file, or an instance
-// of a personal AI (with optional per-member folder plan and remote node).
+// What store.addAgents takes: a bare model or a definition file, with optional
+// custom display name, per-member folder plan, remote node, and guardrails.
 export interface AgentPick {
   model: AgentModel;
+  name?: string;
   effort?: string;
   def?: { id: string; snapshot: DefSnapshot };
-  myAgentId?: string;
   nodeId?: string | null;
   addedBy?: string | null;
   dirs?: MemberDirPlan[];
+  ceiling?: PermissionTier | null;
+  shareDiff?: boolean;
+  groupBudgetUsd?: number;
 }
 
 export class Store {
@@ -234,100 +233,34 @@ export class Store {
     this.db.prepare('DELETE FROM group_folders WHERE id = ?').run(id);
   }
 
-  // ---- per-user recent directories (for quick picker & project-level role scan) ----
-  rememberDirs(userId: string, dirs: { path: string; isGitRepo: boolean }[]): void {
+  // ---- per-user, per-computer recent directories (for quick picker & project-level role scan) ----
+  rememberDirs(userId: string, dirs: { path: string; isGitRepo: boolean }[], nodeId = ''): void {
     if (!userId || !dirs.length) return;
     const now = Date.now();
     const ins = this.db.prepare(
-      `INSERT INTO recent_dirs (user_id, path, is_git_repo, last_used_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT (user_id, path) DO UPDATE SET is_git_repo = excluded.is_git_repo, last_used_at = excluded.last_used_at`,
+      `INSERT INTO recent_dirs (user_id, node_id, path, is_git_repo, last_used_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (user_id, node_id, path) DO UPDATE SET is_git_repo = excluded.is_git_repo, last_used_at = excluded.last_used_at`,
     );
-    for (const d of dirs) ins.run(userId, d.path, d.isGitRepo ? 1 : 0, now);
+    for (const d of dirs) ins.run(userId, nodeId ?? '', d.path, d.isGitRepo ? 1 : 0, now);
   }
 
-  listRecentDirs(userId: string, limit = 30): RecentDir[] {
+  listRecentDirs(userId: string, nodeId = '', limit = 30): RecentDir[] {
     const seen = new Set<string>();
     const out: RecentDir[] = [];
-    const push = (path: string, isGitRepo: boolean, lastUsedAt: number) => {
+    const rows = this.db.prepare(
+      'SELECT path, is_git_repo, last_used_at FROM recent_dirs WHERE user_id = ? AND node_id = ? ORDER BY last_used_at DESC LIMIT ?',
+    ).all(userId, nodeId ?? '', limit) as Row[];
+    for (const r of rows) {
+      const path = String(r.path);
       const k = normDirKey(path);
-      if (seen.has(k)) return;
+      if (seen.has(k)) continue;
       seen.add(k);
-      out.push({ path, isGitRepo, lastUsedAt });
-    };
-    const rows = this.db.prepare('SELECT path, is_git_repo, last_used_at FROM recent_dirs WHERE user_id = ? ORDER BY last_used_at DESC LIMIT ?')
-      .all(userId, limit) as Row[];
-    for (const r of rows) push(String(r.path), Number(r.is_git_repo) === 1, Number(r.last_used_at));
-    for (const a of this.listMyAgents(userId)) {
-      if (a.nodeId) continue;
-      for (const d of a.dirs) push(d.path, d.isGitRepo, a.createdAt);
+      out.push({ path, isGitRepo: Number(r.is_git_repo) === 1, lastUsedAt: Number(r.last_used_at) });
     }
-    return out.slice(0, limit);
+    return out;
   }
 
-  // ---- my AI: a person's reusable AI presets ----
-  listMyAgents(userId: string): MyAgent[] {
-    return (this.db.prepare('SELECT * FROM my_agents WHERE user_id = ? AND archived_at IS NULL ORDER BY created_at').all(userId) as Row[]).map(myAgentFromRow);
-  }
-
-  getMyAgent(userId: string, id: string): MyAgent {
-    const r = this.db.prepare('SELECT * FROM my_agents WHERE id = ? AND user_id = ? AND archived_at IS NULL').get(id, userId) as Row | undefined;
-    if (!r) throw new HttpError(404, '没有这个 AI');
-    return myAgentFromRow(r);
-  }
-
-  // By id only, for a member's instance (its owner is not the caller).
-  // Includes archived records so existing group instances keep their owner,
-  // ceiling, shareDiff, budget cap and node binding.
-  myAgentOf(id: string): MyAgent | null {
-    const r = this.db.prepare('SELECT * FROM my_agents WHERE id = ?').get(id) as Row | undefined;
-    return r ? myAgentFromRow(r) : null;
-  }
-
-  // dirs: checked here, or (an AI on someone's computer) already checked by
-  // that computer and passed in as MyAgentDir. May be empty (e.g. a doc-only planner).
-  saveMyAgent(userId: string, input: {
-    id?: string; name: string; defId: string; dirs: (string | MyAgentDir)[]; ceiling: PermissionTier; shareDiff: boolean;
-    groupBudgetUsd: number; avatar?: string; nodeId?: string | null;
-  }): MyAgent {
-    const dirs: MyAgentDir[] = input.dirs.map(d => (typeof d === 'string' ? { ...checkDir(d), mode: 'direct', access: 'write' } : {
-      path: d.path, isGitRepo: d.isGitRepo, mode: d.mode ?? 'direct', access: d.access ?? 'write', ...(d.sparse?.length ? { sparse: d.sparse } : {}),
-    }));
-    const nodeId = input.nodeId ?? null;
-    if (nodeId) this.getNode(userId, nodeId);
-    if (new Set(dirs.map(d => normDirKey(d.path))).size !== dirs.length) throw new HttpError(400, '目录重复');
-    const clash = (this.db.prepare('SELECT id FROM my_agents WHERE user_id = ? AND name = ? AND archived_at IS NULL').get(userId, input.name) as Row | undefined)?.id;
-    if (clash && clash !== input.id) throw new HttpError(409, `已经有一个叫 ${input.name} 的 AI`);
-    const id = input.id ?? randomUUID();
-    const avatar = input.avatar ?? '';
-    if (input.id) {
-      this.getMyAgent(userId, input.id);
-      this.db.prepare('UPDATE my_agents SET name = ?, def_id = ?, dirs = ?, ceiling = ?, share_diff = ?, group_budget_usd = ?, avatar = ?, node_id = ? WHERE id = ?')
-        .run(input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, nodeId, id);
-    } else {
-      this.db.prepare('INSERT INTO my_agents (id, user_id, name, def_id, dirs, ceiling, share_diff, group_budget_usd, avatar, node_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, userId, input.name, input.defId, JSON.stringify(dirs), input.ceiling, input.shareDiff ? 1 : 0, input.groupBudgetUsd, avatar, nodeId, Date.now());
-    }
-    if (!nodeId && dirs.length) this.rememberDirs(userId, dirs);
-    return this.getMyAgent(userId, id);
-  }
-
-  // The AI is removed from a person's library. If it still has instances in
-  // groups, soft-archive it (freeing the name for reuse) so those instances
-  // keep their owner, ceiling, shareDiff, budget cap and node binding.
-  deleteMyAgent(userId: string, id: string): { archived: boolean } {
-    const cur = this.getMyAgent(userId, id);
-    if (this.instancesOf(id).length > 0) {
-      this.db.prepare('UPDATE my_agents SET archived_at = ?, name = ? WHERE id = ?')
-        .run(Date.now(), `${cur.name} [archived:${id.slice(0, 8)}]`, id);
-      return { archived: true };
-    }
-    this.db.prepare('DELETE FROM my_agents WHERE id = ?').run(id);
-    return { archived: false };
-  }
-
-  // Remove an AI member from a group (e.g. detaching a personal/archived AI).
-  // Clears group ownership if it was the owner (in solo groups, promotes the
-  // next remaining AI) and cleans up an archived my_agents row once unused.
+  // Remove an AI member from a group. Clears group ownership if it was the owner.
   removeAgentMember(groupId: string, memberId: string, actor: Member): Message[] {
     const m = this.getMember(groupId, memberId);
     if (m.kind !== 'agent') throw new HttpError(400, '只能移出 AI 成员');
@@ -337,12 +270,6 @@ export class Store {
         this.db.prepare('UPDATE groups SET owner_member_id = NULL, owner_by = NULL WHERE id = ?').run(groupId);
       }
       this.db.prepare('DELETE FROM members WHERE group_id = ? AND id = ?').run(groupId, memberId);
-      if (m.myAgentId) {
-        const archived = this.db.prepare('SELECT 1 FROM my_agents WHERE id = ? AND archived_at IS NOT NULL').get(m.myAgentId);
-        if (archived && this.instancesOf(m.myAgentId).length === 0) {
-          this.db.prepare('DELETE FROM my_agents WHERE id = ?').run(m.myAgentId);
-        }
-      }
       const notice = this.systemMessage(groupId, actor, `${actor.name} 把 ${m.name} 移出了群聊`);
       return [notice];
     });
@@ -398,6 +325,17 @@ export class Store {
     this.db.prepare('UPDATE nodes SET last_seen_at = ? WHERE id = ?').run(Date.now(), id);
   }
 
+  updateNode(userId: string, id: string, patch: { name?: string; ceiling?: PermissionTier; shareDiff?: boolean; groupBudgetUsd?: number }): NodeInfo {
+    const cur = this.getNode(userId, id);
+    const nextName = patch.name !== undefined ? patch.name.trim() : cur.name;
+    const nextCeiling = patch.ceiling ?? cur.ceiling;
+    const nextShareDiff = patch.shareDiff !== undefined ? patch.shareDiff : cur.shareDiff;
+    const nextBudget = patch.groupBudgetUsd !== undefined ? patch.groupBudgetUsd : cur.groupBudgetUsd;
+    this.db.prepare('UPDATE nodes SET name = ?, ceiling = ?, share_diff = ?, group_budget_usd = ? WHERE id = ? AND user_id = ?')
+      .run(nextName, nextCeiling, nextShareDiff ? 1 : 0, nextBudget, id, userId);
+    return { ...this.getNode(userId, id), online: this.nodeOnline(id) };
+  }
+
   // Soft-delete the node and invalidate its token so existing AIs keep their node_id
   // and remain disabled (never silently falling back to Hub LocalHost).
   deleteNode(userId: string, id: string): void {
@@ -406,28 +344,24 @@ export class Store {
       .run(Date.now(), `deleted:${id}`, id);
   }
 
-  // Groups with an AI that runs on this computer (my_agents.node_id for personal AIs, else members.node_id).
+  // Groups with an AI that runs on this computer.
   groupsOfNode(nodeId: string): string[] {
-    return (this.db.prepare(
-      `SELECT DISTINCT m.group_id FROM members m LEFT JOIN my_agents a ON a.id = m.my_agent_id
-       WHERE (CASE WHEN m.my_agent_id IS NOT NULL THEN a.node_id ELSE m.node_id END) = ?`,
-    ).all(nodeId) as Row[]).map(r => String(r.group_id));
+    return (this.db.prepare('SELECT DISTINCT group_id FROM members WHERE node_id = ?').all(nodeId) as Row[]).map(r => String(r.group_id));
   }
 
   nodeOfMember(memberId: string): string | null {
-    const r = this.db.prepare(
-      `SELECT (CASE WHEN m.my_agent_id IS NOT NULL THEN a.node_id ELSE m.node_id END) AS node_id
-       FROM members m LEFT JOIN my_agents a ON a.id = m.my_agent_id WHERE m.id = ?`,
-    ).get(memberId) as Row | undefined;
+    const r = this.db.prepare('SELECT node_id FROM members WHERE id = ?').get(memberId) as Row | undefined;
     return (r?.node_id as string | null | undefined) ?? null;
   }
 
-  // Groups whose agent member is an instance of this personal AI.
-  instancesOf(agentId: string): { groupId: string; memberId: string; name: string }[] {
-    return (this.db.prepare(
-      `SELECT m.group_id AS groupId, m.id AS memberId, g.name AS name FROM members m JOIN groups g ON g.id = m.group_id
-       WHERE m.my_agent_id = ? ORDER BY m.rowid`,
-    ).all(agentId) as Row[]).map(r => ({ groupId: String(r.groupId), memberId: String(r.memberId), name: String(r.name) }));
+  updateMemberGuardrails(groupId: string, memberId: string, patch: { ceiling?: PermissionTier | null; shareDiff?: boolean; groupBudgetUsd?: number }): void {
+    const m = this.getMember(groupId, memberId);
+    if (m.kind !== 'agent') throw new HttpError(400, '只能修改 AI 成员的防护设置');
+    const ceiling = patch.ceiling !== undefined ? patch.ceiling : (m.ceiling ?? null);
+    const shareDiff = patch.shareDiff !== undefined ? patch.shareDiff : (m.shareDiff ?? !m.nodeId);
+    const groupBudgetUsd = patch.groupBudgetUsd !== undefined ? patch.groupBudgetUsd : (m.groupBudgetUsd ?? 0);
+    this.db.prepare('UPDATE members SET ceiling = ?, share_diff = ?, group_budget_usd = ? WHERE group_id = ? AND id = ?')
+      .run(ceiling, shareDiff ? 1 : 0, groupBudgetUsd, groupId, memberId);
   }
 
   // ---- an instance's folders and write mode ----
@@ -445,7 +379,7 @@ export class Store {
 
   saveMemberDirs(groupId: string, memberId: string, dirs: MemberDirPlan[], userId?: string): void {
     tx(this.db, () => this.writeMemberDirs(groupId, memberId, dirs));
-    if (userId && !this.nodeOfMember(memberId) && dirs.length) this.rememberDirs(userId, dirs);
+    if (userId && dirs.length) this.rememberDirs(userId, dirs, this.nodeOfMember(memberId) ?? '');
   }
 
   // No transaction of its own: addAgents already runs inside one.
@@ -457,14 +391,11 @@ export class Store {
 
   // ---- groups ----
   members(groupId: string): Member[] {
-    const owners = new Map((this.db.prepare(
-      `SELECT m.id AS mid, a.user_id,
-              (CASE WHEN m.my_agent_id IS NOT NULL THEN a.node_id ELSE m.node_id END) AS eff_node_id,
-              n.name AS node_name, n.deleted_at AS node_deleted_at
+    const nodeMeta = new Map((this.db.prepare(
+      `SELECT m.id AS mid, n.name AS node_name, n.deleted_at AS node_deleted_at
        FROM members m
-       LEFT JOIN my_agents a ON a.id = m.my_agent_id
-       LEFT JOIN nodes n ON n.id = (CASE WHEN m.my_agent_id IS NOT NULL THEN a.node_id ELSE m.node_id END)
-       WHERE m.group_id = ? AND m.kind = 'agent'`).all(groupId) as Row[])
+       LEFT JOIN nodes n ON n.id = m.node_id
+       WHERE m.group_id = ? AND m.kind = 'agent' AND m.node_id IS NOT NULL`).all(groupId) as Row[])
       .map(r => [String(r.mid), r]));
     const dirsByMember = new Map<string, MemberDirPlan[]>();
     for (const r of this.db.prepare('SELECT * FROM member_dirs WHERE group_id = ? ORDER BY position').all(groupId) as Row[]) {
@@ -482,14 +413,13 @@ export class Store {
     return (this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? ORDER BY rowid`).all(groupId) as Row[])
       .map(toMember).map(m => {
         if (m.kind !== 'agent') return m;
-        const o = owners.get(m.id);
-        const effNodeId = (o?.eff_node_id as string | null | undefined) ?? m.nodeId ?? null;
+        const o = nodeMeta.get(m.id);
+        const effNodeId = m.nodeId ?? null;
         const removed = o?.node_deleted_at != null;
         const node = effNodeId && o?.node_name
           ? { name: removed ? `${String(o.node_name)}（已移除）` : String(o.node_name), online: !removed && this.nodeOnline(effNodeId) }
           : null;
-        const agentOwnerId = (o?.user_id as string | null | undefined) ?? m.agentOwnerId ?? null;
-        return { ...m, agentOwnerId, nodeId: effNodeId, node, dirs: dirsByMember.get(m.id) ?? [] };
+        return { ...m, nodeId: effNodeId, node, dirs: dirsByMember.get(m.id) ?? [] };
       });
   }
 
@@ -652,15 +582,14 @@ export class Store {
   }
 
   // The people who decide an AI member's approvals: whoever it belongs to
-  // (a personal AI's owner, who added it, or for the group owner whoever brought it in),
+  // (who added it, or for the group owner whoever brought it in),
   // otherwise the app's creators. Only people in the group count.
   approversFor(groupId: string, memberId: string): string[] {
     const inGroup = (uid: string) => !!this.memberForUser(groupId, uid);
     const agent = this.getAgent(memberId);
-    const mine = agent.myAgentId ? this.myAgentOf(agent.myAgentId)?.userId : undefined;
     const added = agent.agentOwnerId ?? agent.snapshot?.addedBy ?? undefined;
     const by = this.owner(groupId)?.id === memberId ? this.ownerBy(groupId) : null;
-    const person = [mine, added, by].find((u): u is string => !!u && inGroup(u));
+    const person = [added, by].find((u): u is string => !!u && inGroup(u));
     if (person) return [person];
     return (this.db.prepare(
       `SELECT u.id FROM members m JOIN users u ON u.id = m.user_id WHERE m.group_id = ? AND u.role = 'owner'`,
@@ -977,9 +906,16 @@ export class Store {
   // came from and the folder plan fixed at that moment.
   addAgents(groupId: string, picks: AgentPick[], actor: Member, quiet = false): Message[] {
     const existing = new Set(this.members(groupId).map(m => m.name));
-    return tx(this.db, () => picks.filter(p => !existing.has(p.def?.snapshot.name ?? p.model.id)).map(p => {
+    const fresh: AgentPick[] = [];
+    for (const p of picks) {
+      const nm = p.name?.trim() || p.def?.snapshot.name || p.model.id;
+      if (existing.has(nm)) continue;
+      existing.add(nm);
+      fresh.push(p);
+    }
+    return tx(this.db, () => fresh.map(p => {
       const model = p.model;
-      const name = p.def?.snapshot.name ?? model.id;
+      const name = p.name?.trim() || p.def?.snapshot.name || model.id;
       const effort = model.efforts.length ? p.effort || p.def?.snapshot.effort || model.defaultEffort : '';
       if (model.efforts.length && !model.efforts.includes(effort)) throw new HttpError(400, `${model.id} 不支持 effort ${effort}`);
       // A face of its own unless its definition names one; read inside the loop so several new members differ.
@@ -987,12 +923,16 @@ export class Store {
       const id = randomUUID();
       const addedBy = p.addedBy ?? p.def?.snapshot.addedBy ?? (actor.userId ?? null);
       const nodeId = p.nodeId ?? null;
-      this.db.prepare('INSERT INTO members (id, group_id, kind, name, model, runtime, effort, def_id, def_snapshot, effort_set, avatar, my_agent_id, node_id, added_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      const snapshot = p.def ? { ...p.def.snapshot, name } : null;
+      const ceiling = p.ceiling ?? null;
+      const shareDiff = p.shareDiff === undefined ? (nodeId ? 0 : 1) : (p.shareDiff ? 1 : 0);
+      const groupBudgetUsd = p.groupBudgetUsd ?? 0;
+      this.db.prepare('INSERT INTO members (id, group_id, kind, name, model, runtime, effort, def_id, def_snapshot, effort_set, avatar, node_id, added_by, ceiling, share_diff, group_budget_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(id, groupId, 'agent', name, model.model, model.runtime, effort, p.def?.id ?? null,
-          p.def ? JSON.stringify(p.def.snapshot) : null, p.def && p.effort ? 1 : 0, avatar, p.myAgentId ?? null, nodeId, addedBy);
+          snapshot ? JSON.stringify(snapshot) : null, p.def && p.effort ? 1 : 0, avatar, nodeId, addedBy, ceiling, shareDiff, groupBudgetUsd);
       if (p.dirs?.length) {
         this.writeMemberDirs(groupId, id, p.dirs);
-        if (!nodeId && addedBy) this.rememberDirs(addedBy, p.dirs);
+        if (addedBy) this.rememberDirs(addedBy, p.dirs, nodeId ?? '');
       }
       const how = p.def ? `（${model.id}${effort ? ' · ' + effort : ''}）` : '';
       return quiet ? [] : [this.systemMessage(groupId, actor, `${actor.name} 邀请 ${name}${how} 加入了群聊`)];

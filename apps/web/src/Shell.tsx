@@ -4,7 +4,7 @@ import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Chat } from './Chat.tsx';
 import { FolderModal, GroupModal, MembersModal } from './Modals.tsx';
-import { MyAgentsModal } from './MyAgents.tsx';
+import { ComputersModal } from './Computers.tsx';
 import { NotificationBell } from './Notifications.tsx';
 import { PermissionModal } from './Permissions.tsx';
 import { AccountModal, TeamModal } from './Team.tsx';
@@ -65,7 +65,7 @@ export function Shell() {
         </div>
         <div className="rail-tools">
           <button className="rail-btn" title={isOwner ? 'AI 成员库：内置与自定义角色（指令、模型、effort、技能）' : 'AI 角色：你自己的角色（指令、模型、effort），只有你能用和修改'} onClick={() => actions.openModal('library')}><Icon name="bot" /><span>{isOwner ? 'AI 成员' : 'AI 角色'}</span></button>
-          <button className="rail-btn" title="我的 AI：把常用角色和你的本地目录存成预设，随时拉进任意群聊" onClick={() => actions.openModal('my-agents')}><Icon name="folder" /><span>我的 AI</span></button>
+          <button className="rail-btn" title="我的电脑：配对本机节点、管理放行目录与默认安全防护" onClick={() => actions.openModal('computers')}><Icon name="monitor" /><span>我的电脑</span></button>
           {isOwner && <button className="rail-btn" title="模型标签：能力、价格、速度，群主可用哪些模型，旁听判断用哪个模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>}
           {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
           <button className="rail-btn" title={isOwner ? '设置：外观主题、本机工具、账号' : '设置：外观主题、账号'} onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
@@ -118,7 +118,7 @@ export function Shell() {
       {modal === 'env' && <SettingsModal initialTab="env" onClose={close} />}
       {modal === 'members' && activeGroup && <MembersModal groupId={activeGroup} onClose={close} onLibrary={() => actions.openModal('library')} />}
       {modal === 'library' && <LibraryModal groupId={activeGroup ?? undefined} onClose={close} />}
-      {modal === 'my-agents' && <MyAgentsModal onClose={close} onLibrary={() => actions.openModal('library')} />}
+      {modal === 'computers' && <ComputersModal onClose={close} />}
       {modal === 'models' && <ModelsModal onClose={close} />}
       {modal === 'permissions' && activeGroup && <PermissionModal groupId={activeGroup} onClose={close} />}
       <Toasts />

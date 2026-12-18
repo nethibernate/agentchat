@@ -42,6 +42,25 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
     return { code: `${code.slice(0, 4)}-${code.slice(4)}`, expiresAt };
   });
 
+  app.patch('/api/nodes/:id', async req => {
+    const user = requireUser(req);
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const body = z.object({
+      name: z.string().trim().min(1).max(60).optional(),
+      ceiling: z.enum(['readonly', 'default', 'full', 'bypass']).optional(),
+      shareDiff: z.boolean().optional(),
+      groupBudgetUsd: z.number().min(0).max(10_000).optional(),
+    }).refine(b => Object.values(b).some(v => v !== undefined), '至少修改一项').parse(req.body);
+    const node = store.updateNode(user.id, id, body);
+    if (body.name !== undefined) {
+      const conn = nodes.get(id);
+      if (conn) conn.name = node.name;
+      for (const gid of store.groupsOfNode(id)) hub.groupChanged(gid, []);
+    }
+    hub.send(user.id, { type: 'nodes.changed' });
+    return { node };
+  });
+
   app.delete('/api/nodes/:id', async req => {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);

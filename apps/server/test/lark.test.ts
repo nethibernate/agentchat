@@ -92,10 +92,11 @@ test('remote node executes lark_cli via turn.lark RPC in the node directory', as
     });
     await agent.attach(new Peer(ws as any), 'lark-pc');
 
-    const ag = (await h.owner.req('POST', '/api/my-agents', { name: '节点飞书', defId: 'feishu-dev', dirs: [nodeDir], nodeId: claim.node.id, ceiling: 'full' })).data.agent;
     const g = (await h.owner.req('POST', '/api/groups', { name: 'lark-remote' })).data.group;
     assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { permission: 'full' })).status, 200);
-    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: ag.id, dirs: [{ path: nodeDir, mode: 'direct' }] })).status, 200);
+    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'feishu-dev', name: '节点飞书', nodeId: claim.node.id, ceiling: 'full', dirs: [{ path: nodeDir, mode: 'direct' }] }],
+    })).status, 200);
 
     await h.say(g.id, '@节点飞书 查文档');
     await h.idle(g.id);

@@ -181,8 +181,7 @@ export class AgentRunner {
     const lib = this.defs;
     // Resolve ownership consistently with ownerActions so non-owners' built-in
     // roles never inherit the Hub owner's ~/.agentchat global overrides.
-    const userId = (agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.userId : undefined)
-      ?? prev.userId ?? agent.agentOwnerId ?? prev.addedBy
+    const userId = prev.userId ?? agent.agentOwnerId ?? prev.addedBy
       ?? (this.store.owner(agent.groupId)?.id === memberId ? this.store.ownerBy(agent.groupId) ?? undefined : undefined);
     // An AI on someone's computer is judged by what that computer can run, not by the Hub's list.
     const nodeId = this.store.nodeOfMember(memberId);
@@ -219,10 +218,6 @@ export class AgentRunner {
       ...(prev.modelPinned ? { modelPinned: true } : {}),
       ...(info.scope === 'personal' && userId ? { userId } : {}),
       ...(prev.addedBy ? { addedBy: prev.addedBy } : {}),
-      ...(prev.sourceMyAgentId ? { sourceMyAgentId: prev.sourceMyAgentId } : {}),
-      ...(prev.ceiling !== undefined ? { ceiling: prev.ceiling } : {}),
-      ...(prev.shareDiff !== undefined ? { shareDiff: prev.shareDiff } : {}),
-      ...(prev.groupBudgetUsd !== undefined ? { groupBudgetUsd: prev.groupBudgetUsd } : {}),
     };
     if (!prev.modelPinned && model.runtime !== agent.runtime && agent.sessionId) {
       // Another program now runs this member: its old conversation cannot be
@@ -580,6 +575,7 @@ export class AgentRunner {
 
   budgetChanged(gid: string): void {
     this.budgetNoticed.delete(gid);
+    for (const m of this.store.members(gid)) this.capNoticed.delete(m.id);
   }
 
   // A person decided an approval card. `always` also adds the card's rule to
@@ -622,17 +618,15 @@ export class AgentRunner {
   }
 
   // The tier a member works at: the group's, but never looser than the
-  // ceiling the owner of a personal AI (or spawning personal-AI owner) gave it.
-  // Any AI running directly on the Hub (not a remote node) that belongs to a
-  // non-owner user is clamped to 'readonly' as defense-in-depth.
+  // ceiling configured for this AI (inherited from its computer node default or
+  // overridden on join). Any AI running directly on the Hub (not a remote node)
+  // that belongs to a non-owner user is clamped to 'readonly' as defense-in-depth.
   tierFor(groupId: string, memberId: string, groupTier = this.store.permission(groupId)): PermissionTier {
     const agent = this.store.getAgent(memberId);
-    const maId = agent.myAgentId ?? agent.snapshot?.sourceMyAgentId;
-    const myAgent = maId ? this.store.myAgentOf(maId) : null;
-    const ceiling = myAgent?.ceiling ?? agent.snapshot?.ceiling;
+    const ceiling = agent.ceiling ?? null;
     let tier = ceiling && TIER_ORDER.indexOf(ceiling) < TIER_ORDER.indexOf(groupTier) ? ceiling : groupTier;
     if (!this.store.nodeOfMember(memberId)) {
-      const addedBy = myAgent?.userId ?? agent.agentOwnerId ?? agent.snapshot?.addedBy ?? (this.store.owner(groupId)?.id === memberId ? this.store.ownerBy(groupId) : null);
+      const addedBy = agent.agentOwnerId ?? agent.snapshot?.addedBy ?? (this.store.owner(groupId)?.id === memberId ? this.store.ownerBy(groupId) : null);
       if (addedBy && !this.store.isOwnerUser(addedBy)) tier = 'readonly';
     }
     return tier;
@@ -739,9 +733,7 @@ export class AgentRunner {
     const agents = () => this.store.members(groupId).filter(m => m.kind === 'agent');
     const ownerNodeId = this.store.nodeOfMember(owner.id);
     const ownerAgent = this.store.getAgent(owner.id);
-    const ownerMyAgent = ownerAgent.myAgentId ? this.store.myAgentOf(ownerAgent.myAgentId) : null;
-    const ownerUserId = ownerMyAgent?.userId
-      ?? ownerAgent.agentOwnerId ?? ownerAgent.snapshot?.addedBy ?? this.store.ownerBy(groupId)
+    const ownerUserId = ownerAgent.agentOwnerId ?? ownerAgent.snapshot?.addedBy ?? this.store.ownerBy(groupId)
       ?? this.store.getGroup(groupId, '').createdBy ?? undefined;
     const canRecruit = !!ownerNodeId || !ownerUserId || this.store.isOwnerUser(ownerUserId);
     // Do it now, or put a card in front of the creator and do it once approved.
@@ -768,26 +760,22 @@ export class AgentRunner {
       });
       return `已请创建者批准${what}。结果会发到群里，到时会叫你；在那之前先做别的。`;
     };
-    // Inherit the owner's bound working dirs, computer (nodeId), and human owner (addedBy).
+    // Inherit the owner's bound working dirs, computer (nodeId), human owner (addedBy),
+    // and personal guardrails (ceiling, shareDiff, groupBudgetUsd).
     const join = (model: AgentModel, def: { id: string; snapshot: DefSnapshot }, notice: string): string => {
       if (agents().length >= LIMITS.maxAgents) throw new Error(`群里已经有 ${LIMITS.maxAgents} 个 AI 成员，不能再加。`);
       if (this.store.members(groupId).some(m => m.name === def.snapshot.name)) throw new Error(`群里已经有叫 ${def.snapshot.name} 的成员。`);
       const ownerDirs = this.store.memberDirs(owner.id);
-      const inherited = ownerMyAgent
-        ? {
-            sourceMyAgentId: ownerMyAgent.id,
-            ceiling: ownerMyAgent.ceiling,
-            shareDiff: ownerMyAgent.shareDiff,
-            ...(ownerMyAgent.groupBudgetUsd > 0 ? { groupBudgetUsd: ownerMyAgent.groupBudgetUsd } : {}),
-          }
-        : {};
-      const snapshot: DefSnapshot = { ...def.snapshot, ...(ownerUserId ? { addedBy: ownerUserId } : {}), ...inherited };
+      const snapshot: DefSnapshot = { ...def.snapshot, ...(ownerUserId ? { addedBy: ownerUserId } : {}) };
       const msgs = this.store.addAgents(groupId, [{
         model,
         def: { id: def.id, snapshot },
         nodeId: ownerNodeId,
         addedBy: ownerUserId ?? null,
         dirs: ownerDirs,
+        ceiling: ownerAgent.ceiling ?? null,
+        shareDiff: ownerAgent.shareDiff ?? !ownerNodeId,
+        groupBudgetUsd: ownerAgent.groupBudgetUsd ?? 0,
       }], owner, true);
       const n = this.store.systemNotice(groupId, `${notice} ${mention()}`.trim(), creators().map(c => c.id));
       this.hub.groupChanged(groupId, [...msgs, n]);
@@ -929,18 +917,16 @@ export class AgentRunner {
       }
       return;
     }
-    // A personal AI's owner capped what it may spend in one group, in total (also inherited by spawned helpers).
-    const maId = agent.myAgentId ?? agent.snapshot?.sourceMyAgentId;
-    const mine = maId ? this.store.myAgentOf(maId) : null;
-    const cap = mine?.groupBudgetUsd || agent.snapshot?.groupBudgetUsd || 0;
+    // Per-AI spend cap in this group (from node default or join-time override; inherited by spawned helpers).
+    const cap = agent.groupBudgetUsd ?? 0;
     const capLeft = cap > 0 ? cap - this.store.memberSpent(memberId) : Infinity;
     if (capLeft <= 0) {
       this.queued.delete(memberId);
       if (!this.capNoticed.has(memberId)) {
         this.capNoticed.add(memberId);
-        const ownerUid = mine?.userId ?? agent.agentOwnerId ?? agent.snapshot?.addedBy;
+        const ownerUid = agent.agentOwnerId ?? agent.snapshot?.addedBy;
         const owner = this.store.members(groupId).find(m => m.kind === 'human' && m.userId === ownerUid);
-        this.post(groupId, `⏸ ${agent.name} 在本群已花费 $${(cap - capLeft).toFixed(2)}，达到它的主人设的上限 $${cap}，暂停回复。在「我的 AI」里提高上限后再 @ 它即可继续。${owner ? ' @' + owner.name : ''}`, owner ? [owner.id] : []);
+        this.post(groupId, `⏸ ${agent.name} 在本群已花费 $${(cap - capLeft).toFixed(2)}，达到它的主人设的上限 $${cap}，暂停回复。在右侧成员列表点「设置」提高上限后再 @ 它即可继续。${owner ? ' @' + owner.name : ''}`, owner ? [owner.id] : []);
       }
       return;
     }
@@ -948,7 +934,7 @@ export class AgentRunner {
     // Defense-in-depth: a non-owner AI hosted on the Hub never receives Hub-local folders.
     const nodeId = this.store.nodeOfMember(memberId);
     const nonOwnerOnHub = !nodeId && (() => {
-      const uid = mine?.userId ?? agent.agentOwnerId ?? agent.snapshot?.addedBy ?? (group.ownerId === memberId ? this.store.ownerBy(groupId) : null);
+      const uid = agent.agentOwnerId ?? agent.snapshot?.addedBy ?? (group.ownerId === memberId ? this.store.ownerBy(groupId) : null);
       return !!uid && !this.store.isOwnerUser(uid);
     })();
     const plan = nonOwnerOnHub ? [] : this.store.memberDirs(memberId);
@@ -1037,8 +1023,7 @@ export class AgentRunner {
     const textFailures: string[] = [];
     const ownerNodeId = isOwner ? this.store.nodeOfMember(memberId) : null;
     const ownerUserId = isOwner
-      ? ((agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.userId : undefined)
-        ?? agent.agentOwnerId ?? agent.snapshot?.addedBy ?? this.store.ownerBy(groupId) ?? group.createdBy ?? undefined)
+      ? (agent.agentOwnerId ?? agent.snapshot?.addedBy ?? this.store.ownerBy(groupId) ?? group.createdBy ?? undefined)
       : undefined;
     const canOwnerRecruit = isOwner && (!!ownerNodeId || !ownerUserId || this.store.isOwnerUser(ownerUserId));
 

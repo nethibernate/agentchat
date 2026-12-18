@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, MemberDirPlan, MyAgent, Runtime } from '@agentchat/shared';
-import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
+import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
+import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Avatar, repoName } from './parts.tsx';
@@ -121,13 +121,13 @@ export function DirListEditor({
 
   return (
     <div className="dir-editor">
-      {!nodeId && quickDirs.length > 0 && (
+      {quickDirs.length > 0 && (
         <datalist id={listId}>{quickDirs.map(p => <option key={p} value={p} />)}</datalist>
       )}
       {dirs.map((d, i) => (
         <div className="dir-entry" key={i}>
           <div className="dir-row">
-            <input list={!nodeId ? listId : undefined} value={d.path} placeholder={placeholder} aria-label="目录路径"
+            <input list={quickDirs.length > 0 ? listId : undefined} value={d.path} placeholder={placeholder} aria-label="目录路径"
               onChange={e => setDir(i, { path: e.target.value })} />
             {desktop && (!nodeId || allowFor) && (
               <button type="button" className="btn ghost" title="选择文件夹"
@@ -222,6 +222,68 @@ export function FolderModal({ folder, onClose }: { folder?: GroupFolder; onClose
   );
 }
 
+// Shared guardrail fields (ceiling, diff sharing, per-group budget cap),
+// used as a collapsible override on join and directly inside MemberSettingsModal.
+export interface GuardrailDraft {
+  ceiling: PermissionTier | null;
+  shareDiff: boolean;
+  budget: string;
+}
+
+const GUARD_TIERS: PermissionTier[] = ['readonly', 'default', 'full', 'bypass'];
+const REMOTE_GUARD_TIERS: PermissionTier[] = ['readonly', 'default', 'full'];
+
+export function GuardrailsEditor({
+  value, onChange, allowUnsetCeiling = false, isRemoteNode = false, onNodeDefaults, collapsible = true,
+}: {
+  value: GuardrailDraft;
+  onChange: (next: GuardrailDraft) => void;
+  allowUnsetCeiling?: boolean;
+  isRemoteNode?: boolean;
+  onNodeDefaults?: () => void;
+  collapsible?: boolean;
+}) {
+  const numBudget = Math.max(0, Number(value.budget) || 0);
+  const tiers = isRemoteNode && value.ceiling !== 'bypass' ? REMOTE_GUARD_TIERS : GUARD_TIERS;
+  const summary = `个人防护 · 上限 ${value.ceiling ? PERMISSION_TIERS[value.ceiling].label : '随群设置'} · diff ${value.shareDiff ? '上传' : '不上传'} · 单 AI ${numBudget > 0 ? `$${numBudget}` : '不限'}`;
+  const body = (
+    <div className="adv-body">
+      <div className="field">
+        <label className="field-label">
+          <span>权限上限（群设得再宽也不会超过这里）</span>
+          {onNodeDefaults && <button type="button" className="link-btn" onClick={onNodeDefaults}>修改电脑默认值…</button>}
+        </label>
+        <div className="seg">
+          {allowUnsetCeiling && (
+            <button type="button" className={value.ceiling === null ? 'on' : ''} onClick={() => onChange({ ...value, ceiling: null })}>随群</button>
+          )}
+          {tiers.map(t => (
+            <button key={t} type="button" className={value.ceiling === t ? 'on' : ''} onClick={() => onChange({ ...value, ceiling: t })}>{PERMISSION_TIERS[t].label}</button>
+          ))}
+        </div>
+      </div>
+      <label className={`check-card ${value.shareDiff ? 'on' : ''}`}>
+        <input type="checkbox" checked={value.shareDiff} onChange={e => onChange({ ...value, shareDiff: e.target.checked })} />
+        <span>
+          <b>合并后把 diff 发到群里</b>
+          <small>使用 worktree / 分支模式时，不勾则只报改了哪些文件和行数，源码仅自己可见</small>
+        </span>
+      </label>
+      <div className="field">
+        <label className="field-label"><span>本群单 AI 最多花费（美元）</span><span className="opt">0 = 只受群预算限制</span></label>
+        <input type="number" min={0} max={10000} step={1} value={value.budget} onChange={e => onChange({ ...value, budget: e.target.value })} />
+      </div>
+    </div>
+  );
+  if (!collapsible) return body;
+  return (
+    <details className="adv-box">
+      <summary>{summary}</summary>
+      {body}
+    </details>
+  );
+}
+
 // A definition that can join a group right now.
 const usableDef = (d: AgentDefInfo) => !d.problems.length && !!d.model;
 
@@ -247,28 +309,41 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
   const [ownerDirs, setOwnerDirs] = useState<DirDraft[]>([]);
   const [localNodeId, setLocalNodeId] = useState<string | null>(null);
   const [localNodeHere, setLocalNodeHere] = useState(false);
+  const [nodeRecentDirs, setNodeRecentDirs] = useState<RecentDir[]>([]);
+  const [guard, setGuard] = useState<GuardrailDraft>({ ceiling: null, shareDiff: true, budget: '0' });
+  const [guardDirty, setGuardDirty] = useState(false);
+  const nodes = useStore(s => s.nodes);
 
   useEffect(() => {
     void actions.loadRecentDirs();
     if (isHubOwner) void actions.loadCatalog();
     (async () => {
-      let nodeId: string | null = null;
+      const list = await actions.loadNodes().catch(() => [] as NodeInfo[]);
+      let chosen: NodeInfo | undefined;
       let isHere = false;
       if (desktop) {
         const st = await desktop.node.status().catch(() => null);
         if (st?.paired && st.nodeId && (!st.userId || st.userId === me.id)) {
-          nodeId = st.nodeId;
-          isHere = true;
+          // Verify the local desktop node still exists and is online on this server.
+          const matched = list.find(x => x.id === st.nodeId && x.online);
+          if (matched) { chosen = matched; isHere = true; }
         }
       }
-      if (!nodeId && !isHubOwner) {
-        const r = await api<{ nodes: { id: string; online: boolean }[] }>('GET', '/api/nodes').catch(() => null);
-        const on = r?.nodes.find(x => x.online);
-        if (on) nodeId = on.id;
+      if (!chosen && !isHubOwner) {
+        chosen = list.find(x => x.online);
       }
+      const nodeId = chosen?.id ?? null;
       setLocalNodeId(nodeId);
       setLocalNodeHere(isHere);
-      if (nodeId) void actions.loadNodeCatalog(nodeId);
+      setGuardDirty(false);
+      setGuard(chosen
+        ? { ceiling: chosen.ceiling, shareDiff: chosen.shareDiff, budget: String(chosen.groupBudgetUsd) }
+        : { ceiling: null, shareDiff: true, budget: '0' });
+      if (nodeId) {
+        void actions.loadNodeCatalog(nodeId);
+        api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(nodeId)}`)
+          .then(r => setNodeRecentDirs(r.dirs)).catch(() => {});
+      }
       const l = await api<DefLibrary>('GET', nodeId ? `/api/defs?nodeId=${encodeURIComponent(nodeId)}` : '/api/defs');
       const live = l.agents.filter(a => !a.shadowedBy);
       const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
@@ -279,10 +354,22 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
     })().catch(() => setDefs([]));
   }, [isHubOwner, me.id]);
 
+  // Keep guardrails synced with node defaults until the user edits them.
+  const localNode = localNodeId ? nodes.find(n => n.id === localNodeId) : undefined;
+  useEffect(() => {
+    if (guardDirty) return;
+    if (localNode) {
+      setGuard({ ceiling: localNode.ceiling, shareDiff: localNode.shareDiff, budget: String(localNode.groupBudgetUsd) });
+    } else if (!localNodeId) {
+      setGuard({ ceiling: null, shareDiff: true, budget: '0' });
+    }
+  }, [guardDirty, localNodeId, localNode?.ceiling, localNode?.shareDiff, localNode?.groupBudgetUsd]);
+
   const canConfigureOwner = isHubOwner || !!localNodeId;
 
   const { busy, error, run } = useSubmit(async () => {
     const dirs = canConfigureOwner && owner ? serializeDirDrafts(ownerDirs) : [];
+    const ownerBudget = Math.max(0, Number(guard.budget) || 0);
     const { group } = await api<{ group: Group }>('POST', '/api/groups', {
       name: name.trim(),
       folderId: isHubOwner ? (folderId || null) : null,
@@ -297,6 +384,8 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
           ...(localNodeId ? { nodeId: localNodeId } : {}),
           ...(ownerModelId ? { modelId: ownerModelId } : {}),
           ...(dirs.length ? { dirs } : {}),
+          // Only send guardrails when explicitly edited; otherwise server inherits computer defaults cleanly.
+          ...(canConfigureOwner && guardDirty ? { ceiling: guard.ceiling, shareDiff: guard.shareDiff, groupBudgetUsd: ownerBudget } : {}),
         },
       } : {}),
     });
@@ -326,7 +415,7 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
       </div>
     );
   };
-  const quickDirs = recentDirs.map(r => r.path);
+  const quickDirs = (localNodeId ? nodeRecentDirs : recentDirs).map(r => r.path);
 
   return (
     <Modal title="新建群聊" size="md" onClose={onClose}
@@ -380,11 +469,16 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
             <span>{pickedOwner?.name ?? '群主'}绑定的目录</span>
             <span className="opt">选填 · 之后群主拉入/创建的 AI 会默认继承这些目录</span>
           </label>
-          <DirListEditor dirs={ownerDirs} onChange={setOwnerDirs} quickDirs={localNodeId ? [] : quickDirs}
+          <DirListEditor dirs={ownerDirs} onChange={setOwnerDirs} quickDirs={quickDirs}
             nodeId={localNodeId} allowFor={localNodeHere && localNodeId ? localNodeId : undefined}
             allowMode={pickedOwner?.access !== 'read'}
             hint="默认「直接修改」：改动直接落在真实目录；需要隔离时可切换为 worktree 或本群分支。" />
         </div>
+      )}
+
+      {localNodeId && owner && (
+        <GuardrailsEditor value={guard} onChange={next => { setGuard(next); setGuardDirty(true); }}
+          isRemoteNode onNodeDefaults={() => actions.openModal('computers')} />
       )}
 
       <div className="field">
@@ -435,9 +529,7 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
   );
 }
 
-// ---- unified MembersModal: My AIs + Role Library / Models (with dir picker) + Colleagues ----
-
-type ListedMyAgent = MyAgent & { instances: { groupId: string; memberId: string; name: string }[] };
+// ---- unified MembersModal: Role Library / Models (with recent dirs & guardrails) + Colleagues ----
 
 export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string; onClose: () => void; onLibrary?: () => void }) {
   const g = useStore(s => s.groups.find(x => x.id === groupId))!;
@@ -445,57 +537,136 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   const isOwner = me.role === 'owner';
   const canManage = canManageGroup(g, me);
   const users = useStore(s => s.users);
-  const recentDirs = useStore(s => s.recentDirs);
+  const hubRecentDirs = useStore(s => s.recentDirs);
   const nodes = useStore(s => s.nodes);
   const nodeCatalogs = useStore(s => s.nodeCatalogs);
-  const catalog = useStore(s => s.catalog);
+  const hubCatalog = useStore(s => s.catalog);
 
-  const inGroup = new Set(g.members.map(m => m.userId));
-  const candidates = users.filter(u => !inGroup.has(u.id) && !u.disabled);
-  const agentNames = new Set(g.members.filter(m => m.kind === 'agent').map(m => m.name));
-  const sections = modelSections(catalog);
+  const [hereNodeId, setHereNodeId] = useState<string | null>(null);
+  const [targetNodeId, setTargetNodeId] = useState<string | null>(null);
+  const [nodeInitDone, setNodeInitDone] = useState(false);
+  const [nodeRecentDirs, setNodeRecentDirs] = useState<RecentDir[]>([]);
 
   const [selUsers, setSelUsers] = useState<string[]>([]);
   const [agents, setAgents] = useState<Record<string, string>>({}); // model id → effort
   const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
   const [pickedDefs, setPickedDefs] = useState<string[]>([]);
   const [defModels, setDefModels] = useState<Record<string, string>>({});
+  const [defNames, setDefNames] = useState<Record<string, string>>({});
   const [dirs, setDirs] = useState<DirDraft[]>([]);
-  const [myAgents, setMyAgents] = useState<ListedMyAgent[]>([]);
-  const [pickedMine, setPickedMine] = useState<string[]>([]);
-  const availCatalogModels = catalog.models.filter(m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
+  const [guard, setGuard] = useState<GuardrailDraft>({ ceiling: null, shareDiff: true, budget: '0' });
+  const [guardDirty, setGuardDirty] = useState(false);
 
-  const ownerMember = g.members.find(m => m.id === g.ownerId);
-  const ownerDirs = ownerMember && !ownerMember.nodeId ? (ownerMember.dirs ?? []) : [];
-  const groupDirs = g.members.flatMap(m => (m.kind === 'agent' && !m.nodeId ? (m.dirs ?? []).map(d => d.path) : []));
-  const quickDirs = [...new Set([...groupDirs, ...recentDirs.map(r => r.path)])];
-
+  // Discover this computer's paired node & all online nodes once on open.
   useEffect(() => {
     void actions.loadUsers();
     void actions.loadRecentDirs();
-    void actions.loadNodes();
-    api<{ agents: ListedMyAgent[] }>('GET', '/api/my-agents')
-      .then(r => {
-        setMyAgents(r.agents);
-        for (const a of r.agents) if (a.nodeId) void actions.loadNodeCatalog(a.nodeId);
-      }).catch(() => {});
-    // Load defs for everyone (passing local desktop nodeId when on a remote Hub)
-    // so colleagues' node-local roles & built-in overrides resolve against their own node.
+    if (isOwner) void actions.loadCatalog();
     (async () => {
-      let nodeId: string | undefined;
+      let hereId: string | null = null;
       if (desktop) {
         const st = await desktop.node.status().catch(() => null);
-        if (st?.paired && st.nodeId && (!st.userId || st.userId === me.id)) nodeId = st.nodeId;
+        if (st?.paired && st.nodeId && (!st.userId || st.userId === me.id)) hereId = st.nodeId;
       }
-      const params = new URLSearchParams();
-      if (isOwner) params.set('groupId', groupId);
-      if (nodeId) params.set('nodeId', nodeId);
-      const q = params.toString();
-      const l = await api<DefLibrary>('GET', q ? `/api/defs?${q}` : '/api/defs');
-      setDefs(l.agents.filter(a => !a.shadowedBy));
-    })().catch(() => setDefs([]));
-    if (isOwner) void actions.loadCatalog();
-  }, [isOwner, groupId, me.id]);
+      setHereNodeId(hereId);
+      const list = await actions.loadNodes().catch(() => [] as NodeInfo[]);
+      const onlineHere = hereId && list.some(n => n.id === hereId && n.online) ? hereId : null;
+      const firstOnline = list.find(n => n.online)?.id ?? null;
+      // Hub owner defaults to Hub local (unless accessing their own Hub from a remote paired desktop);
+      // regular members always run on their own paired online node.
+      const picked = isOwner ? (onlineHere ?? null) : (onlineHere ?? firstOnline);
+      const pickedNode = picked ? list.find(n => n.id === picked) : undefined;
+      setTargetNodeId(picked);
+      setGuardDirty(false);
+      setGuard(pickedNode
+        ? { ceiling: pickedNode.ceiling, shareDiff: pickedNode.shareDiff, budget: String(pickedNode.groupBudgetUsd) }
+        : { ceiling: null, shareDiff: true, budget: '0' });
+      setNodeInitDone(true);
+    })().catch(() => setNodeInitDone(true));
+  }, [isOwner, me.id]);
+
+  // Reload defs, model catalog, recent dirs, and guardrail defaults whenever target computer changes.
+  const targetNode = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+  useEffect(() => {
+    if (!nodeInitDone) return;
+    setPickedDefs([]);
+    setAgents({});
+    setDefModels({});
+    setDefNames({});
+    setGuardDirty(false);
+    setDefs(null);
+    if (targetNodeId) {
+      void actions.loadNodeCatalog(targetNodeId);
+      api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(targetNodeId)}`)
+        .then(r => setNodeRecentDirs(r.dirs)).catch(() => setNodeRecentDirs([]));
+    } else {
+      setNodeRecentDirs([]);
+    }
+    if (!isOwner && !targetNodeId) {
+      setDefs([]);
+      return;
+    }
+    const params = new URLSearchParams();
+    if (isOwner && !targetNodeId) params.set('groupId', groupId);
+    if (targetNodeId) params.set('nodeId', targetNodeId);
+    const q = params.toString();
+    api<DefLibrary>('GET', q ? `/api/defs?${q}` : '/api/defs')
+      .then(l => setDefs(l.agents.filter(a => !a.shadowedBy)))
+      .catch(() => setDefs([]));
+  }, [nodeInitDone, targetNodeId, isOwner, groupId]);
+
+  useEffect(() => {
+    if (guardDirty) return;
+    if (targetNode) {
+      setGuard({ ceiling: targetNode.ceiling, shareDiff: targetNode.shareDiff, budget: String(targetNode.groupBudgetUsd) });
+    } else if (!targetNodeId) {
+      setGuard({ ceiling: null, shareDiff: true, budget: '0' });
+    }
+  }, [guardDirty, targetNodeId, targetNode?.ceiling, targetNode?.shareDiff, targetNode?.groupBudgetUsd]);
+
+  const inGroup = new Set(g.members.map(m => m.userId));
+  const candidates = users.filter(u => !inGroup.has(u.id) && !u.disabled);
+  // Every member name in this group (both human & AI share the UNIQUE(group_id, name) namespace).
+  const takenNames = new Set(g.members.map(m => m.name));
+  const onlineNodes = nodes.filter(n => n.online);
+  const canAddAi = isOwner || !!targetNodeId;
+
+  const activeCatalog: Catalog & { loaded?: boolean } = targetNodeId
+    ? (nodeCatalogs[targetNodeId] ?? { models: [], runtimes: [], loaded: false })
+    : hubCatalog;
+  const sections = modelSections(activeCatalog);
+  const availCatalogModels = activeCatalog.models.filter(m => activeCatalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
+
+  const ownerMember = g.members.find(m => m.id === g.ownerId);
+  const ownerDirs = ownerMember && (ownerMember.nodeId ?? null) === (targetNodeId ?? null) ? (ownerMember.dirs ?? []) : [];
+  const groupDirs = g.members.flatMap(m => (m.kind === 'agent' && (m.nodeId ?? null) === (targetNodeId ?? null) ? (m.dirs ?? []).map(d => d.path) : []));
+  const recentList = targetNodeId ? nodeRecentDirs : hubRecentDirs;
+  const quickDirs = [...new Set([...groupDirs, ...recentList.map(r => r.path)])];
+  const allowForHere = targetNodeId && targetNodeId === hereNodeId ? targetNodeId : undefined;
+
+  const toggleDef = (d: AgentDefInfo) => {
+    if (pickedDefs.includes(d.id)) {
+      setPickedDefs(pickedDefs.filter(x => x !== d.id));
+    } else {
+      setPickedDefs([...pickedDefs, d.id]);
+      // If a member (human or AI) or another picked role already uses this name,
+      // auto-suggest a collision-free `<role>-<me>` display name.
+      const used = new Set([
+        ...takenNames,
+        ...pickedDefs.map(id => defNames[id]?.trim() || defs?.find(x => x.id === id)?.name || '').filter(Boolean),
+      ]);
+      if (used.has(d.name) && !defNames[d.id]) {
+        const cleanMe = me.name.replace(/[\s@]+/g, '') || '2';
+        const base = `${d.name}-${cleanMe}`.slice(0, 32);
+        let cand = base;
+        for (let i = 2; used.has(cand); i++) {
+          const suf = `-${i}`;
+          cand = `${base.slice(0, 32 - suf.length)}${suf}`;
+        }
+        setDefNames(prev => ({ ...prev, [d.id]: cand }));
+      }
+    }
+  };
 
   const toggleAgent = (id: string, effort: string) => setAgents(prev => {
     const next = { ...prev };
@@ -503,110 +674,113 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
     return next;
   });
 
-  const availMyAgents = myAgents.filter(a => !a.instances.some(i => i.groupId === groupId) && !agentNames.has(a.name));
-  const hubAgentsCount = isOwner ? Object.keys(agents).length + pickedDefs.length : 0;
+  const aiCount = canAddAi ? Object.keys(agents).length + pickedDefs.length : 0;
 
   const { busy, error, run } = useSubmit(async () => {
     const serializedDirs = serializeDirDrafts(dirs);
-    if (selUsers.length > 0 || hubAgentsCount > 0) {
-      await api('POST', `/api/groups/${groupId}/members`, {
-        userIds: selUsers,
-        agents: isOwner ? [
-          ...pickedDefs.map(def => ({
+    const guardBudget = Math.max(0, Number(guard.budget) || 0);
+    // Only send guardrails when explicitly modified so the server cleanly inherits computer defaults.
+    const guardPatch = guardDirty ? { ceiling: guard.ceiling, shareDiff: guard.shareDiff, groupBudgetUsd: guardBudget } : {};
+    await api('POST', `/api/groups/${groupId}/members`, {
+      userIds: canManage ? selUsers : [],
+      agents: canAddAi ? [
+        ...pickedDefs.map(def => {
+          const customName = defNames[def]?.trim();
+          return {
             def,
+            ...(customName ? { name: customName } : {}),
+            ...(targetNodeId ? { nodeId: targetNodeId } : {}),
             ...(defModels[def] ? { modelId: defModels[def] } : {}),
             ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
-          })),
-          ...Object.entries(agents).map(([id, effort]) => ({ id, ...(effort ? { effort } : {}), ...(serializedDirs.length ? { dirs: serializedDirs } : {}) })),
-        ] : [],
-      });
-    }
-    for (const maId of pickedMine) {
-      const ma = myAgents.find(x => x.id === maId);
-      if (!ma) continue;
-      const role = (defs ?? []).find(r => r.id === ma.defId);
-      const cat = ma.nodeId ? nodeCatalogs[ma.nodeId] : catalog;
-      const model = cat && role
-        ? pickModelForDef(
-            cat.models,
-            m => cat.runtimes.find(r => r.runtime === m.runtime)?.available !== false,
-            role.models,
-            role.tier,
-          ) ?? role.models.map(w => cat.models.find(m => m.id === w || m.model === w)).find(Boolean)
-        : undefined;
-      const planDirs = ma.dirs.map(d => ({
-        path: d.path,
-        access: d.access ?? 'write',
-        mode: d.access === 'read' || !d.isGitRepo ? 'direct' as const : (d.mode ?? 'direct'),
-      }));
-      const r = await api<{ group: Group }>('POST', `/api/groups/${groupId}/my-agents`, {
-        agentId: ma.id, dirs: planDirs, ...(model ? { model } : {}),
-      });
-      actions.onEvent({ type: 'group.upserted', group: r.group });
-    }
-    if (serializedDirs.length) void actions.loadRecentDirs();
+            ...guardPatch,
+          };
+        }),
+        ...Object.entries(agents).map(([id, effort]) => ({
+          id,
+          ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+          ...(effort ? { effort } : {}),
+          ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
+          ...guardPatch,
+        })),
+      ] : [],
+    });
+    if (serializedDirs.length && !targetNodeId) void actions.loadRecentDirs();
     onClose();
   });
 
-  const count = selUsers.length + hubAgentsCount + pickedMine.length;
-  const freeDefs = (defs ?? []).filter(d => !agentNames.has(d.name));
+  const count = (canManage ? selUsers.length : 0) + aiCount;
+  const showComputerPicker = (isOwner && onlineNodes.length > 0) || (!isOwner && onlineNodes.length > 1);
 
   return (
-    <Modal title="添加成员" size="md" sub={`「${g.name}」· 给 AI 绑定各自负责的目录，或邀请同事加入`} onClose={onClose}>
-      {availMyAgents.length > 0 && (
-        <>
-          <div className="provider">我的常用 AI <button type="button" className="link-btn" onClick={() => actions.openModal('my-agents')}>管理我的 AI…</button></div>
-          <div className="agent-grid">
-            {availMyAgents.map(a => {
-              const on = pickedMine.includes(a.id);
-              const n = a.nodeId ? nodes.find(x => x.id === a.nodeId) : null;
-              return (
-                <div key={a.id} className={`agent-card ${on ? 'on' : ''}`}
-                  onClick={() => setPickedMine(on ? pickedMine.filter(x => x !== a.id) : [...pickedMine, a.id])}>
-                  <Avatar m={{ name: a.name, def: { avatar: a.avatar } }} size="sm" />
-                  <div>
-                    <b>{a.name}</b>
-                    <small>{n ? `${n.name} · ` : ''}{a.dirs.length ? a.dirs.map(d => repoName(d.path)).join('、') : '未绑目录'}</small>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </>
+    <Modal title={canManage ? '添加成员' : '拉 AI 进群'} size="md"
+      sub={`「${g.name}」· 直接选角色或本机模型拉入群聊，按需绑定目录`} onClose={onClose}>
+
+      {showComputerPicker && (
+        <div className="field">
+          <label className="field-label">
+            <span>在哪台电脑上运行</span>
+            <button type="button" className="link-btn" onClick={() => actions.openModal('computers')}>管理我的电脑…</button>
+          </label>
+          <select value={targetNodeId ?? ''} onChange={e => setTargetNodeId(e.target.value || null)}>
+            {isOwner && <option value="">本机（Hub 服务器）</option>}
+            {onlineNodes.map(n => <option key={n.id} value={n.id}>{n.name}{n.id === hereNodeId ? '（这台电脑）' : ''}</option>)}
+          </select>
+        </div>
       )}
 
-      {isOwner && <>
-        <div className="provider">AI 角色库（内置与自定义）{onLibrary && <button type="button" className="link-btn" onClick={onLibrary}>管理 AI 成员库…</button>}</div>
+      {!canAddAi && nodeInitDone && (
+        <div className="warn-box">
+          你的电脑当前未连接。连上本机节点后，即可把你的 AI 角色和本机模型拉进任意群聊，代码和 CLI 额度都留在自己电脑上。
+          <div><button type="button" className="btn primary sm" onClick={() => actions.openModal('computers')}>打开「我的电脑」连接本机 →</button></div>
+        </div>
+      )}
+
+      {canAddAi && <>
+        <div className="provider">
+          AI 角色库（内置与自定义）
+          {onLibrary && <button type="button" className="link-btn" onClick={onLibrary}>管理 AI 角色库…</button>}
+        </div>
         {defs === null ? <div className="muted small">读取中…</div> : (
           <div className="agent-grid">
-            {freeDefs.map(d => {
-              const usable = !d.problems.length && !!d.model;
+            {defs.map(d => {
+              const usable = usableDef(d);
               const on = pickedDefs.includes(d.id);
+              const taken = takenNames.has(d.name);
               return (
-                <div key={d.id} className={`agent-card ${on ? 'on' : ''} ${usable ? '' : 'off'}`} title={usable ? d.description : d.problems.join('；')}
-                  onClick={() => usable && setPickedDefs(on ? pickedDefs.filter(x => x !== d.id) : [...pickedDefs, d.id])}>
+                <div key={d.id} className={`agent-card ${on ? 'on' : ''} ${usable ? '' : 'off'}`}
+                  title={usable ? (taken ? `${d.description}\n群里已有同名成员，选中后可改个显示名` : d.description) : d.problems.join('；')}
+                  onClick={() => usable && toggleDef(d)}>
                   <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
-                  <div><b>{d.name}</b><small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? ' · 只读' : ''}` : `不可用：${d.problems[0]}`}</small></div>
+                  <div>
+                    <b>{d.name}{taken && <span className="tag">已有同名</span>}</b>
+                    <small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? ' · 只读' : ''}` : `不可用：${d.problems[0]}`}</small>
+                  </div>
                   <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
                 </div>
               );
             })}
-            {!freeDefs.length && <div className="muted small">角色库里的 AI 都已在群里。</div>}
+            {!defs.length && <div className="muted small">没有可用角色。</div>}
           </div>
         )}
-        {pickedDefs.length > 0 && availCatalogModels.length > 0 && (
+        {pickedDefs.length > 0 && (
           <div className="field member-model-picks">
-            <label className="field-label"><span>为已选角色指定模型</span><span className="opt">默认按角色自动匹配，也可当场切换</span></label>
+            <label className="field-label">
+              <span>已选角色的显示名与模型</span>
+              <span className="opt">可自定义群内名称（防多人同角色重名），或当场切换模型</span>
+            </label>
             {pickedDefs.map(defId => {
-              const d = freeDefs.find(x => x.id === defId);
+              const d = defs?.find(x => x.id === defId);
               if (!d) return null;
               return (
-                <div key={defId} className="dir-row">
-                  <span className="grow">{d.name}</span>
-                  <select value={defModels[defId] ?? ''} onChange={e => setDefModels({ ...defModels, [defId]: e.target.value })}>
-                    <option value="">自动推荐（{d.model ?? '按本机可用模型'}）</option>
-                    {availCatalogModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
-                  </select>
+                <div key={defId} className="member-role-row">
+                  <input value={defNames[defId] ?? ''} maxLength={32} placeholder={d.name} aria-label={`${d.name} 显示名`}
+                    onChange={e => setDefNames({ ...defNames, [defId]: e.target.value })} />
+                  {availCatalogModels.length > 0 && (
+                    <select value={defModels[defId] ?? ''} onChange={e => setDefModels({ ...defModels, [defId]: e.target.value })}>
+                      <option value="">自动推荐（{d.model ?? '按本机可用模型'}）</option>
+                      {availCatalogModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+                    </select>
+                  )}
                 </div>
               );
             })}
@@ -614,7 +788,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
         )}
 
         {sections.map(s => {
-          const free = s.models.filter(m => !agentNames.has(m.id));
+          const free = s.models.filter(m => !takenNames.has(m.id));
           return (
             <Fragment key={s.runtime}>
               <div className="provider">直接拉模型 · {s.label}{!s.available && <span className="muted"> · {s.reason ?? '不可用'}</span>}</div>
@@ -638,26 +812,31 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
             </Fragment>
           );
         })}
-        {!catalog.loaded && <div className="muted small field-gap">正在检测本机的 Claude Code、Codex、Kiro、Antigravity……</div>}
+        {(!targetNodeId ? !hubCatalog.loaded : !(targetNodeId in nodeCatalogs)) && (
+          <div className="muted small field-gap">正在检测{targetNode ? `「${targetNode.name}」` : '本机'}的 Claude Code、Codex、Kiro、Antigravity……</div>
+        )}
 
-        {hubAgentsCount > 0 && (
-          <div className="field member-dir-box">
-            <label className="field-label">
-              <span>为所选 AI 绑定目录</span>
-              <span className="opt">选填 · 加入后也可随时在右侧成员列表中修改</span>
-            </label>
-            <DirListEditor dirs={dirs} onChange={setDirs} quickDirs={quickDirs} ownerDirs={ownerDirs}
-              hint="默认「直接修改」：多个 AI/群聊可同时工作，不互斥锁死；需要隔离时选 worktree 或本群分支。" />
-          </div>
+        {aiCount > 0 && (
+          <>
+            <div className="field member-dir-box">
+              <label className="field-label">
+                <span>为所选 AI 绑定目录</span>
+                <span className="opt">选填 · 点下方最近目录一键填入，加入后也可随时修改</span>
+              </label>
+              <DirListEditor dirs={dirs} onChange={setDirs} quickDirs={quickDirs} ownerDirs={ownerDirs}
+                nodeId={targetNodeId} allowFor={allowForHere}
+                hint="默认「直接修改」：多个 AI/群聊可同时工作，不互斥锁死；需要隔离时选 worktree 或本群分支。" />
+            </div>
+            <GuardrailsEditor
+              value={guard}
+              onChange={next => { setGuard(next); setGuardDirty(true); }}
+              allowUnsetCeiling={!targetNodeId}
+              isRemoteNode={!!targetNodeId}
+              onNodeDefaults={targetNodeId ? () => actions.openModal('computers') : undefined}
+            />
+          </>
         )}
       </>}
-
-      {!isOwner && !availMyAgents.length && (
-        <div className="empty-note">
-          还没有可拉入的个人 AI。
-          <button type="button" className="link-btn" onClick={() => actions.openModal('my-agents')}>去「我的 AI」新建或管理 →</button>
-        </div>
-      )}
 
       {canManage && <>
         <div className="provider">邀请同事</div>

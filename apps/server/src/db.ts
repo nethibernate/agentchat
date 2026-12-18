@@ -442,6 +442,108 @@ const MIGRATIONS: string[] = [
   DROP TABLE IF EXISTS workspace_dirs;
   DROP TABLE IF EXISTS workspaces;
   `,
+  // v29 → v30: remove my_agents intermediate layer. Move per-computer default
+  // guardrails (ceiling, share_diff, group_budget_usd) onto nodes, move active
+  // per-member guardrails directly onto members, scope recent_dirs per node_id,
+  // and drop my_agents & members.my_agent_id cleanly.
+  `
+  ALTER TABLE nodes ADD COLUMN ceiling TEXT NOT NULL DEFAULT 'default';
+  ALTER TABLE nodes ADD COLUMN share_diff INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE nodes ADD COLUMN group_budget_usd REAL NOT NULL DEFAULT 5;
+
+  CREATE TABLE members_v30 (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('human', 'agent')),
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL DEFAULT 0,
+    model TEXT,
+    effort TEXT,
+    session_id TEXT,
+    state TEXT NOT NULL DEFAULT 'idle',
+    last_seen_id INTEGER NOT NULL DEFAULT 0,
+    runtime TEXT,
+    def_id TEXT,
+    def_snapshot TEXT,
+    effort_set INTEGER NOT NULL DEFAULT 0,
+    context TEXT,
+    tools_rev INTEGER NOT NULL DEFAULT 0,
+    duty TEXT NOT NULL DEFAULT '',
+    avatar TEXT NOT NULL DEFAULT '',
+    spent_usd REAL NOT NULL DEFAULT 0,
+    node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+    added_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    ceiling TEXT,
+    share_diff INTEGER,
+    group_budget_usd REAL NOT NULL DEFAULT 0,
+    UNIQUE (group_id, name)
+  );
+  INSERT INTO members_v30 (
+    id, group_id, kind, user_id, name, last_read_id, model, effort, session_id, state,
+    last_seen_id, runtime, def_id, def_snapshot, effort_set, context, tools_rev, duty, avatar,
+    spent_usd, node_id, added_by, ceiling, share_diff, group_budget_usd
+  )
+  SELECT
+    m.id, m.group_id, m.kind, m.user_id, m.name, m.last_read_id, m.model, m.effort, m.session_id, m.state,
+    m.last_seen_id, m.runtime, m.def_id, m.def_snapshot, m.effort_set, m.context, m.tools_rev, m.duty, m.avatar,
+    m.spent_usd,
+    CASE WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = COALESCE(a.node_id, m.node_id)) THEN COALESCE(a.node_id, m.node_id) ELSE NULL END,
+    CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.id = COALESCE(a.user_id, m.added_by)) THEN COALESCE(a.user_id, m.added_by) ELSE NULL END,
+    COALESCE(a.ceiling, CASE WHEN json_valid(m.def_snapshot) THEN json_extract(m.def_snapshot, '$.ceiling') END),
+    COALESCE(
+      a.share_diff,
+      CASE
+        WHEN json_valid(m.def_snapshot) AND json_extract(m.def_snapshot, '$.shareDiff') IS NOT NULL
+        THEN CASE WHEN json_extract(m.def_snapshot, '$.shareDiff') THEN 1 ELSE 0 END
+      END
+    ),
+    COALESCE(
+      a.group_budget_usd,
+      CASE
+        WHEN json_valid(m.def_snapshot) AND json_extract(m.def_snapshot, '$.groupBudgetUsd') IS NOT NULL
+        THEN CAST(json_extract(m.def_snapshot, '$.groupBudgetUsd') AS REAL)
+      END,
+      0
+    )
+  FROM members m
+  LEFT JOIN my_agents a ON a.id = m.my_agent_id;
+  DROP TABLE members;
+  ALTER TABLE members_v30 RENAME TO members;
+
+  CREATE TABLE recent_dirs_v30 (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL,
+    is_git_repo INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, node_id, path)
+  );
+  INSERT INTO recent_dirs_v30 (user_id, node_id, path, is_git_repo, last_used_at)
+    SELECT r.user_id, '', r.path, r.is_git_repo, r.last_used_at
+    FROM recent_dirs r
+    WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = r.user_id);
+  INSERT OR IGNORE INTO recent_dirs_v30 (user_id, node_id, path, is_git_repo, last_used_at)
+    SELECT m.added_by, COALESCE(m.node_id, ''), d.path, d.is_git_repo, COALESCE(g.created_at, 0)
+    FROM member_dirs d
+    JOIN members m ON m.id = d.member_id
+    LEFT JOIN groups g ON g.id = d.group_id
+    WHERE m.added_by IS NOT NULL;
+  INSERT OR IGNORE INTO recent_dirs_v30 (user_id, node_id, path, is_git_repo, last_used_at)
+    SELECT
+      a.user_id,
+      COALESCE(CASE WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = a.node_id) THEN a.node_id END, ''),
+      CASE WHEN j.type = 'text' THEN j.value WHEN j.type = 'object' THEN json_extract(j.value, '$.path') END,
+      CASE WHEN j.type = 'object' AND json_extract(j.value, '$.isGitRepo') THEN 1 ELSE 0 END,
+      a.created_at
+    FROM my_agents a, json_each(CASE WHEN json_valid(a.dirs) AND json_type(a.dirs) = 'array' THEN a.dirs ELSE '[]' END) j
+    WHERE a.archived_at IS NULL
+      AND EXISTS (SELECT 1 FROM users u WHERE u.id = a.user_id)
+      AND length(COALESCE(CASE WHEN j.type = 'text' THEN j.value WHEN j.type = 'object' THEN json_extract(j.value, '$.path') END, '')) > 0;
+  DROP TABLE recent_dirs;
+  ALTER TABLE recent_dirs_v30 RENAME TO recent_dirs;
+  DROP TABLE IF EXISTS my_agents;
+  `,
 ];
 
 export function openDb(file: string): DB {

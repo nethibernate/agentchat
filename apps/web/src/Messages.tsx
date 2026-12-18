@@ -124,7 +124,7 @@ export function Messages({ g, messages, jumpId }: { g: Group; messages: Message[
 }
 
 const FALLBACK_SENDER: Member = {
-  id: '', name: '已退出成员', kind: 'human', effort: null, userId: null, myAgentId: null,
+  id: '', name: '已退出成员', kind: 'human', effort: null, userId: null,
   model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '',
 };
 
@@ -342,7 +342,7 @@ export function Composer({ group }: { group: Group }) {
   // Single-AI auto-response: no owner, 1 AI, <= 1 human → un-@ messages go straight to it.
   const sole = !owner && agents.length === 1 && humans.length <= 1 ? agents[0]! : null;
   const noOneHears = !owner && !sole && agents.length > 0 && text.trim() !== '' && !/@\S/.test(text);
-  const hint = !agents.length ? '群里还没有 AI，点顶部「添加成员」或「我的 AI」拉 AI 进来'
+  const hint = !agents.length ? '群里还没有 AI，点顶部「添加成员」拉 AI 进来'
     : noOneHears ? <span className="warn">这条消息没有 @ 任何 AI，本群没有群主，发出后不会有 AI 回复</span>
     : sole ? <>没有 @ 任何人时，消息直接发给 <b>@{sole.name}</b></>
     : !owner ? '本群没有群主：只有被 @ 的 AI 会回复。可在成员列表里设一个群主'

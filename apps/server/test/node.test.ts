@@ -96,18 +96,19 @@ test('my AI on my computer: folders are checked there and its turns run there', 
   assert.equal(listed.online, true);
 
   const dir = folder();
-  // Not allowed on that computer yet: saving fails with what to run there.
+  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote', starterDocs: true })).data.group;
+  // Not allowed on that computer yet: adding fails with what to run there.
   allowed = [];
-  const refused = await h.owner.req('POST', '/api/my-agents', { name: '客户端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId });
+  const refused = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '客户端', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'direct' }] }],
+  });
   assert.equal(refused.status, 400);
   assert.match(refused.data.error, /allow/);
 
   allowed = [dir];
-  const saved = await h.owner.req('POST', '/api/my-agents', { name: '客户端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId });
-  assert.equal(saved.status, 200, JSON.stringify(saved.data));
-
-  const g = (await h.owner.req('POST', '/api/groups', { name: 'remote', starterDocs: true })).data.group;
-  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'direct' }] });
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '客户端', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'direct' }] }],
+  });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   const member = r.data.group.members.find((m: any) => m.name === '客户端');
   assert.deepEqual(member.node, { name: listed.name, online: true });
@@ -159,36 +160,51 @@ test('a role on my computer may use a model only that computer has', async () =>
 
   const dir = folder();
   allowed = [dir];
-  const saved = await h.owner.req('POST', '/api/my-agents', { name: '本机AI', defId: 'local-model', dirs: [dir], nodeId: node.nodeId });
-  assert.equal(saved.status, 200, JSON.stringify(saved.data));
   const g = (await h.owner.req('POST', '/api/groups', { name: 'node-models' + ++n })).data.group;
-  // The page got the model from that computer's own list and sends it; the Hub records it.
-  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'direct' }], model: nodeOnly });
+  // The Hub resolves the role's model directly against that computer's own catalog.
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'local-model', name: '本机AI', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'direct' }] }],
+  });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   const member = r.data.group.members.find((m: any) => m.name === '本机AI');
   assert.equal(member.model, 'node-only');
 
-  // Without the model from the page, the Hub cannot record what it does not know.
+  // Pulling a bare model that only exists on that computer also works directly.
+  const bare = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ id: 'node-only', name: '裸模型AI', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'direct' }] }],
+  });
+  assert.equal(bare.status, 200, JSON.stringify(bare.data));
+  assert.equal(bare.data.group.members.find((m: any) => m.name === '裸模型AI').model, 'node-only');
+
+  // A model neither the Hub nor the computer has is rejected.
   const bad = ['---', 'name: 没有的模型', 'model: codex-ghost', '---', 'hi'].join('\n');
   assert.equal((await h.owner.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'local-bad', content: bad })).status, 200);
   const dir2 = folder();
   allowed = [dir, dir2];
-  const saved2 = await h.owner.req('POST', '/api/my-agents', { name: '缺模型AI', defId: 'local-bad', dirs: [dir2], nodeId: node.nodeId });
-  assert.equal(saved2.status, 200, JSON.stringify(saved2.data));
   const g2 = (await h.owner.req('POST', '/api/groups', { name: 'node-models-bad' + ++n })).data.group;
-  const r2 = await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: saved2.data.agent.id, dirs: [{ path: dir2, mode: 'direct' }] });
+  const r2 = await h.owner.req('POST', `/api/groups/${g2.id}/members`, {
+    agents: [{ def: 'local-bad', name: '缺模型AI', nodeId: node.nodeId, dirs: [{ path: dir2, mode: 'direct' }] }],
+  });
   assert.equal(r2.status, 400);
   assert.match(r2.data.error, /codex-ghost/);
 
-  // Whatever the page sends is recorded without the Hub checking it; the computer refuses when it runs.
-  const ghost = { id: 'ghost', model: 'ghost', runtime: 'codex', provider: 'x', client: 'Codex CLI', efforts: [], defaultEffort: '' };
-  const r3 = await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: saved2.data.agent.id, dirs: [{ path: dir2, mode: 'direct' }], model: ghost });
-  assert.equal(r3.status, 200, JSON.stringify(r3.data));
-  await h.say(g2.id, '@缺模型AI 在吗');
-  await h.idle(g2.id);
-  const sys = (await h.messages(g2.id)).filter(m => m.kind === 'system').map(m => m.body as string);
-  assert.ok(sys.some(b => b.includes('不可用')), sys.join('\n'));
-  assert.equal(nodeFake.turns.length, 0, 'the turn never reached the computer');
+  // If the computer advertises a model whose runtime is unavailable on that node at run time, the node refuses cleanly.
+  const ghost = { id: 'ghost', model: 'ghost', runtime: 'codex' as const, provider: 'x', client: 'Codex CLI', efforts: [], defaultEffort: '' };
+  const ghostNode = await connectNode('ghost-node', new ModelCatalog({ detect: false, extra: [ghost] }), { allowedDirs: () => [dir2] });
+  try {
+    const r3 = await h.owner.req('POST', `/api/groups/${g2.id}/members`, {
+      agents: [{ def: 'local-bad', name: '缺模型AI', modelId: 'ghost', nodeId: ghostNode.nodeId, dirs: [{ path: dir2, mode: 'direct' }] }],
+    });
+    assert.equal(r3.status, 200, JSON.stringify(r3.data));
+    await h.say(g2.id, '@缺模型AI 在吗');
+    await h.idle(g2.id);
+    const sys = (await h.messages(g2.id)).filter(m => m.kind === 'system').map(m => m.body as string);
+    assert.ok(sys.some(b => b.includes('不可用')), sys.join('\n'));
+    assert.equal(nodeFake.turns.length, 0, 'the turn never reached the computer');
+  } finally {
+    ghostNode.ws.close();
+    node.ws.close();
+  }
 });
 
 test('worktrees on my computer: measured and cleaned there; offline, they stay', async () => {
@@ -199,10 +215,10 @@ test('worktrees on my computer: measured and cleaned there; offline, they stay',
   writeFileSync(join(dir, 'README.md'), '# c\n');
   git('add', '-A'); git('commit', '-q', '-m', 'init');
   allowed = [dir];
-  const saved = await h.owner.req('POST', '/api/my-agents', { name: '分支客户端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId });
-  assert.equal(saved.status, 200, JSON.stringify(saved.data));
   const g = (await h.owner.req('POST', '/api/groups', { name: 'remote-wt' + n, featureBranch: 'feat/login' })).data.group;
-  const r = await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.data.agent.id, dirs: [{ path: dir, mode: 'branch' }] });
+  const r = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '分支客户端', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'branch' }] }],
+  });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'a.txt'), 'a'); return reply('ok'); };
   await h.say(g.id, '@分支客户端 写');
@@ -236,9 +252,10 @@ test('the group branch on my computer: read and merged into develop there, only 
   writeFileSync(join(dir, 'README.md'), '# c\n');
   git('add', '-A'); git('commit', '-q', '-m', 'init'); git('branch', 'develop');
   allowed = [dir];
-  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '远程合并', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
   const g = (await h.owner.req('POST', '/api/groups', { name: 'remote-br' + n })).data.group;
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'branch', base: 'develop', branch: 'feature/r' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '远程合并', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'branch', base: 'develop', branch: 'feature/r' }] }],
+  })).status, 200);
   nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'r.txt'), 'remote'); return reply('ok'); };
   await h.say(g.id, '@远程合并 写');
   await h.idle(g.id);
@@ -261,9 +278,10 @@ test('a turn pointed at a folder the computer did not allow is refused there', a
   const node = await connectNode();
   const dir = folder();
   allowed = [dir];
-  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '服务端', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
   const g = (await h.owner.req('POST', '/api/groups', { name: 'remote2' })).data.group;
-  await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'direct' }] });
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '服务端', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'direct' }] }],
+  })).status, 200);
   // Later the owner takes the folder back on that computer.
   allowed = [];
   await h.say(g.id, '@服务端 改代码');
@@ -278,9 +296,10 @@ test('from the node: approvals come to the AI\'s owner, and group tools run on t
   const node = await connectNode();
   const dir = folder();
   allowed = [dir];
-  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '策划', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
   const g = (await h.owner.req('POST', '/api/groups', { name: 'remote3' })).data.group;
-  await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'direct' }] });
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '策划', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'direct' }] }],
+  })).status, 200);
 
   const firstId = (await h.messages(g.id))[0].id;
   let allowedRun: { allow: boolean } | undefined;
@@ -326,12 +345,11 @@ test('node enforces local ceiling and denies outside-allowedDirs access even whe
   const outside = folder();
   let localCeiling: PermissionTier = 'readonly';
   const node = await connectNode('strict-node', undefined, { ceiling: () => localCeiling, allowedDirs: () => [dir] });
-  const saved = (await h.owner.req('POST', '/api/my-agents', {
-    name: '本地守门AI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId, ceiling: 'bypass',
-  })).data.agent;
   const g = (await h.owner.req('POST', '/api/groups', { name: 'node-ceiling' + ++n })).data.group;
   assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}`, { permission: 'bypass' })).status, 200);
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'direct' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '本地守门AI', nodeId: node.nodeId, ceiling: 'bypass', dirs: [{ path: dir, mode: 'direct' }] }],
+  })).status, 200);
 
   let editRes: { allow: boolean; message?: string } | undefined;
   let fullAccessSeen: boolean | undefined;
@@ -381,10 +399,11 @@ test('remote node diff: fetched from the node and gated by shareDiff (409 when o
   const g = (await h.owner.req('POST', '/api/groups', { name: 'remote-diff' + ++n })).data.group;
   assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
 
-  const saved = (await h.owner.req('POST', '/api/my-agents', {
-    name: '远程DiffAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId, shareDiff: false,
-  })).data.agent;
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'branch', branch: 'feat/d' }] })).status, 200);
+  const joined = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '远程DiffAI', nodeId: node.nodeId, shareDiff: false, dirs: [{ path: dir, mode: 'branch', branch: 'feat/d' }] }],
+  });
+  assert.equal(joined.status, 200, JSON.stringify(joined.data));
+  const memberId = joined.data.memberIds[0] as string;
 
   nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'hello.ts'), 'export const v = 42;\n'); return reply('ok'); };
   await h.say(g.id, '@远程DiffAI 写');
@@ -399,9 +418,7 @@ test('remote node diff: fetched from the node and gated by shareDiff (409 when o
   assert.equal((await bob.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=hello.ts`)).status, 403);
 
   // Enabling shareDiff lets bob fetch the diff via the node.
-  assert.equal((await h.owner.req('PUT', `/api/my-agents/${saved.id}`, {
-    name: '远程DiffAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId, shareDiff: true,
-  })).status, 200);
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}/members/${memberId}`, { shareDiff: true })).status, 200);
   const shared = await bob.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=hello.ts`);
   assert.equal(shared.status, 200, JSON.stringify(shared.data));
   assert.match(shared.data.diff, /export const v = 42/);
@@ -421,8 +438,9 @@ test('Hub creator group_rules do not bypass a colleague personal AI approval on 
   try {
     const g = (await h.owner.req('POST', '/api/groups', { name: 'rule-iso' + ++n, owner: { def: 'captain' } })).data.group;
     assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] })).status, 200);
-    const bobAg = (await bob.req('POST', '/api/my-agents', { name: 'BobAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
-    assert.equal((await bob.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: bobAg.id, dirs: [{ path: dir, mode: 'direct' }] })).status, 200);
+    assert.equal((await bob.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'client-dev', name: 'BobAI', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'direct' }] }],
+    })).status, 200);
 
     // Hub creator (alice) triggers "always allow" for `git push` via Captain on the Hub.
     h.setScript(async function* (req) {
@@ -461,9 +479,10 @@ test('remote node diff: disallowed folder maps PeerError to HTTP 403 (not 500)',
 
   let nodeAllowed = [dir];
   const node = await connectNode('diff-err-node', undefined, { allowedDirs: () => nodeAllowed });
-  const saved = (await h.owner.req('POST', '/api/my-agents', { name: '撤销DiffAI', defId: 'client-dev', dirs: [dir], nodeId: node.nodeId })).data.agent;
   const g = (await h.owner.req('POST', '/api/groups', { name: 'diff-err' + ++n })).data.group;
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'branch', branch: 'feat/e' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'client-dev', name: '撤销DiffAI', nodeId: node.nodeId, dirs: [{ path: dir, mode: 'branch', branch: 'feat/e' }] }],
+  })).status, 200);
 
   nodeScript = req => { writeFileSync(join(req.cwds[0]!, 'e.ts'), 'export const e = 1;\n'); return reply('ok'); };
   await h.say(g.id, '@撤销DiffAI 写');
@@ -502,11 +521,13 @@ test('usage limit on one node does not freeze another node on the same runtime',
   const nodeA = await connectNode('node-lim-a', undefined, { adapter: fakeA, allowedDirs: () => [dirA] });
   const nodeB = await connectNode('node-lim-b', undefined, { adapter: fakeB, allowedDirs: () => [dirB] });
 
-  const agA = (await h.owner.req('POST', '/api/my-agents', { name: '限流A', defId: 'client-dev', dirs: [dirA], nodeId: nodeA.nodeId })).data.agent;
-  const agB = (await h.owner.req('POST', '/api/my-agents', { name: '正常B', defId: 'client-dev', dirs: [dirB], nodeId: nodeB.nodeId })).data.agent;
   const g = (await h.owner.req('POST', '/api/groups', { name: 'limit-iso' + ++n })).data.group;
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: agA.id, dirs: [{ path: dirA, mode: 'direct' }] })).status, 200);
-  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: agB.id, dirs: [{ path: dirB, mode: 'direct' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [
+      { def: 'client-dev', name: '限流A', nodeId: nodeA.nodeId, dirs: [{ path: dirA, mode: 'direct' }] },
+      { def: 'client-dev', name: '正常B', nodeId: nodeB.nodeId, dirs: [{ path: dirB, mode: 'direct' }] },
+    ],
+  })).status, 200);
 
   await h.say(g.id, '@限流A 干活');
   await h.idle(g.id);
@@ -562,8 +583,9 @@ test('remote skill mirroring packs Hub skills to node skill-cache and rejects tr
   try {
     // Directly invoke turn.prepare with a non-existent Hub path + packed bundle to simulate cross-machine paths.
     const g = (await h.owner.req('POST', '/api/groups', { name: 'sk-mirror' + ++n })).data.group;
-    const saved = (await h.owner.req('POST', '/api/my-agents', { name: '技能AI', defId: 'client-dev', dirs: [dir], nodeId: c.data.node.id })).data.agent;
-    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved.id, dirs: [{ path: dir, mode: 'direct' }] })).status, 200);
+    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'client-dev', name: '技能AI', nodeId: c.data.node.id, dirs: [{ path: dir, mode: 'direct' }] }],
+    })).status, 200);
 
     // Register a real skill on the Hub and link a role to it, then confirm RemoteHost packs & delivers it.
     const hubSkillDir = join(h.srv.dir, 'global-defs', 'skills', 'hub-only-skill');
@@ -572,8 +594,9 @@ test('remote skill mirroring packs Hub skills to node skill-cache and rejects tr
     writeFileSync(join(h.srv.dir, 'global-defs', 'agents', 'skilled-dev.md'), [
       '---', 'name: 技能开发', 'model: claude-opus-5.5', 'skills: [hub-only-skill]', '---', '带技能工作。',
     ].join('\n'));
-    const saved2 = (await h.owner.req('POST', '/api/my-agents', { name: '带技能AI', defId: 'skilled-dev', dirs: [dir], nodeId: c.data.node.id })).data.agent;
-    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: saved2.id, dirs: [{ path: dir, mode: 'direct' }] })).status, 200);
+    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'skilled-dev', name: '带技能AI', nodeId: c.data.node.id, dirs: [{ path: dir, mode: 'direct' }] }],
+    })).status, 200);
     await h.say(g.id, '@带技能AI 开始');
     await h.idle(g.id);
     assert.ok(seenSkillRoot && existsSync(join(seenSkillRoot, 'skills', 'hub-only-skill', 'SKILL.md')), 'node loaded Hub skill into plugin skillRoot');
@@ -648,7 +671,7 @@ test('non-creator def-based collab group owner does not inherit Hub creator grou
   assert.deepEqual((await h.group(g.id)).rules, ['git push']);
   assert.equal((await h.owner.req('DELETE', `/api/groups/${g.id}/owner`)).status, 200);
 
-  // Now bob sets a def-based group owner (no myAgentId; runs on Hub host):
+  // Now bob sets a def-based group owner (no nodeId; runs on Hub host):
   // it must neither inherit Hub creator's `git push` rule nor execute non-readonly commands on the Hub.
   const bobPersonal = ['---', 'name: Bob群主', 'model: claude-opus-5.5', '---', '统筹'].join('\n');
   assert.equal((await bob.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'bob-cap', content: bobPersonal })).status, 200);
@@ -695,7 +718,7 @@ test('NodeAgent refuses skills[].dir outside allowedDirs and releases writer loc
   await agent.attach(node1, 'sec');
 
   const g = (await h.owner.req('POST', '/api/groups', { name: 'sec-skill' + ++n })).data.group;
-  const fakeMemberA = { id: 'mem-a', name: 'A', kind: 'agent', effort: null, userId: null, myAgentId: null, model: 'claude-opus-5.5', runtime: 'claude-code', state: 'idle', def: null, context: null, duty: '', avatar: '' };
+  const fakeMemberA = { id: 'mem-a', name: 'A', kind: 'agent', effort: null, userId: null, model: 'claude-opus-5.5', runtime: 'claude-code', state: 'idle', def: null, context: null, duty: '', avatar: '' };
   const fakeMemberB = { ...fakeMemberA, id: 'mem-b', name: 'B' };
 
   // 1. Malicious Hub points skills[].dir to an existing directory outside allowedDirs (no bundle).
@@ -787,15 +810,19 @@ test('direct mode allows multiple nodes and groups to share the same directory p
   const sharedPath = folder();
   const nodeA = await connectNode('follow-a', undefined, { allowedDirs: () => [sharedPath] });
   const nodeB = await connectNode('follow-b', undefined, { allowedDirs: () => [sharedPath] });
-  const agA = (await h.owner.req('POST', '/api/my-agents', { name: '跟随A', defId: 'client-dev', dirs: [sharedPath], nodeId: nodeA.nodeId })).data.agent;
-  const agB = (await h.owner.req('POST', '/api/my-agents', { name: '跟随B', defId: 'client-dev', dirs: [sharedPath], nodeId: nodeB.nodeId })).data.agent;
   const g1 = (await h.owner.req('POST', '/api/groups', { name: 'follow-g1-' + ++n })).data.group;
   const g2 = (await h.owner.req('POST', '/api/groups', { name: 'follow-g2-' + ++n })).data.group;
-  assert.equal((await h.owner.req('POST', `/api/groups/${g1.id}/my-agents`, { agentId: agA.id, dirs: [{ path: sharedPath, mode: 'direct' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g1.id}/members`, {
+    agents: [{ def: 'client-dev', name: '跟随A', nodeId: nodeA.nodeId, dirs: [{ path: sharedPath, mode: 'direct' }] }],
+  })).status, 200);
   // Different node, same path -> allowed!
-  assert.equal((await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: agB.id, dirs: [{ path: sharedPath, mode: 'direct' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g2.id}/members`, {
+    agents: [{ def: 'client-dev', name: '跟随B', nodeId: nodeB.nodeId, dirs: [{ path: sharedPath, mode: 'direct' }] }],
+  })).status, 200);
   // Same node A in g2 -> also allowed in direct mode (no exclusive cross-group lock)!
-  assert.equal((await h.owner.req('POST', `/api/groups/${g2.id}/my-agents`, { agentId: agA.id, dirs: [{ path: sharedPath, mode: 'direct' }] })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g2.id}/members`, {
+    agents: [{ def: 'client-dev', name: '跟随A', nodeId: nodeA.nodeId, dirs: [{ path: sharedPath, mode: 'direct' }] }],
+  })).status, 200);
   nodeA.ws.close();
   nodeB.ws.close();
 });
@@ -857,9 +884,10 @@ test('node-first personal defs: stored on node disk (0 bytes on Hub), isolated a
     assert.equal(save.data.locations[0].path, bobDefsDir);
 
     // 3. Bob's AI on bob's node reads the node-local override AND picks up direct disk edits on next turn.
-    const ma = (await bob.req('POST', '/api/my-agents', { name: 'BobAI', defId: 'captain', dirs: [bobDir], nodeId: bobNodeId })).data.agent;
     const g = (await bob.req('POST', '/api/groups', { name: 'bob-node-defs' })).data.group;
-    assert.equal((await bob.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: ma.id, dirs: [{ path: bobDir, mode: 'direct' }], model: nodeOnly })).status, 200);
+    assert.equal((await bob.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ def: 'captain', name: 'BobAI', modelId: 'node-only', nodeId: bobNodeId, dirs: [{ path: bobDir, mode: 'direct' }] }],
+    })).status, 200);
     const waitBobIdle = () => h.until(async () => {
       const gr = (await bob.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id);
       return gr?.members.every((m: any) => m.state === 'idle') && h.srv.runner.isQuiet() ? gr : undefined;
@@ -1014,7 +1042,7 @@ test('security: malicious node cannot exfiltrate Hub files via spoofed defs.list
     const prep = await hubPeer.request<any>('turn.prepare', {
       turnId: 't-fm-skill',
       group: { id: 'g-fm', name: 'g', goal: '', permission: 'default', collabFlow: false, featureBranch: '', phase: 0, ownerId: null, ownerBy: null, createdBy: null, state: 'idle', unread: 0, rules: [], budgetUsd: 10, spentUsd: 0, turnBudgetUsd: 0, rounds: 0, ownerInvite: 'allow', ownerCreate: 'approve', listen: true, docs: [], worktrees: [], members: [], tasks: [], approvals: [], questions: [], decisions: [], queued: [], lastMessage: null, createdAt: 1 },
-      me: { id: 'm1', kind: 'agent', userId: null, myAgentId: null, name: 'A', model: 'm', runtime: 'claude-code', effort: '', state: 'idle', def: null, context: null, duty: '', avatar: '' },
+      me: { id: 'm1', kind: 'agent', userId: null, name: 'A', model: 'm', runtime: 'claude-code', effort: '', state: 'idle', def: null, context: null, duty: '', avatar: '' },
       dirs: [{ path: allowedDir, isGitRepo: false, mode: 'direct', access: 'write', base: '', branch: '' }],
       runtime: 'claude-code',
       readOnly: false,

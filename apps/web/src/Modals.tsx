@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, MemberDirPlan, MyAgent, Runtime } from '@agentchat/shared';
-import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
+import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Avatar, repoName } from './parts.tsx';
@@ -87,7 +87,7 @@ export const serializeDirDrafts = (dirs: DirDraft[]) =>
 const sameDir = (a: string, b: string) => a.trim().replace(/[\\/]+$/, '').toLowerCase() === b.trim().replace(/[\\/]+$/, '').toLowerCase();
 
 export function DirListEditor({
-  dirs, onChange, quickDirs = [], ownerDirs, allowRef = true, allowMode = true, placeholder = 'D:\\code\\project', hint, nodeId, listId = 'ac-recent-dirs',
+  dirs, onChange, quickDirs = [], ownerDirs, allowRef = true, allowMode = true, placeholder = 'D:\\code\\project', hint, nodeId, allowFor, listId = 'ac-recent-dirs',
 }: {
   dirs: DirDraft[];
   onChange: (next: DirDraft[]) => void;
@@ -98,6 +98,7 @@ export function DirListEditor({
   placeholder?: string;
   hint?: string;
   nodeId?: string | null;
+  allowFor?: string;
   listId?: string;
 }) {
   const setDir = (i: number, p: Partial<DirDraft>) => onChange(dirs.map((x, j) => (j === i ? { ...x, ...p } : x)));
@@ -128,9 +129,9 @@ export function DirListEditor({
           <div className="dir-row">
             <input list={!nodeId ? listId : undefined} value={d.path} placeholder={placeholder} aria-label="目录路径"
               onChange={e => setDir(i, { path: e.target.value })} />
-            {desktop && !nodeId && (
+            {desktop && (!nodeId || allowFor) && (
               <button type="button" className="btn ghost" title="选择文件夹"
-                onClick={async () => { const p = await desktop!.pickFolder(d.path || undefined); if (p) setDir(i, { path: p }); }}>浏览…</button>
+                onClick={async () => { const p = await desktop!.pickFolder(d.path || undefined, allowFor); if (p) setDir(i, { path: p }); }}>浏览…</button>
             )}
             <button type="button" className="btn ghost icon" aria-label="移除" title="移除"
               onClick={() => onChange(dirs.filter((_, j) => j !== i))}><Icon name="x" /></button>
@@ -227,9 +228,12 @@ const usableDef = (d: AgentDefInfo) => !d.problems.length && !!d.model;
 // ---- unified GroupModal: one group model for solo, multi-repo, and team collab ----
 
 export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: string | null; onClose: () => void }) {
-  const isHubOwner = useStore(s => s.me!.role === 'owner');
+  const me = useStore(s => s.me)!;
+  const isHubOwner = me.role === 'owner';
   const folders = useStore(s => s.folders);
   const recentDirs = useStore(s => s.recentDirs);
+  const catalog = useStore(s => s.catalog);
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
   const [name, setName] = useState('');
   const [folderId, setFolderId] = useState<string>(initialFolderId ?? '');
   const [branch, setBranch] = useState('');
@@ -239,22 +243,46 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
   const [permission, setPermission] = useState<PermissionTier>('default');
   const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
   const [owner, setOwner] = useState<string | null>(null);
+  const [ownerModelId, setOwnerModelId] = useState('');
   const [ownerDirs, setOwnerDirs] = useState<DirDraft[]>([]);
+  const [localNodeId, setLocalNodeId] = useState<string | null>(null);
+  const [localNodeHere, setLocalNodeHere] = useState(false);
 
   useEffect(() => {
     void actions.loadRecentDirs();
-    api<DefLibrary>('GET', '/api/defs').then(l => {
+    if (isHubOwner) void actions.loadCatalog();
+    (async () => {
+      let nodeId: string | null = null;
+      let isHere = false;
+      if (desktop) {
+        const st = await desktop.node.status().catch(() => null);
+        if (st?.paired && st.nodeId && (!st.userId || st.userId === me.id)) {
+          nodeId = st.nodeId;
+          isHere = true;
+        }
+      }
+      if (!nodeId && !isHubOwner) {
+        const r = await api<{ nodes: { id: string; online: boolean }[] }>('GET', '/api/nodes').catch(() => null);
+        const on = r?.nodes.find(x => x.online);
+        if (on) nodeId = on.id;
+      }
+      setLocalNodeId(nodeId);
+      setLocalNodeHere(isHere);
+      if (nodeId) void actions.loadNodeCatalog(nodeId);
+      const l = await api<DefLibrary>('GET', nodeId ? `/api/defs?nodeId=${encodeURIComponent(nodeId)}` : '/api/defs');
       const live = l.agents.filter(a => !a.shadowedBy);
       const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
       live.sort((a, b) => rank(a) - rank(b));
       setDefs(live);
       const captain = live.find(a => a.id === CAPTAIN_DEF);
       setOwner(isHubOwner && captain && usableDef(captain) ? captain.id : null);
-    }).catch(() => setDefs([]));
-  }, [isHubOwner]);
+    })().catch(() => setDefs([]));
+  }, [isHubOwner, me.id]);
+
+  const canConfigureOwner = isHubOwner || !!localNodeId;
 
   const { busy, error, run } = useSubmit(async () => {
-    const dirs = isHubOwner && owner ? serializeDirDrafts(ownerDirs) : [];
+    const dirs = canConfigureOwner && owner ? serializeDirDrafts(ownerDirs) : [];
     const { group } = await api<{ group: Group }>('POST', '/api/groups', {
       name: name.trim(),
       folderId: isHubOwner ? (folderId || null) : null,
@@ -263,9 +291,16 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
       starterDocs: starter,
       requirement,
       ...(branch.trim() ? { featureBranch: branch.trim() } : {}),
-      ...(owner ? { owner: { def: owner, ...(dirs.length ? { dirs } : {}) } } : {}),
+      ...(owner ? {
+        owner: {
+          def: owner,
+          ...(localNodeId ? { nodeId: localNodeId } : {}),
+          ...(ownerModelId ? { modelId: ownerModelId } : {}),
+          ...(dirs.length ? { dirs } : {}),
+        },
+      } : {}),
     });
-    if (dirs.length) void actions.loadRecentDirs();
+    if (dirs.length && !localNodeId) void actions.loadRecentDirs();
     actions.onEvent({ type: 'group.upserted', group });
     await actions.openGroup(group.id);
     onClose();
@@ -274,11 +309,13 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
   const captain = defs?.find(a => a.id === CAPTAIN_DEF);
   const others = (defs ?? []).filter(a => a !== captain);
   const pickedOwner = defs?.find(a => a.id === owner);
+  const ownerCatalog = localNodeId ? nodeCatalogs[localNodeId] : (isHubOwner ? catalog : null);
+  const availCatalogModels = (ownerCatalog?.models ?? []).filter(m => ownerCatalog?.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
   const card = (d: AgentDefInfo, wide = false) => {
     const usable = usableDef(d);
     return (
       <div key={d.file} className={`agent-card ${owner === d.id ? 'on' : ''} ${usable ? '' : 'off'} ${wide ? 'wide' : ''}`}
-        title={usable ? d.description : d.problems.join('；')} onClick={() => usable && setOwner(d.id)}>
+        title={usable ? d.description : d.problems.join('；')} onClick={() => { if (usable) { setOwner(d.id); setOwnerModelId(''); } }}>
         <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size={wide ? undefined : 'sm'} />
         <div>
           <b>{d.name}{d.id === CAPTAIN_DEF && d.scope === 'builtin' && <span className="tag owner">推荐</span>}</b>
@@ -324,13 +361,27 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
         )}
       </div>
 
-      {isHubOwner && owner && (
+      {canConfigureOwner && owner && availCatalogModels.length > 0 && (
+        <div className="field">
+          <label className="field-label">
+            <span>{pickedOwner?.name ?? '群主'}使用的模型</span>
+            <span className="opt">默认按角色自动匹配，也可当场切换</span>
+          </label>
+          <select value={ownerModelId} onChange={e => setOwnerModelId(e.target.value)}>
+            <option value="">自动推荐（{pickedOwner?.model ?? '按本机可用模型'}）</option>
+            {availCatalogModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+          </select>
+        </div>
+      )}
+
+      {canConfigureOwner && owner && (
         <div className="field">
           <label className="field-label">
             <span>{pickedOwner?.name ?? '群主'}绑定的目录</span>
             <span className="opt">选填 · 之后群主拉入/创建的 AI 会默认继承这些目录</span>
           </label>
-          <DirListEditor dirs={ownerDirs} onChange={setOwnerDirs} quickDirs={quickDirs}
+          <DirListEditor dirs={ownerDirs} onChange={setOwnerDirs} quickDirs={localNodeId ? [] : quickDirs}
+            nodeId={localNodeId} allowFor={localNodeHere && localNodeId ? localNodeId : undefined}
             allowMode={pickedOwner?.access !== 'read'}
             hint="默认「直接修改」：改动直接落在真实目录；需要隔离时可切换为 worktree 或本群分支。" />
         </div>
@@ -408,9 +459,11 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   const [agents, setAgents] = useState<Record<string, string>>({}); // model id → effort
   const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
   const [pickedDefs, setPickedDefs] = useState<string[]>([]);
+  const [defModels, setDefModels] = useState<Record<string, string>>({});
   const [dirs, setDirs] = useState<DirDraft[]>([]);
   const [myAgents, setMyAgents] = useState<ListedMyAgent[]>([]);
   const [pickedMine, setPickedMine] = useState<string[]>([]);
+  const availCatalogModels = catalog.models.filter(m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
 
   const ownerMember = g.members.find(m => m.id === g.ownerId);
   const ownerDirs = ownerMember && !ownerMember.nodeId ? (ownerMember.dirs ?? []) : [];
@@ -426,13 +479,23 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
         setMyAgents(r.agents);
         for (const a of r.agents) if (a.nodeId) void actions.loadNodeCatalog(a.nodeId);
       }).catch(() => {});
-    // Load defs for everyone (not only owners) so colleagues bringing in their
-    // remote-node personal AIs resolve the role's model list on that node.
-    api<DefLibrary>('GET', isOwner ? `/api/defs?groupId=${encodeURIComponent(groupId)}` : '/api/defs')
-      .then(l => setDefs(l.agents.filter(a => !a.shadowedBy)))
-      .catch(() => setDefs([]));
+    // Load defs for everyone (passing local desktop nodeId when on a remote Hub)
+    // so colleagues' node-local roles & built-in overrides resolve against their own node.
+    (async () => {
+      let nodeId: string | undefined;
+      if (desktop) {
+        const st = await desktop.node.status().catch(() => null);
+        if (st?.paired && st.nodeId && (!st.userId || st.userId === me.id)) nodeId = st.nodeId;
+      }
+      const params = new URLSearchParams();
+      if (isOwner) params.set('groupId', groupId);
+      if (nodeId) params.set('nodeId', nodeId);
+      const q = params.toString();
+      const l = await api<DefLibrary>('GET', q ? `/api/defs?${q}` : '/api/defs');
+      setDefs(l.agents.filter(a => !a.shadowedBy));
+    })().catch(() => setDefs([]));
     if (isOwner) void actions.loadCatalog();
-  }, [isOwner, groupId]);
+  }, [isOwner, groupId, me.id]);
 
   const toggleAgent = (id: string, effort: string) => setAgents(prev => {
     const next = { ...prev };
@@ -449,7 +512,11 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
       await api('POST', `/api/groups/${groupId}/members`, {
         userIds: selUsers,
         agents: isOwner ? [
-          ...pickedDefs.map(def => ({ def, ...(serializedDirs.length ? { dirs: serializedDirs } : {}) })),
+          ...pickedDefs.map(def => ({
+            def,
+            ...(defModels[def] ? { modelId: defModels[def] } : {}),
+            ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
+          })),
           ...Object.entries(agents).map(([id, effort]) => ({ id, ...(effort ? { effort } : {}), ...(serializedDirs.length ? { dirs: serializedDirs } : {}) })),
         ] : [],
       });
@@ -460,8 +527,12 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
       const role = (defs ?? []).find(r => r.id === ma.defId);
       const cat = ma.nodeId ? nodeCatalogs[ma.nodeId] : catalog;
       const model = cat && role
-        ? role.models.map(w => cat.models.find(m => m.id === w || m.model === w)).find(m => m && (cat.runtimes.find(r => r.runtime === m.runtime)?.available ?? true))
-          ?? role.models.map(w => cat.models.find(m => m.id === w || m.model === w)).find(Boolean)
+        ? pickModelForDef(
+            cat.models,
+            m => cat.runtimes.find(r => r.runtime === m.runtime)?.available !== false,
+            role.models,
+            role.tier,
+          ) ?? role.models.map(w => cat.models.find(m => m.id === w || m.model === w)).find(Boolean)
         : undefined;
       const planDirs = ma.dirs.map(d => ({
         path: d.path,
@@ -521,6 +592,24 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
               );
             })}
             {!freeDefs.length && <div className="muted small">角色库里的 AI 都已在群里。</div>}
+          </div>
+        )}
+        {pickedDefs.length > 0 && availCatalogModels.length > 0 && (
+          <div className="field member-model-picks">
+            <label className="field-label"><span>为已选角色指定模型</span><span className="opt">默认按角色自动匹配，也可当场切换</span></label>
+            {pickedDefs.map(defId => {
+              const d = freeDefs.find(x => x.id === defId);
+              if (!d) return null;
+              return (
+                <div key={defId} className="dir-row">
+                  <span className="grow">{d.name}</span>
+                  <select value={defModels[defId] ?? ''} onChange={e => setDefModels({ ...defModels, [defId]: e.target.value })}>
+                    <option value="">自动推荐（{d.model ?? '按本机可用模型'}）</option>
+                    {availCatalogModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+                  </select>
+                </div>
+              );
+            })}
           </div>
         )}
 

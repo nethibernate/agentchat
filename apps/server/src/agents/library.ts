@@ -7,7 +7,7 @@ import { samePath } from '../git/worktree.ts';
 import { fileURLToPath } from 'node:url';
 import { Document, isMap, parseDocument } from 'yaml';
 import {
-  DEF_SCOPE_LABEL, isReservedName, NAME_RULE, normalizeAvatar, type Access, type AgentDefFields, type AgentDefInfo, type AgentModel, type Catalog, type DefLibrary,
+  DEF_SCOPE_LABEL, isReservedName, NAME_RULE, normalizeAvatar, pickModelForDef, type Access, type AgentDefFields, type AgentDefInfo, type AgentModel, type Capability, type Catalog, type DefLibrary,
   type DefLocation, type DefScope, type SkillInfo,
 } from '@agentchat/shared';
 
@@ -36,13 +36,31 @@ export const catalogLookup = (catalog: () => Catalog | undefined): ModelLookup =
   available: m => catalog()?.runtimes.find(r => r.runtime === m.runtime)?.available ?? true,
 });
 
-export const ID_RULE = /^[\p{L}\p{N}_.-]{1,64}$/u;
+export const ID_RULE = /^(?!\.+$)[\p{L}\p{N}_.-]{1,64}$/u;
 const SCOPE_ORDER: DefScope[] = ['project', 'personal', 'global', 'builtin'];
 // AGENTCHAT_BUILTIN_DIR: the desktop app's bundled server keeps these elsewhere.
 export const BUILTIN_DIR = process.env.AGENTCHAT_BUILTIN_DIR ?? fileURLToPath(new URL('../../builtin', import.meta.url));
 
 // userId: whose personal roles (scope 'personal').
 export interface Where { scope: DefScope; dir?: string | null; userId?: string }
+
+// Snapshot of definitions & skills read from a paired remote node's own disk.
+export interface NodeDefsSnapshot {
+  dir: string;
+  agents: { id: string; content: string }[];
+  skills: { name: string; dir: string; description: string; problems: string[] }[];
+}
+
+export interface LibraryOpts {
+  lenientModel?: boolean;
+  // When set, personal roles & skills come from the paired node's local disk
+  // rather than Hub storage (Hub only forwards).
+  nodeDefs?: { nodeId: string; nodeName: string; data: NodeDefsSnapshot } | null;
+  // When set, the user's paired node is offline: do not fall back to Hub storage.
+  nodeOffline?: { nodeId: string; nodeName: string } | null;
+  // Non-owners never let the Hub owner's global (~/.agentchat) override built-in roles.
+  isolateBuiltinsFromGlobal?: boolean;
+}
 
 export class DefinitionLibrary {
   constructor(
@@ -53,7 +71,7 @@ export class DefinitionLibrary {
 
   // Folders that hold definitions for a set of project dirs, highest priority first.
   // These are the places one can write to; the built-in folder is not among them.
-  locations(projectDirs: string[] = [], userId?: string): DefLocation[] {
+  locations(projectDirs: string[] = [], userId?: string, opts: Pick<LibraryOpts, 'nodeDefs' | 'nodeOffline'> = {}): DefLocation[] {
     const out: DefLocation[] = [];
     const seen = new Set<string>();
     for (const raw of projectDirs) {
@@ -62,7 +80,11 @@ export class DefinitionLibrary {
       seen.add(k);
       out.push({ scope: 'project', dir: raw, path: join(raw, '.agentchat') });
     }
-    if (userId) out.push({ scope: 'personal', dir: null, path: this.personalDir(userId) });
+    if (opts.nodeDefs) {
+      out.push({ scope: 'personal', dir: null, path: opts.nodeDefs.data.dir, nodeId: opts.nodeDefs.nodeId, nodeName: opts.nodeDefs.nodeName });
+    } else if (userId && !opts.nodeOffline) {
+      out.push({ scope: 'personal', dir: null, path: this.personalDir(userId) });
+    }
     out.push({ scope: 'global', dir: null, path: this.globalDir });
     return out;
   }
@@ -86,13 +108,27 @@ export class DefinitionLibrary {
   }
 
   // Everything visible from these project dirs (or global + personal + builtin), with shadowing marked.
-  library(projectDirs: string[] = [], models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): DefLibrary {
-    const skills = this.skills(projectDirs, userId);
+  library(projectDirs: string[] = [], models: ModelLookup, userId?: string, opts: LibraryOpts = {}): DefLibrary {
+    const skills = this.skills(projectDirs, userId, opts);
+    const locs = this.locations(projectDirs, userId, opts);
+    const builtinFiles = listFiles(join(this.builtinDir, 'agents'), '.md');
+    const builtinIds = new Set(builtinFiles.map(f => basename(f, '.md')));
     const agents: AgentDefInfo[] = [];
-    for (const loc of [...this.locations(projectDirs, userId), { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
-      const dir = join(loc.path, 'agents');
+    for (const loc of [...locs, { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
       const lenient = !!opts.lenientModel && loc.scope === 'personal';
+      if (loc.scope === 'personal' && opts.nodeDefs) {
+        for (const a of opts.nodeDefs.data.agents) {
+          if (!ID_RULE.test(a.id)) continue;
+          const virtualFile = join(opts.nodeDefs.data.dir, 'agents', `${a.id}.md`);
+          agents.push(interpret(a.id, virtualFile, 'personal', null, a.content, models, skills, { lenientModel: lenient }));
+        }
+        continue;
+      }
+      const dir = join(loc.path, 'agents');
       for (const f of listFiles(dir, '.md')) {
+        const id = basename(f, '.md');
+        // Non-owners do not inherit the Hub owner's global overrides of built-in roles.
+        if (opts.isolateBuiltinsFromGlobal && loc.scope === 'global' && builtinIds.has(id)) continue;
         agents.push(readDef(join(dir, f), loc, models, skills, lenient));
       }
     }
@@ -103,17 +139,29 @@ export class DefinitionLibrary {
       const twin = live.find(b => b !== a && b.name === a.name);
       if (twin) a.warnings.push(`和 ${twin.id}（${scopeLabel(twin.scope)}）同名，不能进同一个群`);
     }
-    return { agents, skills, locations: this.locations(projectDirs, userId) };
+    return { agents, skills, locations: locs, ...(opts.nodeOffline ? { nodeOffline: opts.nodeOffline } : {}) };
   }
 
   // The definition that wins for an id.
-  resolve(id: string, projectDirs: string[] = [], models: ModelLookup, userId?: string, opts: { lenientModel?: boolean } = {}): AgentDefInfo | null {
+  resolve(id: string, projectDirs: string[] = [], models: ModelLookup, userId?: string, opts: LibraryOpts = {}): AgentDefInfo | null {
     return this.library(projectDirs, models, userId, opts).agents.find(a => a.id === id && !a.shadowedBy) ?? null;
   }
 
-  skills(projectDirs: string[] = [], userId?: string): SkillInfo[] {
+  skills(projectDirs: string[] = [], userId?: string, opts: Pick<LibraryOpts, 'nodeDefs' | 'nodeOffline'> = {}): SkillInfo[] {
     const out: SkillInfo[] = [];
-    for (const loc of this.locations(projectDirs, userId)) {
+    for (const loc of this.locations(projectDirs, userId, opts)) {
+      if (loc.scope === 'personal' && opts.nodeDefs) {
+        for (const s of opts.nodeDefs.data.skills) {
+          if (!s?.name || typeof s.name !== 'string') continue;
+          // Never propagate untrusted filesystem paths from a remote node into Hub SkillInfo.dir.
+          out.push({
+            name: s.name, description: String(s.description ?? ''), scope: 'personal',
+            dir: '', nodeId: opts.nodeDefs.nodeId,
+            problems: Array.isArray(s.problems) ? s.problems.map(String) : [], shadowedBy: null,
+          });
+        }
+        continue;
+      }
       const root = join(loc.path, 'skills');
       for (const name of listDirs(root)) {
         const dir = join(root, name);
@@ -131,8 +179,8 @@ export class DefinitionLibrary {
   }
 
   // The skill folders a definition asks for (winning ones only).
-  skillsFor(def: Pick<AgentDefInfo, 'skills'>, projectDirs: string[] = [], userId?: string): SkillInfo[] {
-    const all = this.skills(projectDirs, userId).filter(s => !s.shadowedBy && !s.problems.length);
+  skillsFor(def: Pick<AgentDefInfo, 'skills'>, projectDirs: string[] = [], userId?: string, opts: Pick<LibraryOpts, 'nodeDefs' | 'nodeOffline'> = {}): SkillInfo[] {
+    const all = this.skills(projectDirs, userId, opts).filter(s => !s.shadowedBy && !s.problems.length);
     return def.skills.map(n => all.find(s => s.name === n)).filter((s): s is SkillInfo => !!s);
   }
 
@@ -237,13 +285,23 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
   if (!description) warnings.push('没有 description，群主不知道它擅长什么');
 
   const wanted = list(meta.model);
+  const rawTier = str(meta.tier);
+  const VALID_TIERS: Capability[] = ['top', 'strong', 'standard', 'light'];
+  let tier: Capability | undefined;
+  if (rawTier) {
+    if (VALID_TIERS.includes(rawTier as Capability)) tier = rawTier as Capability;
+    else warnings.push(`tier 只能是 top / strong / standard / light（现在是 ${rawTier}），已忽略`);
+  }
   const lenient = !!opts.lenientModel;
   const known = wanted.map(w => models.get(w) ?? models.all().find(m => m.model === w)).filter((m): m is AgentModel => !!m);
   if (!lenient) for (const w of wanted) if (!known.some(m => m.id === w || m.model === w)) warnings.push(`模型目录里没有 ${w}`);
-  const chosen = known.find(m => models.available(m)) ?? null;
-  if (!wanted.length) problems.push('没有写 model');
-  else if (!chosen && lenient) warnings.push(`模型 ${wanted.join('、')} 要在这台电脑上确认`);
-  else if (!chosen) problems.push(known.length ? `${known.map(m => m.id).join('、')} 在这台电脑上不可用` : `写的模型都不认识：${wanted.join('、')}`);
+  const chosen = pickModelForDef(models.all(), m => models.available(m), wanted, tier);
+  if (wanted.length) {
+    if (!chosen && lenient) warnings.push(`模型 ${wanted.join('、')} 要在这台电脑上确认`);
+    else if (!chosen) problems.push(known.length ? `${known.map(m => m.id).join('、')} 在这台电脑上不可用` : `写的模型都不认识：${wanted.join('、')}`);
+  } else if (!chosen && !lenient) {
+    problems.push('当前没有可用的模型，请先安装并登录 AI 工具或配置 API 模型');
+  }
 
   let effort = str(meta.effort);
   if (chosen) {
@@ -268,7 +326,7 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
   if (!body) warnings.push('没有写指令（正文为空）');
 
   return {
-    id, scope, dir, file, name, description, models: wanted, model: chosen?.id ?? (lenient ? wanted[0] ?? null : null), effort, skills: skillNames, access,
+    id, scope, dir, file, name, description, models: wanted, ...(tier ? { tier } : {}), model: chosen?.id ?? (lenient ? wanted[0] ?? null : null), effort, skills: skillNames, access,
     avatar: normalizeAvatar(str(meta.avatar)), instructions: body, problems, warnings, shadowedBy: null,
   };
 }
@@ -292,7 +350,8 @@ export function composeDef(existing: string | null, f: AgentDefFields, instructi
   };
   set('name', f.name, true);
   set('description', f.description, true);
-  set('model', f.models.length === 1 ? f.models[0] : f.models, true);
+  set('model', f.models.length === 1 ? f.models[0] : f.models, f.models.length > 0);
+  set('tier', f.tier, !!f.tier);
   set('effort', f.effort, !!f.effort);
   set('skills', f.skills, f.skills.length > 0);
   set('access', f.access, f.access === 'read');
@@ -301,7 +360,7 @@ export function composeDef(existing: string | null, f: AgentDefFields, instructi
 }
 
 export function fieldsOf(d: AgentDefInfo): AgentDefFields {
-  return { name: d.name, description: d.description, models: d.models, effort: d.effort, skills: d.skills, access: d.access, avatar: d.avatar };
+  return { name: d.name, description: d.description, models: d.models, ...(d.tier ? { tier: d.tier } : {}), effort: d.effort, skills: d.skills, access: d.access, avatar: d.avatar };
 }
 
 function markShadowed<T extends { scope: DefScope; shadowedBy: DefScope | null }>(items: T[], key: (t: T) => string): void {
@@ -325,7 +384,7 @@ function listDirs(dir: string): string[] {
 
 // ---- Claude Code subagents (.claude/agents/*.md) → AgentChat definitions ----
 
-const CLAUDE_ALIAS: Record<string, string> = { opus: 'claude-opus-5.5', sonnet: 'claude-sonnet-5.5', haiku: 'claude-haiku-5.5', fable: 'claude-fable-5.2' };
+const CLAUDE_TIER_ALIAS: Record<string, Capability> = { opus: 'top', fable: 'top', sonnet: 'strong', haiku: 'standard' };
 const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch', 'NotebookRead', 'TodoWrite']);
 
 export function fromClaudeSubagent(content: string, fallbackName: string): { content: string; notes: string[] } {
@@ -333,14 +392,23 @@ export function fromClaudeSubagent(content: string, fallbackName: string): { con
   const notes: string[] = [];
   const name = (str(meta.name) || fallbackName).replace(/\s+/g, '-').slice(0, 32);
   const rawModel = str(meta.model);
-  let model = CLAUDE_ALIAS[rawModel] ?? (rawModel && rawModel !== 'inherit' ? rawModel : '');
-  if (!model) { model = 'claude-sonnet-5.5'; notes.push('原文件没有指定模型（或是 inherit），先用 claude-sonnet-5.5，可以再改'); }
+  let models: string[] = [];
+  let tier: Capability | undefined;
+  if (!rawModel || rawModel === 'inherit') {
+    tier = 'strong';
+    notes.push('原文件没有指定具体模型（或是 inherit），已设为按能力档位自动匹配本机可用模型');
+  } else if (CLAUDE_TIER_ALIAS[rawModel]) {
+    tier = CLAUDE_TIER_ALIAS[rawModel];
+    notes.push(`原文件写了别名 ${rawModel}，已转为能力档位 ${tier}，自动匹配本机可用模型`);
+  } else {
+    models = [rawModel];
+  }
   const tools = list(meta.tools);
   const access: Access = tools.length && tools.every(t => READ_ONLY_TOOLS.has(t)) ? 'read' : 'write';
   if (tools.length) notes.push(access === 'read' ? '原文件只允许只读工具，转成 access: read' : '原文件的 tools 列表没有保留（AgentChat 用群的权限档位控制工具）');
   if (meta.color) notes.push('color 已忽略');
   return {
-    content: composeDef(null, { name, description: str(meta.description), models: [model], effort: '', skills: [], access, avatar: '' }, body),
+    content: composeDef(null, { name, description: str(meta.description), models, ...(tier ? { tier } : {}), effort: '', skills: [], access, avatar: '' }, body),
     notes,
   };
 }
@@ -386,12 +454,39 @@ export function packSkill(dir: string, maxBytes = SKILL_BUNDLE_MAX_BYTES, maxFil
   return files;
 }
 
-function safeSkillRelPath(raw: string): string | null {
+export function safeSkillRelPath(raw: string): string | null {
   if (!raw || raw.startsWith('/') || raw.startsWith('\\') || raw.includes('\0') || /^[A-Za-z]:/.test(raw)) return null;
   const norm = raw.replace(/\\/g, '/');
   const parts = norm.split('/');
   if (parts.some(p => !p || p === '.' || p === '..' || p === '.git')) return null;
   return parts.join('/');
+}
+
+// Validate & bound an untrusted skill file list (e.g. returned by a remote node)
+// before the Hub copies, mirrors, or zips it.
+export function sanitizeSkillFiles(raw: unknown, maxBytes = SKILL_BUNDLE_MAX_BYTES, maxFiles = SKILL_BUNDLE_MAX_FILES): SkillFile[] {
+  if (!Array.isArray(raw) || !raw.length) return [];
+  const out: SkillFile[] = [];
+  const seenLower = new Set<string>();
+  const maxB64 = Math.ceil(maxBytes * 4 / 3) + 16;
+  let totalB64 = 0;
+  let total = 0;
+  for (const f of raw) {
+    if (out.length >= maxFiles) break;
+    if (typeof f?.path !== 'string' || typeof f?.data !== 'string') continue;
+    const rel = safeSkillRelPath(f.path);
+    if (!rel) continue;
+    const low = rel.toLowerCase();
+    if (low === '.ready' || seenLower.has(low)) continue;
+    if (f.data.length > maxB64 || totalB64 + f.data.length > maxB64 + maxFiles * 4) break;
+    const buf = Buffer.from(f.data, 'base64');
+    if (total + buf.length > maxBytes) break;
+    seenLower.add(low);
+    totalB64 += f.data.length;
+    total += buf.length;
+    out.push({ path: rel, data: f.data });
+  }
+  return out;
 }
 
 // Mirror a packed skill bundle into a content-addressed cache folder on a node.

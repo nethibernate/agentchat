@@ -28,16 +28,21 @@ export function ModelsModal({ onClose }: { onClose: () => void }) {
   const [listen, setListen] = useState<ListenModelState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
-  const loadListen = () => api<ListenModelState>('GET', '/api/listen-model').then(setListen).catch(() => {});
+  const loadListen = (refresh = false) =>
+    api<ListenModelState>('GET', refresh ? '/api/listen-model?refresh=1' : '/api/listen-model').then(setListen).catch(() => {});
   useEffect(() => {
     void actions.loadCatalog();
     void loadListen();
   }, []);
+  // Keep the triage dropdown synchronized whenever background model detection finishes.
+  useEffect(() => {
+    if (catalog.checkedAt) void loadListen();
+  }, [catalog.checkedAt]);
   const refreshNow = async () => {
     setRefreshing(true); setError('');
     try {
       await actions.loadCatalog(true);
-      await loadListen();
+      await loadListen(false);
     } catch (e) { setError((e as Error).message); } finally { setRefreshing(false); }
   };
   const save = async (id: string, body: object) => {
@@ -63,11 +68,11 @@ export function ModelsModal({ onClose }: { onClose: () => void }) {
         </span>
       </div>
       <section className="lib-sec">
-        <h4>旁听判断 <small>群里有两个及以上的人类时，没有 @ 任何人的消息先交给这个模型判断要不要叫群主</small></h4>
+        <h4>旁听判断 <small>群里有两个及以上的人类时，没有 @ 任何人的消息先交给这个模型判断要不要叫群主（所有本机可用模型均可选择）</small></h4>
         {listen && (
           <div className="row">
             <select value={listen.value} onChange={e => setListenModel(e.target.value)}>
-              <option value="">自动（{listen.value === '' && listen.effective ? listen.effective : '优先 claude-haiku-5.5，其次 DeepSeek'}）</option>
+              <option value="">自动（{listen.value === '' && listen.effective ? listen.effective : '按标签优先挑便宜且快的可用模型'}）</option>
               {listen.options.map(o => <option key={o.id} value={o.id}>{o.id}（{o.client}）</option>)}
               <option value="none">不用判断模型，群主自己判断（每条都会叫醒群主）</option>
             </select>

@@ -23,6 +23,7 @@ export interface ApiModelConfig {
   provider?: string;
   efforts?: string[];    // sent as reasoning_effort when set
   price?: ModelPrice;    // optional USD per 1M tokens for budget tracking
+  contextWindow?: number; // optional context window size in tokens
 }
 
 export interface CatalogOptions {
@@ -178,8 +179,20 @@ export class ModelCatalog {
     if (!p.installed || !p.exe) return { exe: null, models: [], info: { ...info, reason: p.reason ?? '没有安装 Claude Code' } };
     if (p.login === 'none') return { exe: p.exe, models: [], info: { ...info, ...(p.version ? { version: p.version } : {}), reason: p.reason } };
     let models: AgentModel[] = [];
-    try { models = await listClaudeModels(p.exe); } catch { /* fall back to built-in list */ }
-    if (!models.length) models = [...AGENT_MODELS];
+    let probeErr = '';
+    try { models = await listClaudeModels(p.exe); } catch (e) { probeErr = String((e as Error)?.message ?? e).slice(0, 120); }
+    // Never fabricate placeholder models when live probing fails — treat Claude Code
+    // identically to Codex, Kiro, and Antigravity.
+    if (!models.length) {
+      return {
+        exe: p.exe, models: [],
+        info: {
+          ...info,
+          ...(p.version ? { version: p.version } : {}),
+          reason: probeErr ? `无法获取 Claude 模型列表：${probeErr}` : '没有从 Claude Code 读到可用模型',
+        },
+      };
+    }
     const loginLabel = p.login === 'subscription' ? '已登录（订阅）' : p.login === 'apiKey' ? 'API Key / 网关' : undefined;
     return { exe: p.exe, models, info: { ...info, available: true, ...(p.version ? { version: p.version } : {}), ...(loginLabel ? { detail: loginLabel } : {}) } };
   }
@@ -201,7 +214,8 @@ export class ModelCatalog {
       const p = c.price;
       const validPrice = p && [p.inputPerM, p.cachedPerM, p.outputPerM].every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
         ? { inputPerM: p.inputPerM, cachedPerM: p.cachedPerM, outputPerM: p.outputPerM, ...(p.offPeak === 'deepseek' ? { offPeak: 'deepseek' as const } : {}) } : undefined;
-      const cfg: ApiModelConfig = { ...c, ...(validPrice ? { price: validPrice } : { price: undefined }) };
+      const cw = typeof c.contextWindow === 'number' && Number.isFinite(c.contextWindow) && c.contextWindow > 0 ? Math.round(c.contextWindow) : undefined;
+      const cfg: ApiModelConfig = { ...c, ...(validPrice ? { price: validPrice } : { price: undefined }), ...(cw ? { contextWindow: cw } : { contextWindow: undefined }) };
       this.apiConfigs.set(c.name, cfg);
       this.models.push({
         id: c.name, model: c.model, runtime, provider: c.provider ?? 'API', client: `API · ${c.model}`,

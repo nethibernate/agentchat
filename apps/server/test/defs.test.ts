@@ -212,10 +212,11 @@ test('import, export and copy; Claude Code subagents convert', async () => {
   assert.ok(existsSync(join(h.srv.plain, '.agentchat', 'skills', 'sql', 'SKILL.md')));
   assert.equal((await h.owner.req('POST', '/api/defs/copy', { from: { scope: 'global', id: 'dba' }, to: project(), newId: 'dba2' })).status, 409);
 
-  // Claude Code subagent → AgentChat definition.
+  // Claude Code subagent → AgentChat definition (aliases map to vendor-neutral capability tiers).
   const conv = fromClaudeSubagent('---\nname: code-reviewer\ndescription: Reviews code\ntools: Read, Grep, Glob\nmodel: opus\ncolor: red\n---\nYou review code.', 'x');
   assert.match(conv.content, /name: code-reviewer/);
-  assert.match(conv.content, /model: claude-opus-5\.5/);
+  assert.match(conv.content, /tier: top/);
+  assert.doesNotMatch(conv.content, /claude-opus-5\.5/);
   assert.match(conv.content, /access: read/);
   assert.match(conv.content, /\nYou review code\.\n$/);
   assert.ok(conv.notes.some(n => n.includes('color')));
@@ -276,4 +277,83 @@ test('import, export and copy; Claude Code subagents convert', async () => {
   });
   assert.equal(badMethodRes.status, 400);
   assert.match(badMethodRes.data.error, /不支持的.*压缩方式|不是有效的 zip/);
+
+  // ID_RULE rejects dot-only names (`.` / `..` / `...`), zip import rejects `skills/../...`,
+  // and insideAny / longestRootMatch never treat empty root '' as process.cwd().
+  const { ID_RULE } = await import('../src/agents/library.ts');
+  const { insideAny, longestRootMatch } = await import('../src/agents/commands.ts');
+  assert.equal(ID_RULE.test('.'), false);
+  assert.equal(ID_RULE.test('..'), false);
+  assert.equal(ID_RULE.test('...'), false);
+  assert.equal(insideAny(process.cwd(), ['']), false);
+  assert.equal(longestRootMatch(process.cwd(), ['']), null);
+  const dotSkillZip = Buffer.from(zipSync({ 'skills/../agents/escape.md': Buffer.from('escape') }));
+  const dotSkillRes = await h.owner.req('POST', '/api/defs/import', {
+    to: { scope: 'global' },
+    files: [{ name: 'dot.zip', data: dotSkillZip.toString('base64') }],
+  });
+  assert.equal(dotSkillRes.status, 400);
+  assert.match(dotSkillRes.data.error, /技能名称不对/);
+
+  // Malformed filenames `..md` / `...md` return 400 (not 500) even in dryRun mode.
+  for (const badName of ['..md', '...md']) {
+    const r = await h.owner.req('POST', '/api/defs/import', {
+      to: { scope: 'global' },
+      dryRun: true,
+      files: [{ name: badName, data: Buffer.from('---\nname: x\n---\nhi').toString('base64') }],
+    });
+    assert.equal(r.status, 400, `${badName} must return 400`);
+  }
+
+  // Non-owner cannot directly read or copy Hub owner's global override of a built-in role.
+  assert.equal((await h.owner.req('PUT', '/api/defs/file', {
+    where: { scope: 'global' }, id: 'captain', content: '---\nname: 私有船长\ntier: top\n---\n仅创建者可见\n',
+  })).status, 200);
+  try {
+    assert.equal((await m.req('GET', '/api/defs/file?scope=global&id=captain')).status, 403);
+    assert.equal((await m.req('POST', '/api/defs/copy', {
+      from: { scope: 'global', id: 'captain' }, to: { scope: 'personal' },
+    })).status, 403);
+    // Reading the unmodified built-in itself still works.
+    assert.equal((await m.req('GET', '/api/defs/file?scope=builtin&id=captain')).status, 200);
+  } finally {
+    await h.owner.req('DELETE', '/api/defs/file?scope=global&id=captain');
+  }
+});
+
+test('built-in roles use capability tiers (work across any runtime) and on-the-spot modelId pins the model', async () => {
+  // Built-in roles have no hardcoded model list; they resolve via capability tier.
+  const l = await lib();
+  const srvDef = l.agents.find((a: any) => a.id === 'server' && a.scope === 'builtin');
+  assert.ok(srvDef);
+  assert.deepEqual(srvDef.models, []);
+  assert.equal(srvDef.tier, 'top');
+  assert.equal(srvDef.problems.length, 0);
+  assert.ok(srvDef.model);
+
+  // Even on a server with ONLY a Codex/API model (no Claude Code), built-in roles resolve cleanly.
+  const { pickModelForDef } = await import('@agentchat/shared');
+  const codexOnly = [{ id: 'codex-5.3-codex', model: 'gpt-5.3-codex', runtime: 'codex' as const, provider: 'OpenAI', client: 'Codex CLI', efforts: ['high'], defaultEffort: 'high', tags: { capability: 'top' as const, cost: 'subscription' as const, speed: 'medium' as const, context: '', strengths: [], note: '' }, ownerUse: true }];
+  assert.equal(pickModelForDef(codexOnly, () => true, [], 'top')?.id, 'codex-5.3-codex');
+  assert.equal(pickModelForDef(codexOnly, () => true, [], 'strong')?.id, 'codex-5.3-codex');
+
+  // Adding a role with an explicit modelId override pins that model across role file updates.
+  await put(project(), 'pinned-role', { fields: fields({ name: '固定角色', models: [], tier: 'top' }), instructions: '初版指令' });
+  const g = await h.newGroup(['claude-opus-5.5']);
+  const add = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ def: 'pinned-role', modelId: 'codex-test', dirs: [h.srv.plain] }],
+  });
+  assert.equal(add.status, 200, JSON.stringify(add.data));
+  const m = add.data.group.members.find((x: any) => x.name === '固定角色');
+  assert.equal(m.def.modelId, 'codex-test');
+  assert.equal(m.runtime, 'codex');
+
+  // Update the role's instructions & default model: instructions refresh, pinned model stays codex-test.
+  await put(project(), 'pinned-role', { fields: fields({ name: '固定角色', models: ['claude-haiku-5.5'] }), instructions: '新版指令' });
+  await h.say(g.id, '@固定角色 检查一下');
+  await h.idle(g.id);
+  const t = turnOf('固定角色');
+  assert.equal(t.runtime, 'codex');
+  assert.equal(t.model, 'gpt-test');
+  assert.match(t.systemAppend, /新版指令/);
 });

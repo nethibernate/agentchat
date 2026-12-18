@@ -1,46 +1,68 @@
 import { useEffect, useMemo, useState } from 'react';
-import { DEF_SCOPE_LABEL as SCOPE_LABEL, type AgentDefFields, type AgentDefInfo, type DefLibrary, type DefLocation, type DefScope } from '@agentchat/shared';
+import {
+  CAPABILITY_LABEL, DEF_SCOPE_LABEL as SCOPE_LABEL, pickModelForDef,
+  type AgentDefFields, type AgentDefInfo, type Capability, type DefLibrary, type DefLocation, type DefScope,
+} from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Avatar } from './parts.tsx';
 import { AvatarPicker } from './avatars.tsx';
+import { desktop } from './desktop.ts';
 import { Modal, useSubmit } from './Modals.tsx';
 
-// The AI member library: definition files in project (.agentchat/), personal,
-// global folders, plus built-in roles (captain, server, client, planner, qa, reviewer).
-// Built-in roles can be copied and exported, not directly edited.
+// The AI member library: definition files in project (.agentchat/), personal
+// (stored on this computer's paired node disk — Hub only forwards), global,
+// plus built-in roles. Editing a built-in role writes a personal override on
+// your own node/account and offers one-click reset back to default.
 
-type Where = { scope: DefScope; dir?: string | null };
+type Where = { scope: DefScope; dir?: string | null; nodeId?: string | null };
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
-const locLabel = (l: DefLocation) => (l.scope === 'project' ? `项目 · ${baseName(l.dir ?? '')}` : SCOPE_LABEL[l.scope]);
-const whereOf = (l: DefLocation): Where => ({ scope: l.scope, ...(l.scope === 'project' ? { dir: l.dir } : {}) });
-const whereOfDef = (d: AgentDefInfo): Where => ({ scope: d.scope, ...(d.scope === 'project' ? { dir: d.dir } : {}) });
-const groupQ = (groupId?: string) => (groupId ? `groupId=${encodeURIComponent(groupId)}` : '');
-const qs = (w: Where & { id?: string; groupId?: string }) => new URLSearchParams(Object.entries(w).filter(([, v]) => v != null && v !== '') as [string, string][]).toString();
+const locLabel = (l: DefLocation) => (
+  l.scope === 'project' ? `项目 · ${baseName(l.dir ?? '')}`
+    : l.scope === 'personal' && l.nodeName ? `本机节点 · ${l.nodeName}`
+    : SCOPE_LABEL[l.scope]
+);
+const locKey = (l: DefLocation) => `${l.scope}:${l.nodeId ?? ''}:${l.path}`;
+const whereOf = (l: DefLocation): Where => ({
+  scope: l.scope,
+  ...(l.scope === 'project' ? { dir: l.dir } : {}),
+  ...(l.nodeId ? { nodeId: l.nodeId } : {}),
+});
+const whereOfDef = (d: AgentDefInfo, nodeId?: string): Where => ({
+  scope: d.scope,
+  ...(d.scope === 'project' ? { dir: d.dir } : {}),
+  ...(d.scope === 'personal' && nodeId ? { nodeId } : {}),
+});
+const qs = (w: Record<string, string | null | undefined>) =>
+  new URLSearchParams(Object.entries(w).filter(([, v]) => v != null && v !== '') as [string, string][]).toString();
 
+const TIERS: Capability[] = ['top', 'strong', 'standard', 'light'];
+
+// Starter templates use capability tiers (never hardcoded model names) so they
+// work identically across Claude Code, Codex, Kiro, Antigravity, and APIs.
 const TEMPLATES: { key: string; id: string; fields: AgentDefFields; instructions: string }[] = [
   {
-    key: '策划', id: 'planner', fields: { name: '策划', description: '把模糊的需求整理成方案、验收标准和任务拆分，不写代码', models: ['claude-opus-5.5'], effort: 'high', skills: [], access: 'read', avatar: 'custard' },
+    key: '策划', id: 'planner', fields: { name: '策划', description: '把模糊的需求整理成方案、验收标准和任务拆分', models: [], tier: 'top', effort: 'high', skills: [], access: 'read', avatar: 'custard' },
     instructions: '你是产品策划。收到需求时：\n1. 先确认目标用户和成功标准，有疑问就 @ 人类问清楚。\n2. 输出：背景、方案、验收标准（可逐条验证）、风险和待确认问题。\n3. 方案要能直接拆成开发任务，写明涉及哪些模块。',
   },
   {
-    key: '后端开发', id: 'backend', fields: { name: '后端开发', description: '负责接口、数据库、性能和后端测试', models: ['claude-opus-5.5'], effort: 'xhigh', skills: [], access: 'write', avatar: 'redbean' },
+    key: '后端开发', id: 'backend', fields: { name: '后端开发', description: '负责接口、数据库、性能和后端测试', models: [], tier: 'top', effort: 'high', skills: [], access: 'write', avatar: 'redbean' },
     instructions: '你是资深后端工程师。\n- 改接口前先看调用方；新接口写清楚请求和响应示例。\n- 数据库改动写迁移脚本，并说明回滚方式。\n- 每次改完运行相关测试，在回复里贴出结果。',
   },
   {
-    key: '前端开发', id: 'frontend', fields: { name: '前端开发', description: '负责页面、交互和前端测试', models: ['claude-sonnet-5.5'], effort: 'high', skills: [], access: 'write', avatar: 'orange' },
+    key: '前端开发', id: 'frontend', fields: { name: '前端开发', description: '负责页面、交互和前端测试', models: [], tier: 'strong', effort: 'high', skills: [], access: 'write', avatar: 'orange' },
     instructions: '你是资深前端工程师。\n- 先读现有组件和样式约定，保持一致。\n- 注意加载中、空数据、出错三种状态。\n- 改完运行类型检查和相关测试。',
   },
   {
-    key: '测试', id: 'qa', fields: { name: '测试', description: '编写和运行测试，复现并定位缺陷', models: ['claude-sonnet-5.5'], effort: 'medium', skills: [], access: 'write', avatar: 'blueberry' },
+    key: '测试', id: 'qa', fields: { name: '测试', description: '编写和运行测试，复现并定位缺陷', models: [], tier: 'strong', effort: 'medium', skills: [], access: 'write', avatar: 'blueberry' },
     instructions: '你负责测试。\n- 根据需求和验收标准补充测试，覆盖边界情况。\n- 发现缺陷时写出复现步骤和期望结果，@ 对应的开发成员。',
   },
   {
-    key: '代码审查', id: 'reviewer', fields: { name: '代码审查', description: '只读审查改动，指出缺陷、风险和遗漏的测试', models: ['codex-6.2-sol', 'claude-opus-5.5'], effort: '', skills: [], access: 'read', avatar: 'mint' },
+    key: '代码审查', id: 'reviewer', fields: { name: '代码审查', description: '只读审查改动，指出缺陷、风险和遗漏的测试', models: [], tier: 'top', effort: 'high', skills: [], access: 'read', avatar: 'mint' },
     instructions: '你负责代码审查。先用 git log / git diff 看本次改动，再按「必须修 / 建议修 / 可以不管」分级列出问题，每条附文件和行号。不要修改文件。',
   },
   {
-    key: '文档', id: 'writer', fields: { name: '文档', description: '维护 README、接口文档和变更说明', models: ['claude-haiku-5.5'], effort: 'low', skills: [], access: 'write', avatar: 'cloud' },
+    key: '文档', id: 'writer', fields: { name: '文档', description: '维护 README、接口文档和变更说明', models: [], tier: 'standard', effort: 'low', skills: [], access: 'write', avatar: 'cloud' },
     instructions: '你负责文档。改动合并后更新 README 和相关文档，用简洁的中文写清用法和注意事项。',
   },
 ];
@@ -52,24 +74,76 @@ export async function toBase64(f: File): Promise<string> {
   return btoa(s);
 }
 
-type EditTarget = { where: Where; id: string; isNew: boolean; fields?: AgentDefFields; instructions?: string };
+type EditTarget = {
+  where: Where;
+  id: string;
+  isNew: boolean;
+  editingBuiltin?: boolean;
+  fields?: AgentDefFields;
+  instructions?: string;
+};
+
+const fieldsOfDef = (d: AgentDefInfo): AgentDefFields => ({
+  name: d.name, description: d.description, models: [...d.models], ...(d.tier ? { tier: d.tier } : {}),
+  effort: d.effort, skills: [...d.skills], access: d.access, avatar: d.avatar,
+});
 
 export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: () => void }) {
+  const me = useStore(s => s.me);
+  const nodes = useStore(s => s.nodes);
+  const [nodeId, setNodeId] = useState<string | undefined>(undefined);
+  const [nodeReady, setNodeReady] = useState(!desktop);
   const [lib, setLib] = useState<DefLibrary | null>(null);
   const [edit, setEdit] = useState<EditTarget | null>(null);
   const [panel, setPanel] = useState<null | 'new' | 'import' | 'claude'>(null);
   const [error, setError] = useState('');
-  const load = async () => setLib(await api<DefLibrary>('GET', `/api/defs?${groupQ(groupId)}`));
-  useEffect(() => { void load(); void actions.loadCatalog(); }, [groupId]);
+
+  // In the desktop app on a remote Hub, pass this computer's nodeId so personal
+  // role definitions are forwarded straight to this computer's ~/.agentchat.
+  // In a plain browser, load my paired nodes so users with multiple online nodes
+  // can switch which computer's ~/.agentchat to manage.
+  useEffect(() => {
+    if (!desktop) {
+      void actions.loadNodes().catch(() => {});
+      setNodeReady(true);
+      return;
+    }
+    let live = true;
+    desktop.node.status().then(st => {
+      if (!live) return;
+      const mine = st?.paired && st.nodeId && (!st.userId || st.userId === me?.id);
+      setNodeId(mine ? st.nodeId : undefined);
+      setNodeReady(true);
+    }).catch(() => { if (live) setNodeReady(true); });
+    return () => { live = false; };
+  }, [me?.id]);
+
+  const onlineNodes = useMemo(() => nodes.filter(n => n.online), [nodes]);
+  const showNodePicker = !desktop && (me?.role === 'owner' ? onlineNodes.length > 0 : onlineNodes.length > 1);
+  // For non-owner in a plain browser with multiple online nodes, bind dropdown to the first online node initially.
+  useEffect(() => {
+    if (!desktop && me?.role !== 'owner' && !nodeId && onlineNodes.length > 0) {
+      setNodeId(onlineNodes[0]!.id);
+    }
+  }, [me?.role, nodeId, onlineNodes]);
+
+  const load = async () => setLib(await api<DefLibrary>('GET', `/api/defs?${qs({ groupId, nodeId })}`));
+  useEffect(() => {
+    if (!nodeReady) return;
+    void load().catch(e => setError((e as Error).message));
+    void actions.loadCatalog();
+    if (nodeId) void actions.loadNodeCatalog(nodeId);
+  }, [groupId, nodeId, nodeReady]);
   const act = async (fn: () => Promise<void>) => { setError(''); try { await fn(); } catch (e) { setError((e as Error).message); } };
 
-  const remove = (d: AgentDefInfo) => act(async () => {
-    if (!confirm(`删除 ${d.name}（${SCOPE_LABEL[d.scope]}：${d.file}）？已经在群里的这个成员会继续用上次读到的设置。`)) return;
-    setLib(await api<DefLibrary>('DELETE', `/api/defs/file?${qs({ ...whereOfDef(d), id: d.id, groupId })}`));
+  const remove = (d: AgentDefInfo, label?: string) => act(async () => {
+    const msg = label ?? `删除 ${d.name}（${SCOPE_LABEL[d.scope]}：${d.file}）？已经在群里的这个成员会继续用上次读到的设置。`;
+    if (!confirm(msg)) return;
+    setLib(await api<DefLibrary>('DELETE', `/api/defs/file?${qs({ ...whereOfDef(d, nodeId), id: d.id, groupId })}`));
   });
   const copy = (d: AgentDefInfo, to: DefLocation) => act(async () => {
     const withSkills = d.skills.length > 0 && confirm(`连同它用到的技能（${d.skills.join('、')}）一起复制？`);
-    const body = { from: { ...whereOfDef(d), id: d.id }, to: whereOf(to), groupId, withSkills };
+    const body = { from: { ...whereOfDef(d, nodeId), id: d.id }, to: whereOf(to), groupId, withSkills };
     try {
       setLib(await api<DefLibrary>('POST', '/api/defs/copy', body));
     } catch (e) {
@@ -78,65 +152,136 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
     }
   });
 
-  if (edit) return <DefEditor groupId={groupId} lib={lib} target={edit} onClose={() => setEdit(null)} onSaved={l => { setLib(l); setEdit(null); }} />;
+  if (edit) return <DefEditor groupId={groupId} nodeId={nodeId} lib={lib} target={edit} onClose={() => setEdit(null)} onSaved={l => { setLib(l); setEdit(null); }} />;
 
-  const groups = (lib?.locations ?? []).map(l => ({ loc: l, defs: (lib?.agents ?? []).filter(a => a.scope === l.scope && (l.scope !== 'project' || a.dir === l.dir)) }));
   const builtins = (lib?.agents ?? []).filter(a => a.scope === 'builtin');
-  // loc null: a built-in role (copy and export only).
-  const card = (d: AgentDefInfo, loc: DefLocation | null) => (
-    <div key={d.file} className={`def-card ${d.shadowedBy ? 'shadowed' : ''} ${d.problems.length ? 'bad' : ''}`}>
-      <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} />
-      <div className="def-info">
-        <b>{d.name}<small>{d.id}.md</small>{d.access === 'read' && <span className="tag">只读</span>}{!loc && <span className="tag">内置</span>}</b>
-        <div className="def-sub">{d.model ? `${d.model}${d.effort ? ' · ' + d.effort : ''}` : d.models.join(' / ') || '没有模型'}{d.skills.length > 0 && ` · 技能：${d.skills.join('、')}`}</div>
-        {d.description && <div className="def-desc">{d.description}</div>}
-        {d.shadowedBy && <div className="muted small">被{SCOPE_LABEL[d.shadowedBy]}里的同名文件覆盖，不生效</div>}
-        {d.problems.map(p => <div key={p} className="c-err small">✖ {p}</div>)}
-        {d.warnings.map(w => <div key={w} className="c-warn small">⚠ {w}</div>)}
+  const builtinIds = new Set(builtins.map(b => b.id));
+  const personalLoc = (lib?.locations ?? []).find(l => l.scope === 'personal') ?? null;
+  const globalLoc = (lib?.locations ?? []).find(l => l.scope === 'global') ?? null;
+  const personalById = new Map((lib?.agents ?? []).filter(a => a.scope === 'personal').map(a => [a.id, a]));
+  const globalById = new Map((lib?.agents ?? []).filter(a => a.scope === 'global').map(a => [a.id, a]));
+  // Local Hub owner's ~/.agentchat (`global`) is the same directory used when
+  // this computer connects to another Hub as a node, so saving built-in edits
+  // there keeps customizations unified across local & remote-node modes.
+  const builtinSaveLoc = !nodeId && me?.role === 'owner' ? (globalLoc ?? personalLoc) : personalLoc;
+  const overrideForBuiltin = (id: string): AgentDefInfo | undefined =>
+    personalById.get(id) ?? (!nodeId ? globalById.get(id) : undefined);
+
+  // Hide overrides of built-in roles from the personal / local-global sections
+  // because they are merged directly into the Built-in section with "恢复默认".
+  const groups = (lib?.locations ?? []).map(l => ({
+    loc: l,
+    defs: (lib?.agents ?? []).filter(a =>
+      a.scope === l.scope
+      && (l.scope !== 'project' || a.dir === l.dir)
+      && !(l.scope === 'personal' && builtinIds.has(a.id))
+      && !(!nodeId && l.scope === 'global' && builtinIds.has(a.id)),
+    ),
+  }));
+
+  const modelSummary = (d: AgentDefInfo) => {
+    const base = d.models.length
+      ? (d.model ? `${d.model}${d.effort ? ' · ' + d.effort : ''}` : d.models.join(' / '))
+      : (d.model
+          ? `自动${d.tier ? `（${CAPABILITY_LABEL[d.tier]}）` : ''} → ${d.model}${d.effort ? ' · ' + d.effort : ''}`
+          : `自动${d.tier ? `（${CAPABILITY_LABEL[d.tier]}）` : ''}`);
+    return `${base}${d.skills.length > 0 ? ` · 技能：${d.skills.join('、')}` : ''}`;
+  };
+
+  const card = (d: AgentDefInfo, loc: DefLocation | null, builtinOverride?: AgentDefInfo) => {
+    const shown = builtinOverride ?? d;
+    const isBuiltinRow = !loc;
+    const isCustomized = isBuiltinRow && !!builtinOverride;
+    const editTarget: EditTarget | null = loc
+      ? { where: whereOfDef(d, nodeId), id: d.id, isNew: false }
+      : isCustomized && builtinOverride
+        ? { where: whereOfDef(builtinOverride, nodeId), id: d.id, isNew: false }
+        : builtinSaveLoc
+          ? { where: whereOf(builtinSaveLoc), id: d.id, isNew: false, editingBuiltin: true, fields: fieldsOfDef(d), instructions: d.instructions }
+          : null;
+    const exportScope = shown.scope;
+    return (
+      <div key={`${d.scope}:${d.file}`} className={`def-card ${shown.shadowedBy ? 'shadowed' : ''} ${shown.problems.length ? 'bad' : ''}`}>
+        <Avatar m={{ name: shown.name, def: { avatar: shown.avatar } }} />
+        <div className="def-info">
+          <b>
+            {shown.name}
+            <small>{shown.id}.md</small>
+            {shown.access === 'read' && <span className="tag">只读</span>}
+            {isCustomized ? <span className="tag owner">内置 · 已自定义</span> : isBuiltinRow && <span className="tag">内置</span>}
+          </b>
+          <div className="def-sub">{modelSummary(shown)}</div>
+          {shown.description && <div className="def-desc">{shown.description}</div>}
+          {shown.shadowedBy && <div className="muted small">被{SCOPE_LABEL[shown.shadowedBy]}里的同名文件覆盖，不生效</div>}
+          {shown.problems.map(p => <div key={p} className="c-err small">✖ {p}</div>)}
+          {shown.warnings.map(w => <div key={w} className="c-warn small">⚠ {w}</div>)}
+        </div>
+        <div className="def-act">
+          {editTarget && (
+            <button className="btn ghost sm" onClick={() => setEdit(editTarget)}>编辑</button>
+          )}
+          {isCustomized && builtinOverride && (
+            <button className="btn ghost sm" title="删除个人自定义副本，恢复出厂默认"
+              onClick={() => remove(builtinOverride, `恢复「${d.name}」为出厂默认？你在本机保存的自定义修改会被删除。`)}>恢复默认</button>
+          )}
+          {(lib?.locations.length ?? 0) > (loc ? 1 : 0) && (
+            <select className="btn ghost sm" value="" onChange={e => { const l = lib!.locations[Number(e.target.value)]; if (l) void copy(shown, l); }}>
+              <option value="">复制到…</option>
+              {lib!.locations.map((l, i) => (loc && locKey(l) === locKey(loc) ? null : <option key={locKey(l)} value={i}>{locLabel(l)}</option>))}
+            </select>
+          )}
+          <a className="btn ghost sm" href={`/api/defs/export?${qs({ groupId, nodeId, scope: exportScope, ids: shown.id })}`} download>导出</a>
+          {loc && <button className="btn ghost sm danger" onClick={() => remove(d)}>删除</button>}
+        </div>
       </div>
-      <div className="def-act">
-        {loc && <button className="btn ghost sm" onClick={() => setEdit({ where: whereOfDef(d), id: d.id, isNew: false })}>编辑</button>}
-        <select className="btn ghost sm" value="" onChange={e => { const l = lib!.locations[Number(e.target.value)]; if (l) void copy(d, l); }}>
-          <option value="">{loc ? '复制到…' : '复制到…（再修改）'}</option>
-          {lib!.locations.map((l, i) => (l.path === loc?.path ? null : <option key={l.path} value={i}>{locLabel(l)}</option>))}
-        </select>
-        <a className="btn ghost sm" href={`/api/defs/export?${groupQ(groupId)}&scope=${d.scope}&ids=${encodeURIComponent(d.id)}`} download>导出</a>
-        {loc && <button className="btn ghost sm danger" onClick={() => remove(d)}>删除</button>}
-      </div>
-    </div>
-  );
+    );
+  };
+
   return (
-    <Modal title="AI 成员库" sub="每个 AI 成员是一个 Markdown 定义文件：名字、说明、模型、effort、指令和技能。优先级：项目（.agentchat/）> 个人 > 全局 > 内置。" onClose={onClose} wide>
+    <Modal title="AI 成员库" sub="每个 AI 成员是一个 Markdown 定义文件：头像、说明、能力档位/模型、指令和技能。修改只保存在你自己的节点或目录，不影响他人。" onClose={onClose} wide>
       <div className="lib-bar">
-        <button className="btn primary sm" onClick={() => setPanel(panel === 'new' ? null : 'new')}>＋ 新建</button>
-        <button className="btn ghost sm" onClick={() => setPanel(panel === 'import' ? null : 'import')}>导入</button>
-        <button className="btn ghost sm" onClick={() => setPanel(panel === 'claude' ? null : 'claude')}>从 Claude Code 导入</button>
-        <a className="btn ghost sm" href={`/api/defs/export?${groupQ(groupId)}`} download>导出全部</a>
+        <button className="btn primary sm" disabled={!lib?.locations.length} onClick={() => setPanel(panel === 'new' ? null : 'new')}>＋ 新建</button>
+        <button className="btn ghost sm" disabled={!lib?.locations.length} onClick={() => setPanel(panel === 'import' ? null : 'import')}>导入</button>
+        {me?.role === 'owner' && !nodeId && (
+          <button className="btn ghost sm" onClick={() => setPanel(panel === 'claude' ? null : 'claude')}>从 Claude Code 导入</button>
+        )}
+        <a className="btn ghost sm" href={`/api/defs/export?${qs({ groupId, nodeId })}`} download>导出全部</a>
+        {showNodePicker && (
+          <select className="btn ghost sm" aria-label="选择电脑节点" value={nodeId ?? ''} onChange={e => setNodeId(e.target.value || undefined)}>
+            {me?.role === 'owner' && <option value="">本机（Hub）</option>}
+            {onlineNodes.map(n => <option key={n.id} value={n.id}>节点 · {n.name}</option>)}
+          </select>
+        )}
       </div>
+      {lib?.nodeOffline && (
+        <div className="warn-box">
+          你的电脑「{lib.nodeOffline.nodeName}」当前不在线。连上桌面客户端后即可查看和编辑存在你本机硬盘的角色，当前仅展示内置默认角色。
+        </div>
+      )}
       {panel === 'new' && lib && <NewPanel lib={lib} onPick={t => { setPanel(null); setEdit(t); }} />}
       {panel === 'import' && lib && <ImportPanel lib={lib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
       {panel === 'claude' && lib && <ClaudePanel lib={lib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
       {error && <div className="error">{error}</div>}
       {!lib ? <div className="muted small">读取中…</div> : groups.map(({ loc, defs }) => (
-        <section key={loc.path} className="lib-sec">
+        <section key={locKey(loc)} className="lib-sec">
           <h4>{locLabel(loc)} <small title={loc.path}>{loc.path}</small></h4>
-          {!defs.length && <div className="muted small">这里还没有定义。</div>}
+          {!defs.length && <div className="muted small">这里还没有自定义角色。</div>}
           {defs.map(d => card(d, loc))}
         </section>
       ))}
       {builtins.length > 0 && (
         <section className="lib-sec">
-          <h4>内置 <small>随 AgentChat 提供，不能直接修改。复制到上面任一位置后再改，同名文件会替代内置的</small></h4>
-          {builtins.map(d => card(d, null))}
+          <h4>内置角色 <small>可直接点击「编辑」修改头像、模型或指令（自动保存到你自己的位置，仅对你生效，随时可恢复默认）</small></h4>
+          {builtins.map(d => card(d, null, overrideForBuiltin(d.id)))}
         </section>
       )}
       {lib && (
         <section className="lib-sec">
           <h4>技能 <small>每个技能是一个含 SKILL.md 的文件夹，放在上面任一位置的 skills/ 下</small></h4>
-          {!lib.skills.length && <div className="muted small">还没有技能。把技能文件夹放进例如 {lib.locations.at(-1)?.path}\skills\，或通过导入 .zip 添加。</div>}
+          {!lib.skills.length && <div className="muted small">还没有技能。把技能文件夹放进例如 {lib.locations.at(-1)?.path ?? '~/.agentchat'}\skills\，或通过导入 .zip 添加。</div>}
           <div className="skill-list">
             {lib.skills.map(s => (
-              <div key={s.dir} className={`skill ${s.shadowedBy ? 'shadowed' : ''}`} title={s.dir}>
+              <div key={`${s.scope}:${s.nodeId ?? ''}:${s.name}:${s.dir}`} className={`skill ${s.shadowedBy ? 'shadowed' : ''}`} title={s.dir || (s.nodeId ? '节点本机技能' : '')}>
                 <b>{s.name}</b><span className="tag">{SCOPE_LABEL[s.scope]}</span><small>{s.description || '（没有说明）'}</small>
                 {s.problems.map(p => <div key={p} className="c-err small">✖ {p}</div>)}
               </div>
@@ -152,17 +297,16 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
 function LocationSelect({ lib, value, onChange }: { lib: DefLibrary; value: number; onChange: (i: number) => void }) {
   return (
     <select value={value} onChange={e => onChange(Number(e.target.value))}>
-      {lib.locations.map((l, i) => <option key={l.path} value={i}>{locLabel(l)} — {l.path}</option>)}
+      {lib.locations.map((l, i) => <option key={locKey(l)} value={i}>{locLabel(l)} — {l.path}</option>)}
     </select>
   );
 }
 
 function NewPanel({ lib, onPick }: { lib: DefLibrary; onPick: (t: EditTarget) => void }) {
-  const catalog = useStore(s => s.catalog);
-  const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
+  const defaultLoc = Math.max(0, lib.locations.findIndex(l => l.scope === 'personal'));
+  const [loc, setLoc] = useState(defaultLoc);
   const where = whereOf(lib.locations[loc]!);
-  const defaultModel = catalog.models.find(m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false)?.id ?? 'claude-sonnet-5.5';
-  const blank: AgentDefFields = { name: '', description: '', models: [defaultModel], effort: '', skills: [], access: 'write', avatar: '' };
+  const blank: AgentDefFields = { name: '', description: '', models: [], tier: 'strong', effort: '', skills: [], access: 'write', avatar: '' };
   return (
     <div className="lib-panel">
       <label className="row"><span>存放位置</span><LocationSelect lib={lib} value={loc} onChange={setLoc} /></label>
@@ -175,7 +319,7 @@ function NewPanel({ lib, onPick }: { lib: DefLibrary; onPick: (t: EditTarget) =>
 }
 
 function ImportPanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: string; onDone: (l: DefLibrary) => void }) {
-  const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
+  const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'personal')));
   const [files, setFiles] = useState<{ name: string; data: string }[]>([]);
   const [paste, setPaste] = useState('');
   const [plan, setPlan] = useState<{ kind: string; id: string; action: string; notes: string[] }[] | null>(null);
@@ -210,8 +354,8 @@ function ImportPanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: stri
 function ClaudePanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: string; onDone: (l: DefLibrary) => void }) {
   const [list, setList] = useState<{ source: string; id: string; content: string; notes: string[]; def: AgentDefInfo }[] | null>(null);
   const [sel, setSel] = useState<string[]>([]);
-  const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'global')));
-  useEffect(() => { api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?${groupQ(groupId)}`).then(r => setList(r.candidates)).catch(() => setList([])); }, [groupId]);
+  const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'personal')));
+  useEffect(() => { api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?${qs({ groupId })}`).then(r => setList(r.candidates)).catch(() => setList([])); }, [groupId]);
   const go = useSubmit(async () => {
     const files = (list ?? []).filter(c => sel.includes(c.source)).map(c => ({ name: `${c.id}.md`, data: btoa(unescape(encodeURIComponent(c.content))) }));
     onDone((await api<{ library: DefLibrary }>('POST', '/api/defs/import', { to: whereOf(lib.locations[loc]!), groupId, files })).library);
@@ -224,7 +368,7 @@ function ClaudePanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: stri
             {list.map(c => (
               <label key={c.source} className="row claude-item">
                 <input type="checkbox" checked={sel.includes(c.source)} onChange={e => setSel(e.target.checked ? [...sel, c.source] : sel.filter(x => x !== c.source))} />
-                <span><b>{c.def.name}</b> → {c.def.model ?? c.def.models.join('/')}{c.def.access === 'read' ? ' · 只读' : ''}<small> {c.source}{c.notes.length ? ` — ${c.notes.join('；')}` : ''}</small></span>
+                <span><b>{c.def.name}</b> → {c.def.model ?? (c.def.tier ? `自动（${CAPABILITY_LABEL[c.def.tier]}）` : c.def.models.join('/'))}{c.def.access === 'read' ? ' · 只读' : ''}<small> {c.source}{c.notes.length ? ` — ${c.notes.join('；')}` : ''}</small></span>
               </label>
             ))}
             <label className="row">导入到 <LocationSelect lib={lib} value={loc} onChange={setLoc} /></label>
@@ -236,66 +380,94 @@ function ClaudePanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: stri
   );
 }
 
-function DefEditor({ groupId, lib, target, onClose, onSaved }: {
-  groupId?: string; lib: DefLibrary | null; target: EditTarget; onClose: () => void; onSaved: (l: DefLibrary) => void;
+function DefEditor({ groupId, nodeId, lib, target, onClose, onSaved }: {
+  groupId?: string; nodeId?: string; lib: DefLibrary | null; target: EditTarget; onClose: () => void; onSaved: (l: DefLibrary) => void;
 }) {
   const catalog = useStore(s => s.catalog);
   const isPersonal = target.where.scope === 'personal';
   const nodes = useStore(s => s.nodes);
   const nodeCatalogs = useStore(s => s.nodeCatalogs);
   const isOwner = useStore(s => s.me?.role === 'owner');
-  // A personal role runs on its owner's own computer, so its models come from there.
-  // The Hub's own list is offered only to the creator, whose AI may run on the Hub.
   useEffect(() => {
     if (!isPersonal) return;
     api<{ nodes: { id: string; online: boolean }[] }>('GET', '/api/nodes')
       .then(({ nodes }) => { for (const n of nodes) if (n.online) void actions.loadNodeCatalog(n.id); })
       .catch(() => {});
   }, [isPersonal]);
-  const sources = useMemo(() => {
-    if (!isPersonal) return [{ name: '', models: catalog.models }];
-    const out = nodes.filter(n => n.online && nodeCatalogs[n.id]).map(n => ({ name: n.name, models: nodeCatalogs[n.id]!.models }));
-    if (isOwner) out.push({ name: '这台电脑（Hub）', models: catalog.models });
-    return out;
-  }, [isPersonal, isOwner, catalog.models, nodes, nodeCatalogs]);
-  const allModels = useMemo(() => {
-    const seen = new Set<string>();
-    const out: { m: (typeof sources)[number]['models'][number]; source: string }[] = [];
-    for (const s of sources) for (const m of s.models) if (!seen.has(m.id)) { seen.add(m.id); out.push({ m, source: s.name }); }
-    return out;
-  }, [sources]);
+
+  const targetNodeId = target.where.nodeId ?? nodeId;
+  const targetCatalog = useMemo(() => {
+    if (isPersonal && targetNodeId && nodeCatalogs[targetNodeId]) return nodeCatalogs[targetNodeId]!;
+    if (isPersonal) {
+      const firstOnline = nodes.find(n => n.online && nodeCatalogs[n.id]);
+      if (firstOnline) return nodeCatalogs[firstOnline.id]!;
+    }
+    return isOwner ? catalog : { models: [], runtimes: [] };
+  }, [isPersonal, targetNodeId, isOwner, catalog, nodes, nodeCatalogs]);
+
+  const availModels = useMemo(
+    () => targetCatalog.models.filter(m => targetCatalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false),
+    [targetCatalog],
+  );
+
   const existing = lib?.agents.find(a => a.id === target.id && a.scope === target.where.scope && (a.scope !== 'project' || a.dir === target.where.dir));
   const [id, setId] = useState(target.id);
   const [f, setF] = useState<AgentDefFields>(target.fields ?? (existing
-    ? { name: existing.name, description: existing.description, models: existing.models, effort: existing.effort, skills: existing.skills, access: existing.access, avatar: existing.avatar }
-    : { name: '', description: '', models: ['claude-sonnet-5.5'], effort: '', skills: [], access: 'write', avatar: '' }));
+    ? fieldsOfDef(existing)
+    : { name: '', description: '', models: [], tier: 'strong', effort: '', skills: [], access: 'write', avatar: '' }));
   const [instructions, setInstructions] = useState(target.instructions ?? existing?.instructions ?? '');
   const [raw, setRaw] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const set = (p: Partial<AgentDefFields>) => setF({ ...f, ...p });
-  const primary = (isPersonal ? allModels.find(x => x.m.id === f.models[0])?.m : undefined) ?? catalog.models.find(m => m.id === f.models[0]);
+
+  const resolvedModel = useMemo(
+    () => pickModelForDef(
+      targetCatalog.models,
+      m => targetCatalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false,
+      f.models.filter(Boolean),
+      f.tier,
+    ),
+    [targetCatalog, f.models, f.tier],
+  );
+  const primary = targetCatalog.models.find(m => m.id === f.models[0]) ?? resolvedModel ?? undefined;
   const fallback = f.models[1] ?? '';
-  // Skills may have been added on disk since the library was opened.
+
   const [fresh, setFresh] = useState<DefLibrary | null>(lib);
-  useEffect(() => { api<DefLibrary>('GET', `/api/defs?${groupQ(groupId)}`).then(setFresh).catch(() => {}); }, [groupId]);
+  useEffect(() => { api<DefLibrary>('GET', `/api/defs?${qs({ groupId, nodeId: targetNodeId ?? undefined })}`).then(setFresh).catch(() => {}); }, [groupId, targetNodeId]);
   const skillNames = useMemo(() => [...new Set((fresh?.skills ?? []).filter(s => !s.shadowedBy && !s.problems.length).map(s => s.name))], [fresh]);
 
   const save = useSubmit(async () => {
     if (!id.trim()) throw new Error('请填写文件名');
+    const cleanModels = f.models.filter(Boolean);
     const body = raw !== null
       ? { where: target.where, groupId, id: id.trim(), create: target.isNew, content: raw }
-      : { where: target.where, groupId, id: id.trim(), create: target.isNew, fields: { ...f, models: f.models.filter(Boolean) }, instructions };
+      : {
+          where: target.where, groupId, id: id.trim(), create: target.isNew,
+          fields: { ...f, models: cleanModels, tier: cleanModels.length ? undefined : (f.tier ?? 'strong') },
+          instructions,
+        };
     onSaved(await api<DefLibrary>('PUT', '/api/defs/file', body));
   });
   const showRaw = async () => {
     if (raw !== null) { setRaw(null); return; }
-    if (target.isNew) { setRaw(`---\nname: ${f.name}\ndescription: ${f.description}\nmodel: ${f.models[0] ?? ''}\n${f.effort ? `effort: ${f.effort}\n` : ''}---\n\n${instructions}\n`); return; }
-    setRaw((await api<{ content: string }>('GET', `/api/defs/file?${qs({ ...target.where, id: target.id, groupId })}`)).content);
+    if (target.isNew) {
+      const mLine = f.models[0] ? `model: ${f.models[0]}\n` : `tier: ${f.tier ?? 'strong'}\n`;
+      setRaw(`---\nname: ${f.name}\ndescription: ${f.description}\n${mLine}${f.effort ? `effort: ${f.effort}\n` : ''}---\n\n${instructions}\n`);
+      return;
+    }
+    const readFrom = target.editingBuiltin ? { scope: 'builtin' as const } : target.where;
+    setRaw((await api<{ content: string }>('GET', `/api/defs/file?${qs({ ...readFrom, id: target.id, groupId })}`)).content);
   };
   const loc = lib?.locations.find(l => l.scope === target.where.scope && (l.scope !== 'project' || l.dir === target.where.dir));
+  const modelList = availModels.length ? availModels : targetCatalog.models;
 
   return (
-    <Modal title={target.isNew ? '新建 AI 成员' : `编辑 ${existing?.name ?? target.id}`} sub={`${loc ? locLabel(loc) : SCOPE_LABEL[target.where.scope]} · ${loc?.path ?? ''}\\agents\\${id || '<文件名>'}.md`} onClose={onClose} wide>
+    <Modal
+      title={target.isNew ? '新建 AI 成员' : target.editingBuiltin ? `自定义内置角色 · ${f.name || target.id}` : `编辑 ${existing?.name ?? target.id}`}
+      sub={`${loc ? locLabel(loc) : SCOPE_LABEL[target.where.scope]} · ${loc?.path ?? ''}\\agents\\${id || '<文件名>'}.md`}
+      onClose={onClose}
+      wide
+    >
       <div className="lib-bar"><button className="btn ghost sm" onClick={showRaw}>{raw === null ? '编辑原文' : '回到表单'}</button></div>
       {raw !== null ? (
         <textarea className="raw" rows={22} value={raw} onChange={e => setRaw(e.target.value)} spellCheck={false} />
@@ -312,26 +484,40 @@ function DefEditor({ groupId, lib, target, onClose, onSaved }: {
           </div>
           {picking && <div className="wide"><AvatarPicker value={f.avatar} name={f.name || id} onChange={v => set({ avatar: v })} /></div>}
           <label className="wide">说明（群主据此分派）<input value={f.description} onChange={e => set({ description: e.target.value })} placeholder="一句话专长" /></label>
-          {isPersonal ? (
-            <>
-              <label>模型（来自你的电脑）<input list="role-node-models" value={f.models[0] ?? ''} placeholder="在你的电脑上有的模型"
-                onChange={e => set({ models: [e.target.value, ...(fallback && fallback !== e.target.value ? [fallback] : [])], effort: '' })} /></label>
-              <label>备用模型（主模型不可用时）<input list="role-node-models" value={fallback} placeholder="无"
-                onChange={e => set({ models: [f.models[0] ?? '', ...(e.target.value ? [e.target.value] : [])] })} /></label>
-              <datalist id="role-node-models">{allModels.map(x => <option key={x.m.id} value={x.m.id}>{`${x.m.id}（${x.source}）`}</option>)}</datalist>
-              {!allModels.length && <div className="wide muted small">先在自己的电脑上连上 AgentChat，这里会列出那台电脑能用的模型。也可以直接填模型名。</div>}
-            </>
-          ) : (
-            <>
-              <label>模型<select value={f.models[0] ?? ''} onChange={e => set({ models: [e.target.value, ...(fallback && fallback !== e.target.value ? [fallback] : [])], effort: '' })}>
-                {catalog.models.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
-                {f.models[0] && !catalog.models.some(m => m.id === f.models[0]) && <option value={f.models[0]}>{f.models[0]}（本机没有）</option>}
-              </select></label>
-              <label>备用模型（主模型不可用时）<select value={fallback} onChange={e => set({ models: [f.models[0] ?? '', ...(e.target.value ? [e.target.value] : [])] })}>
+          <label>
+            模型（留空则按档位自动匹配）
+            <select
+              value={f.models[0] ?? ''}
+              onChange={e => {
+                const v = e.target.value;
+                set({
+                  models: v ? [v, ...(fallback && fallback !== v ? [fallback] : [])] : [],
+                  tier: v ? undefined : (f.tier ?? 'strong'),
+                  effort: '',
+                });
+              }}
+            >
+              <option value="">自动（按能力档位匹配{resolvedModel && !f.models[0] ? ` · 当前：${resolvedModel.id}` : ''}）</option>
+              {modelList.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+              {f.models[0] && !modelList.some(m => m.id === f.models[0]) && <option value={f.models[0]}>{f.models[0]}（当前未检测到）</option>}
+            </select>
+          </label>
+          {f.models[0] ? (
+            <label>
+              备用模型（主模型不可用时）
+              <select value={fallback} onChange={e => set({ models: [f.models[0]!, ...(e.target.value ? [e.target.value] : [])] })}>
                 <option value="">无</option>
-                {catalog.models.filter(m => m.id !== f.models[0]).map(m => <option key={m.id} value={m.id}>{m.id}</option>)}
-              </select></label>
-            </>
+                {modelList.filter(m => m.id !== f.models[0]).map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+                {fallback && !modelList.some(m => m.id === fallback) && <option value={fallback}>{fallback}</option>}
+              </select>
+            </label>
+          ) : (
+            <label>
+              能力档位（自动选模型时参考）
+              <select value={f.tier ?? 'strong'} onChange={e => set({ tier: e.target.value as Capability })}>
+                {TIERS.map(t => <option key={t} value={t}>能力{CAPABILITY_LABEL[t]}</option>)}
+              </select>
+            </label>
           )}
           <label>effort<select value={f.effort} disabled={!primary?.efforts.length} onChange={e => set({ effort: e.target.value })}>
             <option value="">{primary?.efforts.length ? `默认（${primary.defaultEffort}）` : '这个模型不能设置'}</option>

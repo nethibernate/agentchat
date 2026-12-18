@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AgentDefInfo, DefLibrary, DirAccess, DirMode, Group, MyAgent } from '@agentchat/shared';
-import { DEF_SCOPE_LABEL, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Avatar, ago, repoName } from './parts.tsx';
@@ -22,6 +22,7 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
   const [roles, setRoles] = useState<AgentDefInfo[]>([]);
   const [edit, setEdit] = useState<Listed | 'new' | null>(null);
   const [error, setError] = useState('');
+  const me = useStore(s => s.me);
   const groups = useStore(s => s.groups);
   const activeGroup = useStore(s => s.activeGroup);
   const group = groups.find(g => g.id === activeGroup);
@@ -30,9 +31,20 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
   useEffect(() => {
     void load().catch(e => setError((e as Error).message));
     actions.loadNodes().catch(() => {});
-    api<DefLibrary>('GET', activeGroup ? `/api/defs?groupId=${encodeURIComponent(activeGroup)}` : '/api/defs')
-      .then(l => setRoles(l.agents.filter(a => !a.shadowedBy && ROLE_SCOPES.includes(a.scope)))).catch(() => {});
-  }, [activeGroup]);
+    (async () => {
+      let nodeId: string | undefined;
+      if (desktop) {
+        const st = await desktop.node.status().catch(() => null);
+        if (st?.paired && st.nodeId && (!st.userId || st.userId === me?.id)) nodeId = st.nodeId;
+      }
+      const p = new URLSearchParams();
+      if (activeGroup) p.set('groupId', activeGroup);
+      if (nodeId) p.set('nodeId', nodeId);
+      const q = p.toString();
+      const l = await api<DefLibrary>('GET', q ? `/api/defs?${q}` : '/api/defs');
+      setRoles(l.agents.filter(a => !a.shadowedBy && ROLE_SCOPES.includes(a.scope)));
+    })().catch(() => {});
+  }, [activeGroup, me?.id]);
 
   if (edit) {
     return <AgentForm agent={edit === 'new' ? null : edit} roles={roles} onLibrary={onLibrary}
@@ -96,23 +108,37 @@ export function MyAgentsModal({ onClose, onLibrary }: { onClose: () => void; onL
 function JoinButton({ agent, role, group, onDone }: { agent: Listed; role: AgentDefInfo | undefined; group: Group; onDone: () => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [modes, setModes] = useState<Record<string, DirMode>>({});
+  const [pickedModelId, setPickedModelId] = useState('');
   const nodeCatalogs = useStore(s => s.nodeCatalogs);
   const hubCatalog = useStore(s => s.catalog);
-  useEffect(() => { if (open && agent.nodeId) void actions.loadNodeCatalog(agent.nodeId); }, [open, agent.nodeId]);
+  useEffect(() => {
+    if (!open) return;
+    if (agent.nodeId) void actions.loadNodeCatalog(agent.nodeId);
+    else void actions.loadCatalog();
+  }, [open, agent.nodeId]);
   // The model comes from the computer that will run it; the Hub just records it.
   const catalog = agent.nodeId ? nodeCatalogs[agent.nodeId] : hubCatalog;
-  const model = catalog && role
-    ? role.models.map(w => catalog.models.find(m => m.id === w || m.model === w)).find(m => m && (catalog.runtimes.find(r => r.runtime === m.runtime)?.available ?? true))
-      ?? role.models.map(w => catalog.models.find(m => m.id === w || m.model === w)).find(Boolean)
+  const availModels = catalog
+    ? catalog.models.filter(m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false)
+    : [];
+  const autoModel = catalog && role
+    ? pickModelForDef(
+        catalog.models,
+        m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false,
+        role.models,
+        role.tier,
+      ) ?? role.models.map(w => catalog.models.find(m => m.id === w || m.model === w)).find(Boolean)
     : undefined;
+  const model = (pickedModelId ? availModels.find(m => m.id === pickedModelId) : undefined) ?? autoModel;
   const { busy, error, run } = useSubmit(async () => {
-    if (!model) throw new Error('这个角色的模型在你那台电脑上找不到，先编辑角色换一个');
+    if (!model) throw new Error('没有找到可用的模型，请先在对应电脑上安装并登录 AI 工具');
     const dirs = agent.dirs.map(d => ({
       path: d.path,
       access: d.access ?? 'write',
       mode: d.access === 'read' || !d.isGitRepo ? 'direct' as const : (modes[d.path] ?? d.mode ?? 'direct'),
     }));
-    const r = await api<{ group: Group }>('POST', `/api/groups/${group.id}/my-agents`, { agentId: agent.id, dirs, model });
+    const modelPinned = !!pickedModelId && pickedModelId !== autoModel?.id;
+    const r = await api<{ group: Group }>('POST', `/api/groups/${group.id}/my-agents`, { agentId: agent.id, dirs, model, modelPinned });
     actions.onEvent({ type: 'group.upserted', group: r.group });
     setOpen(false);
     await onDone();
@@ -134,8 +160,18 @@ function JoinButton({ agent, role, group, onDone }: { agent: Listed; role: Agent
             ) : <small className="muted">非 git，直接修改</small>}
         </div>
       ))}
-      {!model && <div className="c-warn small">这个角色的模型{agent.nodeId ? '在那台电脑上' : '在这台电脑上'}找不到。先编辑角色换一个，或在「管理我的角色」里把模型改成那台电脑有的。</div>}
-      {model && <div className="muted small">用模型 {model.id}</div>}
+      {availModels.length > 0 ? (
+        <div className="dir-row">
+          <span className="muted small">使用模型</span>
+          <select className="grow" value={pickedModelId} onChange={e => setPickedModelId(e.target.value)}>
+            {autoModel && <option value="">自动推荐（{autoModel.id}）</option>}
+            {!autoModel && <option value="">选择一个可用模型…</option>}
+            {availModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+          </select>
+        </div>
+      ) : (
+        <div className="c-warn small">{agent.nodeId ? '那台电脑上' : '这台电脑上'}暂无可用模型，请先安装并登录 AI 工具或确认节点在线。</div>
+      )}
       {error && <div className="error">{error}</div>}
       <div className="row"><button className="btn ghost sm" onClick={() => setOpen(false)}>取消</button>
         <button className="btn primary sm" disabled={busy || !model} onClick={run}>确定</button></div>
@@ -185,10 +221,17 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
     onSaved();
   });
   const role = roles.find(r => r.id === defId);
-  // The role's model must be one the chosen computer has (the Hub checks again when it joins a group).
+  // The role must resolve to an available model on the chosen computer (roles with tier auto-match any runtime).
   const runCatalog = nodeId ? nodeCatalogs[nodeId] : hubCatalog;
-  const roleUnusable = !!role && !!runCatalog?.models.length
-    && !role.models.some(w => runCatalog.models.some(m => m.id === w || m.model === w));
+  const roleResolved = role && runCatalog?.models.length
+    ? pickModelForDef(
+        runCatalog.models,
+        m => runCatalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false,
+        role.models,
+        role.tier,
+      )
+    : undefined;
+  const roleUnusable = !!role && !!runCatalog?.models.length && !roleResolved;
   return (
     <Modal title={agent ? `编辑 ${agent.name}` : '新建我的 AI'} onClose={onClose}
       sub="改动对之后拉进的群生效；已在群里的 AI 可在群成员列表单独修改目录。">
@@ -213,7 +256,7 @@ function AgentForm({ agent, roles, onClose, onSaved, onLibrary }: {
           : nodeId
           ? `目录在 ${node?.name ?? '那台电脑'} 上检查，必须是它用 allow 放行过的目录；保存时那台电脑要在线。`
           : '在下面「我的电脑」里连上自己的电脑后，AI 就能改你本机的代码、用你本机登录的 Claude/Codex。'}</small>
-        {roleUnusable && <small className="c-warn">这个角色的模型（{role!.models.join('、')}）在{nodeId ? `「${node?.name ?? '那台电脑'}」` : '这台电脑'}上找不到，拉进群时会被拒绝。换一个角色，或在那台电脑上装好对应的工具。</small>}</div>
+        {roleUnusable && <small className="c-warn">这个角色指定的模型（{role!.models.join('、') || '自动'}）在{nodeId ? `「${node?.name ?? '那台电脑'}」` : '这台电脑'}上不可用；拉进群时可当场切换其他可用模型，或先编辑角色改用自动匹配。</small>}</div>
       <div className="field"><label>目录（{nodeId ? '那台电脑' : '这台电脑'}上的绝对路径，可留空）</label>
         <datalist id="my-agent-recent-dirs">{!nodeId && recentDirs.map(r => <option key={r.path} value={r.path} />)}</datalist>
         {dirs.map((d, i) => (

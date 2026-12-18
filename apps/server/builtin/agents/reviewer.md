@@ -1,7 +1,7 @@
 ---
 name: 代码审查
 description: 只读审查改动，指出缺陷、安全隐患、并发风险与遗漏的测试
-model: [codex-6.2-sol, claude-opus-5.5, deepseek-v4-pro]
+tier: top
 effort: high
 access: read
 avatar: mint

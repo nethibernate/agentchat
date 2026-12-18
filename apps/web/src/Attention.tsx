@@ -84,7 +84,7 @@ export function ApprovalCard({ a, g, compact, editing, onDone }: { a: Approval; 
           <span className="ap-time">{time(a.createdAt ?? Date.now())}</span>
         </div>
       )}
-      {edit ? <MemberSpecEditor spec={edit} onChange={setEdit} />
+      {edit ? <MemberSpecEditor spec={edit} nodeId={agent?.nodeId} onChange={setEdit} />
         : <pre className={`ap-cmd ${a.kind ?? 'command'}`} title={a.detail}>{a.detail || '（无参数）'}</pre>}
       {a.reason && !member && !compact && <div className={`ap-reason ${a.kind ?? ''}`}>{a.reason}</div>}
       {canApprove ? (
@@ -102,8 +102,14 @@ export function ApprovalCard({ a, g, compact, editing, onDone }: { a: Approval; 
 }
 
 // The settings of a new member, as the creator changes them on the approval card.
-function MemberSpecEditor({ spec, onChange }: { spec: MemberSpec; onChange: (s: MemberSpec) => void }) {
-  const catalog = useStore(s => s.catalog);
+// For an owner AI running on a remote node, read that computer's model catalog first.
+function MemberSpecEditor({ spec, nodeId, onChange }: { spec: MemberSpec; nodeId?: string | null; onChange: (s: MemberSpec) => void }) {
+  const hubCatalog = useStore(s => s.catalog);
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
+  useEffect(() => {
+    if (nodeId && !(nodeId in nodeCatalogs)) void actions.loadNodeCatalog(nodeId);
+  }, [nodeId, nodeCatalogs]);
+  const catalog = nodeId ? (nodeCatalogs[nodeId] ?? { models: [], runtimes: [] }) : hubCatalog;
   const usable = catalog.models.filter(m => catalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
   const model = usable.find(m => m.id === spec.model);
   const set = (patch: Partial<MemberSpec>) => onChange({ ...spec, ...patch });

@@ -1,7 +1,7 @@
 ---
 name: 服务器开发
 description: 负责服务端逻辑、接口、数据库、协议生成与后端测试
-model: [claude-opus-5.5, codex-6.2-sol, deepseek-v4-pro]
+tier: top
 effort: high
 access: write
 avatar: redbean

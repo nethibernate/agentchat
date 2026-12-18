@@ -5,10 +5,10 @@ import { readdir, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises'
 import { dirname, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Runtime } from '@agentchat/shared';
-import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type TurnRequest } from './adapter.ts';
+import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type CompactRequest, type CompactResult, type TurnRequest } from './adapter.ts';
 import type { ApiModelConfig } from './catalog.ts';
 import { agentEnv } from './env.ts';
-import { costOf, priceFor } from './model-meta.ts';
+import { costOf, defaultTags, priceFor } from './model-meta.ts';
 
 // Models reached through an OpenAI-compatible chat/completions API (xAI,
 // DeepSeek, OpenRouter, a local server, ...). The API itself cannot touch
@@ -27,6 +27,25 @@ type Call = { id: string; type: 'function'; function: { name: string; arguments:
 
 const LIMITS = { steps: 40, toolOutput: 20_000, readBytes: 400_000, commandMs: 120_000, historyChars: 400_000, searchMatches: 100 };
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 'target', '__pycache__']);
+
+function parseContextTokens(spec: string): number | undefined {
+  const m = spec.trim().match(/^(\d+(?:\.\d+)?)\s*([kKmM])?$/);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  const unit = (m[2] ?? '').toLowerCase();
+  return Math.round(n * (unit === 'm' ? 1_000_000 : unit === 'k' ? 1_000 : 1));
+}
+
+function contextWindowOf(cfg: ApiModelConfig, model: string): number {
+  if (typeof cfg.contextWindow === 'number' && Number.isFinite(cfg.contextWindow) && cfg.contextWindow > 0) {
+    return Math.round(cfg.contextWindow);
+  }
+  const tag = defaultTags({
+    id: model, model, runtime: `api:${cfg.name}`, provider: cfg.provider ?? '', client: '', efforts: [], defaultEffort: '',
+  }).context;
+  return parseContextTokens(tag) ?? 128_000;
+}
 
 export class ApiAdapter implements AgentAdapter {
   constructor(private configs: ApiConfigSource, private sessionsDir: string, private fetchImpl: typeof fetch = fetch) {}
@@ -54,7 +73,9 @@ export class ApiAdapter implements AgentAdapter {
 
     const tools = new Toolbox(req);
     const usage = { input: 0, cached: 0, output: 0, last: 0 };
-    const price = cfg.price ?? priceFor(req.model || cfg.model);
+    const modelName = req.model || cfg.model;
+    const price = cfg.price ?? priceFor(modelName);
+    const window = contextWindowOf(cfg, modelName);
     // Cost from tokens when a price is configured or known; input here includes cache hits.
     const cost = () => (price ? costOf(price, { input: Math.max(0, usage.input - usage.cached), cached: usage.cached, output: usage.output }) : 0);
     let finalText = '';
@@ -64,6 +85,7 @@ export class ApiAdapter implements AgentAdapter {
         yield { type: 'segment' };
         const reply: { text: string; calls: Call[]; reasoning: string } = { text: '', calls: [], reasoning: '' };
         for await (const ev of this.complete(cfg, key, messages, tools.specs(), req, usage, reply)) yield ev;
+        if (usage.last > 0) yield { type: 'context', used: usage.last, window };
         // DeepSeek's thinking mode wants its reasoning sent back while a tool loop goes on.
         const keepReasoning = reply.reasoning && reply.calls.length && /deepseek/i.test(cfg.baseUrl);
         if (reply.text.trim()) finalText = reply.text;
@@ -101,6 +123,66 @@ export class ApiAdapter implements AgentAdapter {
       yield { type: 'error', message: req.signal.aborted ? '已被停止' : String((err as Error)?.message ?? err).slice(0, 500) };
     } finally {
       this.save(sessionId, messages);
+    }
+  }
+
+  // Summarize the stored JSON conversation history into one compact checkpoint
+  // so API-backed agents have the same manual compaction capability as Claude Code and Codex.
+  async compact(req: CompactRequest): Promise<CompactResult> {
+    const cfg = this.configs.apiConfig(req.runtime);
+    if (!cfg) return { ok: false, message: `没有找到 ${req.runtime} 的 API 配置` };
+    const key = process.env[cfg.apiKeyEnv];
+    if (!key) return { ok: false, message: `没有设置环境变量 ${cfg.apiKeyEnv}` };
+    const messages = this.load(req.sessionId);
+    if (!messages || messages.length <= 3) return { ok: false, message: '会话还很短，暂时不需要压缩' };
+
+    const transcript = messages.slice(1).map(m => {
+      if (m.role === 'user') return `用户：${clip(m.content, 2000)}`;
+      if (m.role === 'assistant') return `助手：${clip(m.content ?? '', 2000)}`;
+      return `工具结果：${clip(m.content, 600)}`;
+    }).join('\n\n');
+    const prompt = [
+      '请把上面的历史对话压缩成一份简洁、准确的工作摘要，保留：',
+      '1. 当前目标与已确认的决策；',
+      '2. 已修改或检查过的关键文件与结论；',
+      '3. 未完成的事项、待确认问题和下一步计划。',
+      '直接输出摘要内容，不要寒暄。',
+    ].join('\n');
+    try {
+      const res = await this.fetchImpl(`${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+        method: 'POST', signal: req.signal,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          model: req.model || cfg.model,
+          stream: false,
+          temperature: 0,
+          messages: [
+            { role: 'system', content: '你是一个技术对话摘要助手，用简洁中文保留所有关键事实、文件路径和决策。' },
+            { role: 'user', content: `${clip(transcript, 120_000)}\n\n---\n${prompt}` },
+          ],
+        }),
+      });
+      if (!res.ok) return { ok: false, message: `API 返回 ${res.status}：${(await res.text().catch(() => '')).slice(0, 200)}` };
+      const j = await res.json() as any;
+      const summary = String(j.choices?.[0]?.message?.content ?? '').trim();
+      if (!summary) return { ok: false, message: '模型没有返回摘要内容' };
+      const u = j.usage ?? {};
+      const cached = u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0;
+      const price = cfg.price ?? priceFor(req.model || cfg.model);
+      const costUsd = price ? costOf(price, { input: Math.max(0, (u.prompt_tokens ?? 0) - cached), cached, output: u.completion_tokens ?? 0 }) : 0;
+      const compacted: Msg[] = [
+        messages[0]!,
+        { role: 'user', content: '【之前对话的压缩摘要】' },
+        { role: 'assistant', content: summary },
+      ];
+      this.save(req.sessionId, compacted);
+      const modelName = req.model || cfg.model;
+      const window = contextWindowOf(cfg, modelName);
+      const sysTokens = Math.ceil(String(messages[0]?.content ?? '').length / 3);
+      const summaryTokens = Number(u.completion_tokens) || Math.ceil(summary.length / 3);
+      return { ok: true, message: '', used: sysTokens + summaryTokens, window, costUsd };
+    } catch (err) {
+      return { ok: false, message: req.signal?.aborted ? '已被停止' : String((err as Error)?.message ?? err).slice(0, 300) };
     }
   }
 

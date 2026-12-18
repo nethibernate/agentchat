@@ -569,8 +569,9 @@ test('remote owner spawned helpers inherit ceiling and shareDiff=false; Hub-loca
     const bobDiff = await bob.client.req('GET', `/api/groups/${g.id}/diff?message=${mergeMsg.id}&file=secret.ts`);
     assert.equal(bobDiff.status, 200, 'bob himself can still view the diff');
 
-    // 2. Hub-local def owner created by a non-owner (bob) cannot invite_member or create_member on the Hub.
-    const g2 = (await bob.client.req('POST', '/api/groups', { name: 'bob-hub-owner', owner: { def: 'captain' } })).data.group;
+    // 2. Hub-local def owner created by a pure-web non-owner (no paired node) cannot invite_member or create_member on the Hub.
+    const carol = await addUser('carol-hub-only');
+    const g2 = (await carol.client.req('POST', '/api/groups', { name: 'carol-hub-owner', owner: { def: 'captain' } })).data.group;
     let createRes: { ok: boolean; text: string } | undefined;
     let inviteRes: { ok: boolean; text: string } | undefined;
     script = async function* (req) {
@@ -578,7 +579,7 @@ test('remote owner spawned helpers inherit ceiling and shareDiff=false; Hub-loca
       inviteRes = await callTool(req, 'invite_member', { member: 'server', reason: 'r' });
       yield* reply('不行');
     };
-    await bob.client.req('POST', `/api/groups/${g2.id}/messages`, { body: '帮我新建一个 AI' });
+    await carol.client.req('POST', `/api/groups/${g2.id}/messages`, { body: '帮我新建一个 AI' });
     await h.until(async () => createRes !== undefined && h.srv.runner.isQuiet());
     assert.equal(createRes?.ok, false, 'Hub-local non-owner def owner cannot create_member');
     assert.equal(inviteRes?.ok, false, 'Hub-local non-owner def owner cannot invite_member');
@@ -586,7 +587,7 @@ test('remote owner spawned helpers inherit ceiling and shareDiff=false; Hub-loca
     // 3. Only Hub owner can assign folders; moving a shared group broadcasts folder.upserted to members.
     const folder = (await h.owner.req('POST', '/api/folders', { name: '共享分组' })).data.folder;
     assert.equal((await bob.client.req('POST', '/api/groups', { name: 'bob-folder', folderId: folder.id })).status, 403);
-    assert.equal((await bob.client.req('PATCH', `/api/groups/${g2.id}`, { folderId: folder.id })).status, 403);
+    assert.equal((await carol.client.req('PATCH', `/api/groups/${g2.id}`, { folderId: folder.id })).status, 403);
     const bobSock = await bob.client.socket();
     try {
       const moved = await h.owner.req('PATCH', `/api/groups/${g.id}`, { folderId: folder.id });

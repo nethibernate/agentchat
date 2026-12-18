@@ -305,8 +305,9 @@ export interface AgentDefInfo {
   file: string;
   name: string;
   description: string;
-  models: string[];           // as written
-  model: string | null;       // first one available here (catalog id)
+  models: string[];           // as written (empty = auto-pick by tier from available models)
+  tier?: Capability;          // preferred capability tier when models is empty or as fallback
+  model: string | null;       // resolved catalog id available on target host
   effort: string;             // effective effort for `model`
   skills: string[];
   access: Access;
@@ -321,17 +322,25 @@ export interface SkillInfo {
   name: string;
   description: string;
   scope: DefScope;
-  dir: string;                // the skill folder (contains SKILL.md)
+  dir: string;                // the skill folder on the Hub (empty for remote-node skills)
+  nodeId?: string;            // set when the skill lives on a paired node's local disk
   problems: string[];
   shadowedBy: DefScope | null;
 }
 
-export interface DefLocation { scope: DefScope; dir: string | null; path: string }
+export interface DefLocation {
+  scope: DefScope;
+  dir: string | null;
+  path: string;
+  nodeId?: string;            // set when stored on a paired node's local disk
+  nodeName?: string;
+}
 
 export interface DefLibrary {
   agents: AgentDefInfo[];
   skills: SkillInfo[];
   locations: DefLocation[];   // where new definitions can be saved
+  nodeOffline?: { nodeId: string; nodeName: string } | null;
 }
 
 // The fields the editor sets; the file keeps any other frontmatter it had.
@@ -339,6 +348,7 @@ export interface AgentDefFields {
   name: string;
   description: string;
   models: string[];
+  tier?: Capability;
   effort: string;
   skills: string[];
   access: Access;
@@ -749,7 +759,43 @@ export interface EnvStatus {
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-// Claude Code models are known in advance; the others are discovered at startup.
+// Capability fallback order when matching a role's tier against available models.
+const TIER_ORDER: Record<Capability, Capability[]> = {
+  top: ['top', 'strong', 'standard', 'light'],
+  strong: ['strong', 'top', 'standard', 'light'],
+  standard: ['standard', 'strong', 'light', 'top'],
+  light: ['light', 'standard', 'strong', 'top'],
+};
+
+// Resolve the best available model for a role definition on a given host catalog:
+//   1. Explicit `wanted` model list: first match (by id or runtime model id) that is available.
+//   2. If no explicit list (or explicit missed AND `tier` is given): match by capability tier
+//      against all available models across every runtime equally.
+export function pickModelForDef(
+  models: AgentModel[],
+  isAvailable: (m: AgentModel) => boolean,
+  wanted: string[],
+  tier?: Capability,
+): AgentModel | null {
+  if (wanted.length) {
+    for (const w of wanted) {
+      const hit = models.find(m => (m.id === w || m.model === w) && isAvailable(m));
+      if (hit) return hit;
+    }
+    if (!tier) return null;
+  }
+  const avail = models.filter(isAvailable);
+  if (!avail.length) return null;
+  const order = TIER_ORDER[tier ?? 'strong'];
+  for (const cap of order) {
+    const bucket = avail.filter(m => (m.tags?.capability ?? 'standard') === cap);
+    if (!bucket.length) continue;
+    return bucket.find(m => m.ownerUse !== false) ?? bucket[0]!;
+  }
+  return avail.find(m => m.ownerUse !== false) ?? avail[0]!;
+}
+
+// Test-mode fixture models (used only when ModelCatalog detect=false in tests).
 export const AGENT_MODELS: AgentModel[] = [
   { id: 'claude-opus-5.5', model: 'claude-opus-5-5', runtime: 'claude-code', provider: 'Anthropic', client: 'Claude Code', efforts: CLAUDE_EFFORTS, defaultEffort: 'high' },
   { id: 'claude-fable-5.2', model: 'claude-fable-5-2', runtime: 'claude-code', provider: 'Anthropic', client: 'Claude Code', efforts: CLAUDE_EFFORTS, defaultEffort: 'high' },

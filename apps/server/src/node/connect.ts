@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import type { PermissionTier } from '@agentchat/shared';
@@ -67,7 +67,9 @@ export interface NodeLink {
 export async function connectNode(link: NodeLink): Promise<{ stop(): void }> {
   const catalog = new ModelCatalog({ detect: true, apiConfigFile: join(link.dataDir, 'api-models.json') });
   const agent = new NodeAgent({
-    adapters: nodeAdapters(link.dataDir, catalog), catalog, dataDir: link.dataDir, worktreeRoot: join(link.dataDir, 'wt'), mcp: await localMcp(),
+    adapters: nodeAdapters(link.dataDir, catalog), catalog, dataDir: link.dataDir, worktreeRoot: join(link.dataDir, 'wt'),
+    defsDir: process.env.AGENTCHAT_HOME ?? join(homedir(), '.agentchat'),
+    mcp: await localMcp(),
     allowedDirs: link.allowedDirs, ceiling: link.ceiling,
   });
   const report = link.onState ?? (() => {});

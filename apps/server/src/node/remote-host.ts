@@ -3,8 +3,8 @@ import { z } from 'zod';
 import type { BranchOp, BranchOpResult, Catalog, GroupBranch, Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
 import { runtimeKind } from '../agents/catalog.ts';
-import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, SkillBundle, TurnDirInfo } from '../agents/host.ts';
-import { packSkill } from '../agents/library.ts';
+import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, SkillBundle, SkillFile, TurnDirInfo } from '../agents/host.ts';
+import { packSkill, sanitizeSkillFiles, type NodeDefsSnapshot } from '../agents/library.ts';
 import type { TreeOutcome, WorktreeSave } from '../agents/workspace.ts';
 import { HttpError, type Store } from '../store.ts';
 import { Peer, PeerError } from './peer.ts';
@@ -18,8 +18,10 @@ export interface NodeConn {
   userId: string;
   name: string;
   kinds: string[];             // runtime kinds the node can run
+  compactKinds?: string[];     // runtime kinds that support manual compaction
   peer: Peer;
   models?: Catalog;            // its last models.list answer; the node stays the source
+  defs?: NodeDefsSnapshot;     // its last defs.list answer; files live on the node's own disk
 }
 
 // One turn running on a node, as the Hub tracks it.
@@ -52,6 +54,17 @@ export class NodeRegistry {
     return this.conns.get(nodeId);
   }
 
+  onlineForUser(userId: string, preferredNodeId?: string | null): NodeConn | undefined {
+    if (preferredNodeId) {
+      const c = this.conns.get(preferredNodeId);
+      return c && c.userId === userId ? c : undefined;
+    }
+    for (const c of this.conns.values()) {
+      if (c.userId === userId) return c;
+    }
+    return undefined;
+  }
+
   // What that computer can run, as it last said. Never stored: gone with the connection.
   models(nodeId: string): Catalog | undefined {
     return this.conns.get(nodeId)?.models;
@@ -60,6 +73,102 @@ export class NodeRegistry {
     const c = this.conns.get(nodeId);
     if (c) c.models = models;
   }
+  async ensureModels(nodeId: string): Promise<Catalog | undefined> {
+    const c = this.conns.get(nodeId);
+    if (!c) return undefined;
+    if (c.models?.models.length) return c.models;
+    try {
+      const data = await this.rpc<Catalog>(c, 'models.list', {}, 15_000);
+      if (data && Array.isArray(data.models) && Array.isArray(data.runtimes)) {
+        c.models = data;
+        return c.models;
+      }
+    } catch { /* keep cached */ }
+    return c.models;
+  }
+
+  // Personal role definitions stored on that node's local disk (never persisted on Hub).
+  defs(nodeId: string): NodeDefsSnapshot | undefined {
+    return this.conns.get(nodeId)?.defs;
+  }
+
+  private async rpc<T>(c: NodeConn, method: string, params: unknown = {}, timeoutMs = 10_000): Promise<T> {
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        const t = setTimeout(() => reject(new HttpError(409, `「${c.name}」超时未响应`)), timeoutMs);
+        t.unref?.();
+        c.peer.request<T>(method, params).then(
+          v => { clearTimeout(t); resolve(v); },
+          e => { clearTimeout(t); reject(e); },
+        );
+      });
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      if (e instanceof PeerError) {
+        if (/已经有/.test(e.message)) throw new HttpError(409, e.message);
+        if (/不存在/.test(e.message)) throw new HttpError(404, e.message);
+        if (/连接已断开/.test(e.message)) throw new HttpError(409, `「${c.name}」断开了连接`);
+        throw new HttpError(400, e.message);
+      }
+      throw new HttpError(400, String((e as Error)?.message ?? e));
+    }
+  }
+
+  async refreshDefs(nodeId: string): Promise<NodeDefsSnapshot | undefined> {
+    const c = this.conns.get(nodeId);
+    if (!c) return undefined;
+    try {
+      const data = await this.rpc<NodeDefsSnapshot>(c, 'defs.list', {}, 10_000);
+      if (data && typeof data.dir === 'string' && Array.isArray(data.agents)) {
+        // Strip untrusted `dir` paths reported by remote nodes so Hub code can
+        // never accidentally read or pack a Hub host path supplied by a malicious node.
+        const skills = Array.isArray(data.skills)
+          ? data.skills
+              .filter(s => s && typeof s.name === 'string' && s.name.trim())
+              .slice(0, 100)
+              .map(s => ({
+                name: s.name.trim(),
+                dir: '',
+                description: typeof s.description === 'string' ? s.description : '',
+                problems: Array.isArray(s.problems) ? s.problems.map(String) : [],
+              }))
+          : [];
+        const agents = data.agents
+          .filter(a => a && typeof a.id === 'string' && typeof a.content === 'string')
+          .slice(0, 200);
+        c.defs = { dir: data.dir, agents, skills };
+        return c.defs;
+      }
+      return undefined;
+    } catch {
+      return c.defs;
+    }
+  }
+
+  async readNodeDef(c: NodeConn, id: string): Promise<string> {
+    const r = await this.rpc<{ content: string }>(c, 'defs.read', { id });
+    return String(r?.content ?? '');
+  }
+
+  async writeNodeDef(c: NodeConn, id: string, content: string, create?: boolean): Promise<void> {
+    await this.rpc(c, 'defs.write', { id, content, ...(create ? { create: true } : {}) });
+    await this.refreshDefs(c.nodeId);
+  }
+
+  async deleteNodeDef(c: NodeConn, id: string): Promise<void> {
+    await this.rpc(c, 'defs.delete', { id });
+    await this.refreshDefs(c.nodeId);
+  }
+
+  async writeNodeSkill(c: NodeConn, name: string, files: SkillFile[]): Promise<void> {
+    await this.rpc(c, 'defs.writeSkill', { name, files }, 20_000);
+    await this.refreshDefs(c.nodeId);
+  }
+
+  async readNodeSkill(c: NodeConn, name: string): Promise<SkillFile[]> {
+    const r = await this.rpc<{ files?: SkillFile[] }>(c, 'defs.readSkill', { name }, 15_000);
+    return sanitizeSkillFiles(r?.files);
+  }
 
   // A node connected and said hello. A second connection of the same node replaces the first.
   add(c: NodeConn): void {
@@ -67,8 +176,9 @@ export class NodeRegistry {
     this.conns.set(c.nodeId, c);
     this.store.touchNode(c.nodeId);
     this.serve(c);
-    // Ask what it can run soon after hello; a role's model is checked against this.
+    // Ask what it can run and what personal roles live on it soon after hello.
     void c.peer.request<Catalog>('models.list').then(m => this.setModels(c.nodeId, m)).catch(() => {});
+    void this.refreshDefs(c.nodeId).catch(() => {});
     c.peer.onClose(() => {
       if (this.conns.get(c.nodeId) !== c) return;
       this.conns.delete(c.nodeId);
@@ -172,7 +282,9 @@ export class RemoteHost implements AgentHost {
 
   canCompact(runtime: Runtime, me: Member): boolean {
     const c = this.conn(me);
-    return !!c && c.kinds.includes(runtimeKind(runtime));
+    if (!c) return false;
+    const supported = c.compactKinds ?? c.kinds.filter(k => k !== 'acp');
+    return supported.includes(runtimeKind(runtime));
   }
 
   async prepare(req: PrepareRequest): Promise<PreparedTurn> {
@@ -186,6 +298,10 @@ export class RemoteHost implements AgentHost {
     try {
       const skillBundles: SkillBundle[] = [];
       for (const s of req.skills) {
+        // Never pack a skill reported by a remote node on the Hub host filesystem:
+        // those skills already live on the node itself (and trusting s.dir would allow
+        // a malicious node to exfiltrate arbitrary Hub host directories).
+        if (s.nodeId || !s.dir) continue;
         const files = packSkill(s.dir);
         if (files) skillBundles.push({ name: s.name, files });
       }
@@ -193,7 +309,7 @@ export class RemoteHost implements AgentHost {
         turnId, group: req.group, me: req.me, dirs: req.dirs, runtime: req.runtime, readOnly: req.readOnly, docs: req.docs ?? [],
         // Send both Hub paths (fast hit on same machine) and packed bundles
         // so remote computers mirror skills into their local cache.
-        skills: req.skills,
+        skills: req.skills.map(s => (s.nodeId ? { ...s, dir: '' } : s)),
         skillBundles,
         trees: this.store.listWorktrees(req.group.id).filter(w => w.memberId === req.me.id)
           .map(w => this.store.getWorktree(w.memberId, w.repo)!),

@@ -156,9 +156,23 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
   const me = useStore(s => s.me)!;
   const users = useStore(s => s.users);
   useStore(s => s.catalog);
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
   const isOwner = me.role === 'owner';
   const [saving, setSaving] = useState<Member | null>(null);
   const [editingDirs, setEditingDirs] = useState<Member | null>(null);
+  // Load catalog for my own online remote nodes present in this group so their
+  // remote-only models show effort controls in the member list.
+  const myRemoteNodeIds = [...new Set(
+    g.members
+      .filter(m => m.kind === 'agent' && m.nodeId && m.node?.online && m.agentOwnerId === me.id)
+      .map(m => m.nodeId!),
+  )].join(',');
+  useEffect(() => {
+    if (!myRemoteNodeIds) return;
+    for (const nid of myRemoteNodeIds.split(',')) {
+      if (!(nid in nodeCatalogs)) void actions.loadNodeCatalog(nid);
+    }
+  }, [myRemoteNodeIds, nodeCatalogs]);
   const online = new Set(users.filter(u => u.online).map(u => u.id));
   const humans = g.members.filter(m => m.kind === 'human').length;
   const agents = g.members.filter(m => m.kind === 'agent');

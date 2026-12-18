@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentModel } from '@agentchat/shared';
+import type { AgentAdapter } from './adapter.ts';
 import { findClaude } from './claude-bin.ts';
 import { providerCost, providerSetup } from './claude-code.ts';
 import type { ApiModelConfig } from './catalog.ts';
@@ -130,11 +131,47 @@ export function apiTriage(cfg: ApiModelConfig, m: AgentModel, fetchImpl: typeof 
     const text = String(j.choices?.[0]?.message?.content ?? '');
     const u = j.usage ?? {};
     const cached = u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0;
-    const price = priceFor(model);
-    const costUsd = price ? costOf(price, { input: (u.prompt_tokens ?? 0) - cached, cached, output: u.completion_tokens ?? 0 }) : 0;
+    const price = cfg.price ?? priceFor(model);
+    const costUsd = price ? costOf(price, { input: Math.max(0, (u.prompt_tokens ?? 0) - cached), cached, output: u.completion_tokens ?? 0 }) : 0;
     return { ...parseTriage(text), costUsd };
   };
 }
 
-// Models that can do the job: Claude Code or an API, available here.
-export const TRIAGE_DEFAULTS = ['claude-haiku-5.5', 'deepseek-flash-api', 'deepseek-flash'];
+// Generic triage for any other AgentAdapter (Codex, Kiro, Antigravity, etc.):
+// runs a single tool-free, read-only turn and parses the one-line JOIN / PASS answer.
+export function adapterTriage(adapter: AgentAdapter, m: AgentModel): Triage {
+  return async (input, signal) => {
+    const effort = m.efforts.includes('low') ? 'low' : m.efforts.includes('minimal') ? 'minimal' : m.defaultEffort;
+    let text = '';
+    let streamed = '';
+    let costUsd = 0;
+    let failed = '';
+    for await (const ev of adapter.run({
+      runtime: m.runtime,
+      model: m.model,
+      effort,
+      cwds: [tmpdir()],
+      editsAllowed: false,
+      writableDirs: [],
+      prompt: triagePrompt(input),
+      systemAppend: TRIAGE_SYSTEM,
+      resumeId: null,
+      signal,
+      budgetUsd: 0.2,
+      tools: [],
+      approve: async () => ({ allow: false, message: '旁听判断不运行工具' }),
+    })) {
+      if (ev.type === 'text_delta') streamed += ev.text;
+      if (ev.type === 'error') failed = ev.message;
+      if (ev.type === 'result') {
+        if (ev.isError) failed = ev.text || '旁听判断失败';
+        else text = ev.text;
+        costUsd = ev.costUsd ?? 0;
+      }
+    }
+    if (failed) throw new Error(failed);
+    const out = (text || streamed).trim();
+    if (!out) throw new Error('没有得到结果');
+    return { ...parseTriage(out), costUsd };
+  };
+}

@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { AGENT_MODELS, DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type GroupFolder, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
+import { DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type GroupFolder, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
 import { api } from './api.ts';
 import type { ProcessView } from './Process.tsx';
 import type { DiffView } from './Diff.tsx';
@@ -59,7 +59,7 @@ export const ALL_FOLDERS = '__all__';
 let state: State = {
   me: null, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {}, hasMore: {}, loadingOlder: {},
   activeFolder: ALL_FOLDERS, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
-  catalog: { models: AGENT_MODELS, runtimes: [], loaded: false },
+  catalog: { models: [], runtimes: [], loaded: false },
   drafts: {}, composerFocus: 0,
   themes: [], defaultTheme: DEFAULT_THEME, myTheme: null, colorMode: storedMode(),
   modal: null, side: null, inbox: false, tabs: [], inspectorOpen: false,
@@ -446,13 +446,17 @@ function notified(n: AppNotification) {
 }
 
 // The catalog entry for an agent member (its name is the model id).
-export const modelOf = (m: Pick<Member, 'name'> & { def?: Member['def'] }): AgentModel | undefined =>
-  state.catalog.models.find(x => x.id === (m.def?.modelId ?? m.name));
+// Remote-node members look up their own computer's catalog first.
+export const modelOf = (m: Pick<Member, 'name'> & { def?: Member['def']; nodeId?: string | null }): AgentModel | undefined => {
+  const id = m.def?.modelId ?? m.name;
+  const fromNode = m.nodeId ? state.nodeCatalogs[m.nodeId]?.models.find(x => x.id === id) : undefined;
+  return fromNode ?? state.catalog.models.find(x => x.id === id);
+};
 
 const RUNTIME_LABEL: Record<string, string> = { 'claude-code': 'Claude Code', codex: 'Codex CLI', 'acp:kiro': 'Kiro CLI', 'acp:antigravity': 'Antigravity CLI' };
 // Which program runs an agent member, for the member list and the @ popup.
 // Members from a definition file show the model they run on instead.
-export function clientOf(m: Pick<Member, 'name' | 'runtime'> & { def?: Member['def'] }): string {
+export function clientOf(m: Pick<Member, 'name' | 'runtime'> & { def?: Member['def']; nodeId?: string | null }): string {
   if (m.def) return `${m.def.modelId}${m.def.access === 'read' ? ' · 只读' : ''}`;
   const model = modelOf(m);
   if (model) return model.client;

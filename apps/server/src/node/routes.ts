@@ -80,7 +80,7 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
     const timer = setTimeout(() => { if (!ready) peer.close(4408, 'no hello'); }, 10_000);
     timer.unref?.();
     peer.onClose(() => clearTimeout(timer));
-    peer.handle('hello', (p: { protocol?: unknown; kinds?: unknown }) => {
+    peer.handle('hello', (p: { protocol?: unknown; kinds?: unknown; compactKinds?: unknown }) => {
       if (ready) throw new Error('已经连上了');
       if (p.protocol !== NODE_PROTOCOL) {
         setTimeout(() => peer.close(4426, 'protocol'), 50);
@@ -89,7 +89,10 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
       ready = true;
       clearTimeout(timer);
       const kinds = Array.isArray(p.kinds) ? p.kinds.filter((k): k is string => typeof k === 'string').slice(0, 20) : [];
-      nodes.add({ nodeId: node.id, userId: node.userId, name: node.name, kinds, peer });
+      const compactKinds = Array.isArray(p.compactKinds)
+        ? p.compactKinds.filter((k): k is string => typeof k === 'string').slice(0, 20)
+        : undefined;
+      nodes.add({ nodeId: node.id, userId: node.userId, name: node.name, kinds, ...(compactKinds ? { compactKinds } : {}), peer });
       return { nodeId: node.id, name: node.name, user: userOf(node.userId)?.name ?? '' };
     });
   });

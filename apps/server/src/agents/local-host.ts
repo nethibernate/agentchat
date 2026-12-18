@@ -42,6 +42,11 @@ export class LocalHost implements AgentHost {
     return Object.keys(this.adapters);
   }
 
+  // Runtime kinds that support manual session compaction on this computer.
+  compactKinds(): string[] {
+    return Object.entries(this.adapters).filter(([, a]) => !!a.compact).map(([k]) => k);
+  }
+
   canCompact(runtime: Runtime, _me?: Member): boolean {
     return !!this.adapter(runtime)?.compact;
   }
@@ -54,8 +59,11 @@ export class LocalHost implements AgentHost {
     const dirs = await this.workspaces.prepare(group, me, req.dirs, { readOnly: req.readOnly });
     // Skills: Claude Code and Codex load them natively from a generated folder;
     // other runtimes get a list in the prompt and read SKILL.md themselves.
-    const skillRoot = skills.length && (kind === 'claude-code' || kind === 'codex') ? this.skillRoot(skills) : undefined;
-    dirs.readRoots = [...dirs.refRoots, ...skills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
+    // Ignore entries without a local dir (e.g. stripped remote-node paths) so
+    // an empty string can never resolve to process.cwd() in readRoots.
+    const localSkills = skills.filter(s => !!s.dir);
+    const skillRoot = localSkills.length && (kind === 'claude-code' || kind === 'codex') ? this.skillRoot(localSkills) : undefined;
+    dirs.readRoots = [...dirs.refRoots, ...localSkills.map(s => s.dir), ...(skillRoot ? [skillRoot] : [])];
     if (req.docs?.length || !dirs.cwds.length) {
       const m = this.mirrorDocs(group.id, req.docs ?? []);
       dirs.readRoots.push(m.dir);

@@ -13,7 +13,7 @@ import type { GroupToolServer } from './mcp-http.ts';
 import type { AgentHost, BranchQuery, DiffQuery, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
 import { samePath } from '../git/worktree.ts';
 import { LocalHost } from './local-host.ts';
-import { CAPTAIN_DEF, catalogLookup, ID_RULE, type DefinitionLibrary, type ModelLookup } from './library.ts';
+import { CAPTAIN_DEF, catalogLookup, ID_RULE, type DefinitionLibrary, type LibraryOpts, type ModelLookup, type NodeDefsSnapshot } from './library.ts';
 import { describeModel } from './model-meta.ts';
 import type { Triage } from './triage.ts';
 import { ListenScheduler } from './listen.ts';
@@ -79,6 +79,9 @@ export interface RunnerOptions {
   mcp?: GroupToolServer;                                      // group tools over MCP for ACP agents
   defs?: { library: DefinitionLibrary; models: ModelLookup }; // AI member definitions
   nodeModels?: (nodeId: string) => Catalog | undefined;        // what a computer can run, as last reported
+  ensureNodeModels?: (nodeId: string) => Promise<Catalog | undefined>;
+  nodeDefs?: (nodeId: string) => NodeDefsSnapshot | undefined; // role definitions stored on that node's disk
+  refreshNodeDefs?: (nodeId: string) => Promise<NodeDefsSnapshot | undefined>;
   triage?: () => Triage | null;                               // listening in: who decides (null = the owner itself)
   worktreeRoot?: string;                                      // AI members' git worktrees; default <dataDir>/wt
   protectedPaths?: string[];                                  // AgentChat's own data: file tools may not touch it
@@ -96,6 +99,9 @@ export class AgentRunner {
   private conflictTries = new Map<string, number>(); // memberId → turns that ended with conflicts left
   private host: AgentHost;
   private nodeModels: (nodeId: string) => Catalog | undefined;
+  private ensureNodeModels: (nodeId: string) => Promise<Catalog | undefined>;
+  private nodeDefs: (nodeId: string) => NodeDefsSnapshot | undefined;
+  private refreshNodeDefs: (nodeId: string) => Promise<NodeDefsSnapshot | undefined>;
   private approvals = new Map<string, (ok: boolean, edits?: MemberEdits) => void>();
   private approvalAudit = new Map<string, number>(); // approval id → audit row
   private unclaimed = new Map<string, { timer: NodeJS.Timeout; names: Set<string> }>(); // groupId →
@@ -119,6 +125,9 @@ export class AgentRunner {
     opts: RunnerOptions = {}) {
     this.defs = opts.defs;
     this.nodeModels = opts.nodeModels ?? (() => undefined);
+    this.ensureNodeModels = opts.ensureNodeModels ?? (async () => undefined);
+    this.nodeDefs = opts.nodeDefs ?? (() => undefined);
+    this.refreshNodeDefs = opts.refreshNodeDefs ?? (async () => undefined);
     const triage = opts.triage ?? (() => null);
     this.listen = new ListenScheduler({
       store,
@@ -154,6 +163,15 @@ export class AgentRunner {
     return this.store.memberDirs(me.id).map(d => d.path);
   }
 
+  private defOpts(nodeId: string | null | undefined, userId?: string): LibraryOpts {
+    const data = nodeId ? this.nodeDefs(nodeId) : undefined;
+    const isolateBuiltinsFromGlobal = !!userId && !this.store.isOwnerUser(userId);
+    return {
+      ...(data && nodeId ? { nodeDefs: { nodeId, nodeName: '', data } } : {}),
+      ...(isolateBuiltinsFromGlobal ? { isolateBuiltinsFromGlobal: true } : {}),
+    };
+  }
+
   private refreshDefinition(memberId: string, projectDirs: string[]): { snapshot: DefSnapshot; skills: SkillInfo[]; instructionsChanged: boolean } | null {
     const agent = this.store.getAgent(memberId);
     if (!agent.defId || !agent.snapshot) return null;
@@ -161,27 +179,44 @@ export class AgentRunner {
     // Created by the owner and not saved yet: it lives only in this group.
     if (prev.scope === 'group') return { snapshot: prev, skills: [], instructionsChanged: false };
     const lib = this.defs;
-    // A personal role is read from its owner's folder on every turn.
-    const userId = (agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.userId : undefined) ?? prev.userId;
+    // Resolve ownership consistently with ownerActions so non-owners' built-in
+    // roles never inherit the Hub owner's ~/.agentchat global overrides.
+    const userId = (agent.myAgentId ? this.store.myAgentOf(agent.myAgentId)?.userId : undefined)
+      ?? prev.userId ?? agent.agentOwnerId ?? prev.addedBy
+      ?? (this.store.owner(agent.groupId)?.id === memberId ? this.store.ownerBy(agent.groupId) ?? undefined : undefined);
     // An AI on someone's computer is judged by what that computer can run, not by the Hub's list.
     const nodeId = this.store.nodeOfMember(memberId);
     const nodeCatalog = nodeId ? this.nodeModels(nodeId) : undefined;
-    if (nodeId && !nodeCatalog) return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, projectDirs, userId) : [], instructionsChanged: false };
+    const opts = this.defOpts(nodeId, userId);
+    if (nodeId && !nodeCatalog) return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, projectDirs, userId, opts) : [], instructionsChanged: false };
     const lookup = nodeCatalog ? catalogLookup(() => nodeCatalog) : lib?.models;
-    const info = lib && lookup ? lib.library.resolve(agent.defId, projectDirs, lookup, userId) ?? null : null;
-    const model = info?.model ? lookup!.get(info.model) : undefined;
-    if (!lib || !info || info.problems.length || !model) {
+    const resolveOpts: LibraryOpts = { ...opts, ...(prev.modelPinned ? { lenientModel: true } : {}) };
+    let info = lib && lookup ? lib.library.resolve(agent.defId, projectDirs, lookup, userId, resolveOpts) ?? null : null;
+    // If an owner saved a personal def on Hub disk before pairing a node, fall back only for Hub owner.
+    if (!info && lib && lookup && opts.nodeDefs && userId && this.store.isOwnerUser(userId)) {
+      info = lib.library.resolve(agent.defId, projectDirs, lookup, userId, prev.modelPinned ? { lenientModel: true } : {}) ?? null;
+    }
+    const pinnedModel: AgentModel | undefined = prev.modelPinned
+      ? (lookup?.get(prev.model) ?? {
+          id: prev.model, model: agent.model ?? prev.model, runtime: agent.runtime ?? 'claude-code',
+          provider: '', client: '', efforts: [], defaultEffort: prev.effort ?? '',
+        })
+      : undefined;
+    const model = pinnedModel ?? (info?.model ? lookup!.get(info.model) : undefined);
+    if (!lib || !info || (!prev.modelPinned && info.problems.length) || !model) {
       const why = !info ? '定义文件找不到了' : `定义文件有问题：${info.problems.join('；')}`;
       if (this.defNoticed.get(memberId) !== why) {
         this.defNoticed.set(memberId, why);
         this.post(agent.groupId, `⚠ ${agent.name} 的${why}，继续使用上次读到的设置（${prev.model}）。`);
       }
-      return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, projectDirs, userId) : [], instructionsChanged: false };
+      return { snapshot: prev, skills: lib ? lib.library.skillsFor(prev, projectDirs, userId, opts) : [], instructionsChanged: false };
     }
     this.defNoticed.delete(memberId);
+    const effectiveEffort = prev.modelPinned ? prev.effort : info.effort;
     const snapshot: DefSnapshot = {
       scope: info.scope, name: agent.name, description: info.description, access: info.access, avatar: info.avatar,
-      instructions: info.instructions, skills: info.skills, model: model.id, effort: info.effort,
+      instructions: info.instructions, skills: info.skills, model: model.id, effort: effectiveEffort,
+      ...(prev.modelPinned ? { modelPinned: true } : {}),
       ...(info.scope === 'personal' && userId ? { userId } : {}),
       ...(prev.addedBy ? { addedBy: prev.addedBy } : {}),
       ...(prev.sourceMyAgentId ? { sourceMyAgentId: prev.sourceMyAgentId } : {}),
@@ -189,15 +224,15 @@ export class AgentRunner {
       ...(prev.shareDiff !== undefined ? { shareDiff: prev.shareDiff } : {}),
       ...(prev.groupBudgetUsd !== undefined ? { groupBudgetUsd: prev.groupBudgetUsd } : {}),
     };
-    if (model.runtime !== agent.runtime && agent.sessionId) {
+    if (!prev.modelPinned && model.runtime !== agent.runtime && agent.sessionId) {
       // Another program now runs this member: its old conversation cannot be
       // continued, so it starts over with the recent chat history.
       this.store.setAgentSession(memberId, null);
       this.store.resetLastSeen(memberId, 0);
       this.post(agent.groupId, `ℹ ${agent.name} 改用 ${model.id}（${model.client}），开始新的会话。`);
     }
-    this.store.updateAgentDef(memberId, snapshot, model, info.effort);
-    return { snapshot, skills: lib.library.skillsFor(info, projectDirs, userId), instructionsChanged: prev.instructions !== info.instructions };
+    this.store.updateAgentDef(memberId, snapshot, model, effectiveEffort);
+    return { snapshot, skills: lib.library.skillsFor(info, projectDirs, userId, opts), instructionsChanged: prev.instructions !== info.instructions };
   }
 
   close(): void {
@@ -672,8 +707,11 @@ export class AgentRunner {
 
   private lookupFor(nodeId?: string | null): ModelLookup | undefined {
     if (!this.defs) return undefined;
-    const nodeCatalog = nodeId ? this.nodeModels(nodeId) : undefined;
-    return nodeCatalog ? catalogLookup(() => nodeCatalog) : this.defs.models;
+    if (nodeId) {
+      const nodeCatalog = this.nodeModels(nodeId);
+      return nodeCatalog ? catalogLookup(() => nodeCatalog) : undefined;
+    }
+    return this.defs.models;
   }
 
   // Definitions the owner could pull in: effective, usable, not in the group yet.
@@ -684,7 +722,7 @@ export class AgentRunner {
     const lookup = this.lookupFor(nodeId);
     if (!lookup) return [];
     const names = new Set(this.store.members(groupId).map(m => m.name));
-    return this.defs.library.library(projectDirs, lookup, userId).agents
+    return this.defs.library.library(projectDirs, lookup, userId, this.defOpts(nodeId, userId)).agents
       .filter(a => !a.shadowedBy && a.id !== CAPTAIN_DEF && !a.problems.length && a.model && !names.has(a.name));
   }
 
@@ -845,6 +883,15 @@ export class AgentRunner {
     const group = this.store.getGroup(groupId, '');
     const me = this.store.getMember(groupId, memberId);
     const projectDirs = this.defDirs(me);
+    // For remote-node members, ensure the node's model catalog is ready and pull
+    // fresh personal definitions from the node disk before refreshing or prompting.
+    const memberNodeId = this.store.nodeOfMember(memberId);
+    if (memberNodeId) {
+      await Promise.all([
+        this.ensureNodeModels(memberNodeId).catch(() => {}),
+        this.store.getAgent(memberId).defId ? this.refreshNodeDefs(memberNodeId).catch(() => {}) : Promise.resolve(),
+      ]);
+    }
     // A member from a definition file: read the file again (it may have changed).
     const def = this.refreshDefinition(memberId, projectDirs);
     const agent = this.store.getAgent(memberId);

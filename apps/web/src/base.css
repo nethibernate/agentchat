@@ -1408,6 +1408,8 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .chip-btn.primary-chip { color: var(--ac-accent-ink); border-color: color-mix(in srgb, var(--ac-accent) 45%, transparent); background: var(--ac-accent-soft); }
 .dir-add-bar { display: flex; gap: 6px; flex-wrap: wrap; }
 .member-dir-box { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--ac-line); }
+.member-model-picks { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.member-model-picks .dir-row select { max-width: 65%; }
 .adv-box { margin: 4px 0 14px; border: 1px solid var(--ac-line); border-radius: var(--ac-radius); background: var(--ac-sunk); }
 .adv-box > summary { padding: 9px 12px; font-size: 12.5px; font-weight: 500; color: var(--ac-ink-2); cursor: pointer; user-select: none; list-style: none; display: flex; align-items: center; gap: 6px; }
 .adv-box > summary::-webkit-details-marker { display: none; }

@@ -24,9 +24,9 @@ import { ApiAdapter } from './agents/api.ts';
 import { GroupToolServer } from './agents/mcp-http.ts';
 import { LanShare } from './share.ts';
 import { Throttle } from './throttle.ts';
-import { composeDef, DefinitionLibrary, ID_RULE, type ModelLookup } from './agents/library.ts';
-import type { TagOverrides } from './agents/model-meta.ts';
-import { apiTriage, claudeTriage, TRIAGE_DEFAULTS, type Triage } from './agents/triage.ts';
+import { catalogLookup, composeDef, DefinitionLibrary, ID_RULE, type LibraryOpts, type ModelLookup } from './agents/library.ts';
+import { pickAutoTriageModel, type TagOverrides } from './agents/model-meta.ts';
+import { adapterTriage, apiTriage, claudeTriage, type Triage } from './agents/triage.ts';
 import { registerAuthRoutes } from './auth-routes.ts';
 import { registerDefRoutes } from './defs-routes.ts';
 import { registerDocRoutes } from './doc-routes.ts';
@@ -111,17 +111,14 @@ export async function buildApp(opts: AppOptions) {
     all: () => catalog.snapshot().models,
     available: m => catalog.snapshot().runtimes.find(r => r.runtime === m.runtime)?.available ?? true,
   };
-  // Listening triage: a cheap model on Claude Code or an API. Setting
-  // listen_model: '' = pick automatically, 'none' = the owner decides itself.
-  const triageModels = () => catalog.snapshot().models.filter(m => ['claude-code', 'api'].includes(runtimeKind(m.runtime)) && models.available(m));
+  // Listening triage: any available model across every runtime (Claude Code,
+  // Codex, Kiro, Antigravity, API). listen_model: '' = auto, 'none' = owner decides itself.
+  const triageModels = () => catalog.snapshot().models.filter(m => !!adapters[runtimeKind(m.runtime)] && models.available(m));
   const listenModel = (): AgentModel | null => {
     const value = auth.getSetting('listen_model') ?? '';
     if (value === 'none') return null;
     const options = triageModels();
-    return options.find(m => m.id === value)
-      ?? TRIAGE_DEFAULTS.map(id => options.find(m => m.id === id)).find(m => !!m)
-      ?? options.find(m => m.runtime === 'claude-code' && /haiku/i.test(m.id))
-      ?? null;
+    return options.find(m => m.id === value) ?? pickAutoTriageModel(options);
   };
   const listenModelState = () => ({
     value: auth.getSetting('listen_model') ?? '',
@@ -133,9 +130,14 @@ export async function buildApp(opts: AppOptions) {
     if (opts.triage !== undefined || opts.adapters) return opts.triage ?? null;
     const m = listenModel();
     if (!m) return null;
-    if (runtimeKind(m.runtime) !== 'api') return claudeTriage(m);
-    const cfg = catalog.apiConfig(m.runtime);
-    return cfg ? apiTriage(cfg, m) : null;
+    const kind = runtimeKind(m.runtime);
+    if (kind === 'claude-code') return claudeTriage(m);
+    if (kind === 'api') {
+      const cfg = catalog.apiConfig(m.runtime);
+      return cfg ? apiTriage(cfg, m) : null;
+    }
+    const adapter = adapters[kind];
+    return adapter ? adapterTriage(adapter, m) : null;
   };
   const protectedPaths = [
     ...(opts.dbFile === ':memory:' ? [] : ['', '-wal', '-shm', '-journal'].map(s => resolve(opts.dbFile) + s)),
@@ -149,6 +151,9 @@ export async function buildApp(opts: AppOptions) {
   const runner = new AgentRunner(store, hub, adapters, dataDir, {
     mcp, defs: { library, models }, triage, host: new RoutingHost(store, localHost, new RemoteHost(store, nodes)),
     nodeModels: id => nodes.models(id),
+    ensureNodeModels: id => nodes.ensureModels(id),
+    nodeDefs: id => nodes.defs(id),
+    refreshNodeDefs: id => nodes.refreshDefs(id),
   });
   // A computer came online or went offline: groups with its AIs show it.
   nodes.onChange = nodeId => {
@@ -308,7 +313,7 @@ export async function buildApp(opts: AppOptions) {
   registerAuthRoutes(app, { auth, hub, share, throttle, cookieName: COOKIE, serverId, localIp: local, checkThrottle, setSession, requireUser, requireOwner });
 
   // ---- AI member definitions ----
-  registerDefRoutes(app, { store, library, models, requireUser });
+  registerDefRoutes(app, { store, library, models, nodes, requireUser });
 
   // ---- themes ----
   registerThemeRoutes(app, { auth, themes, requireUser, requireOwner });
@@ -447,6 +452,7 @@ export async function buildApp(opts: AppOptions) {
         provider: z.string().max(100).default(''), client: z.string().max(100).default(''),
         efforts: z.array(z.string().max(20)).max(20).default([]), defaultEffort: z.string().max(20).default(''),
       }).optional(),
+      modelPinned: z.boolean().optional(),
     }).parse(req.body);
     const agent = store.getMyAgent(user.id, body.agentId);
     if (agent.nodeId && store.nodeById(agent.nodeId)?.deleted) {
@@ -470,14 +476,17 @@ export async function buildApp(opts: AppOptions) {
       }
       return { path: d.path, isGitRepo: d.isGitRepo, mode, access, base: '', branch: '', sparse: [] };
     });
-    const d = library.resolve(agent.defId, agent.dirs.map(x => x.path), models, user.id, { lenientModel: true });
+    const { def: d, lookup: defLookup } = await resolveUserDef(agent.defId, agent.nodeId ? [] : agent.dirs.map(x => x.path), user, { nodeId: agent.nodeId, lenientModel: true });
     if (!d) throw new HttpError(400, `找不到 ${agent.name} 的 AI 成员定义：${agent.defId}`);
     if (d.problems.length) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
-    const model = body.model as AgentModel | undefined ?? catalog.get(d.model ?? '');
+    const model = (body.model as AgentModel | undefined) ?? (d.model ? (defLookup.get(d.model) ?? catalog.get(d.model)) : undefined);
     if (!model) throw new HttpError(400, `「${d.name}」的模型 ${d.model ?? '（没写）'} 不在请求里，这台 Hub 上也不认识。先在「我的 AI」里重新选一个模型`);
+    const modelPinned = !!body.modelPinned || (!!body.model && !!d.model && body.model.id !== d.model);
     const snapshot = {
       scope: d.scope, name: agent.name, description: d.description, access: d.access, avatar: agent.avatar || d.avatar,
-      instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort, ...(d.scope === 'personal' ? { userId: user.id } : {}),
+      instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort,
+      ...(modelPinned ? { modelPinned: true } : {}),
+      ...(d.scope === 'personal' ? { userId: user.id } : {}),
     };
     const msgs = store.addAgents(id, [{
       model, effort: body.effort, def: { id: d.id, snapshot }, myAgentId: agent.id, nodeId: agent.nodeId, addedBy: user.id, dirs: plan,
@@ -495,24 +504,102 @@ export async function buildApp(opts: AppOptions) {
   // ---- groups ----
   app.get('/api/groups', async req => ({ groups: store.listGroups(requireUser(req).id) }));
 
-  // An AI member definition (by id) resolved against project dirs + personal/global/builtin, ready for store.addAgents.
-  const defPick = (defId: string, projectDirs: string[], effort?: string, userId?: string, addedBy?: string) => {
-    const d = library.resolve(defId, projectDirs, models, userId);
+  // Node-first role definition resolution for a user (used when creating groups, setting owner, or adding members).
+  const resolveUserDef = async (
+    defId: string,
+    projectDirs: string[],
+    user: User,
+    defOpts: { nodeId?: string | null; lenientModel?: boolean } = {},
+  ) => {
+    const conn = defOpts.nodeId
+      ? nodes.get(defOpts.nodeId)
+      : (user.role !== 'owner' ? nodes.onlineForUser(user.id) : undefined);
+    const nodeSnap = conn ? await nodes.refreshDefs(conn.nodeId) : undefined;
+    const nodeCat = conn ? await nodes.ensureModels(conn.nodeId) : undefined;
+    const lookup = nodeCat?.models.length ? catalogLookup(() => nodeCat) : models;
+    const opts: LibraryOpts = {
+      ...(defOpts.lenientModel ? { lenientModel: true } : {}),
+      ...(conn && nodeSnap ? { nodeDefs: { nodeId: conn.nodeId, nodeName: conn.name, data: nodeSnap } } : {}),
+      ...(user.role !== 'owner' ? { isolateBuiltinsFromGlobal: true } : {}),
+    };
+    let def = library.resolve(defId, projectDirs, lookup, user.id, opts);
+    // Hub owner fallback when they saved a personal def on Hub disk before pairing a node.
+    if (!def && opts.nodeDefs && user.role === 'owner') {
+      def = library.resolve(defId, projectDirs, lookup, user.id, defOpts.lenientModel ? { lenientModel: true } : {});
+    }
+    return { def, lookup };
+  };
+
+  // An AI member definition (by id) resolved against node/project/personal/global/builtin,
+  // with optional on-the-spot `modelId` override (marks `modelPinned: true`).
+  const defPick = async (
+    defId: string,
+    projectDirs: string[],
+    user: User,
+    pickOpts: { effort?: string; modelId?: string; nodeId?: string | null } = {},
+  ) => {
+    const { def: d, lookup } = await resolveUserDef(defId, projectDirs, user, {
+      nodeId: pickOpts.nodeId,
+      lenientModel: !!pickOpts.modelId,
+    });
     if (!d) throw new HttpError(400, `找不到 AI 成员定义：${defId}`);
+    if (pickOpts.modelId) {
+      const override = pickOpts.nodeId ? lookup.get(pickOpts.modelId) : (lookup.get(pickOpts.modelId) ?? catalog.get(pickOpts.modelId));
+      if (!override) throw new HttpError(400, `未知模型：${pickOpts.modelId}`);
+      if (!lookup.available(override) && (pickOpts.nodeId || !models.available(override))) {
+        throw new HttpError(400, `${pickOpts.modelId} 当前不可用`);
+      }
+      const eff = pickOpts.effort ?? (override.efforts.length ? (d.effort && override.efforts.includes(d.effort) ? d.effort : override.defaultEffort) : '');
+      return {
+        model: override,
+        effort: eff,
+        def: {
+          id: d.id,
+          snapshot: {
+            scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions,
+            skills: d.skills, model: override.id, modelPinned: true, effort: eff,
+            ...(d.scope === 'personal' ? { userId: user.id } : {}),
+            addedBy: user.id,
+          },
+        },
+      };
+    }
     if (d.problems.length || !d.model) throw new HttpError(400, `${d.name} 现在不能用：${d.problems.join('；')}`);
-    const model = catalog.get(d.model)!;
+    const model = pickOpts.nodeId ? lookup.get(d.model) : (lookup.get(d.model) ?? catalog.get(d.model));
+    if (!model) throw new HttpError(400, `找不到模型：${d.model}`);
     return {
-      model, effort,
+      model, effort: pickOpts.effort,
       def: {
         id: d.id,
         snapshot: {
           scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions,
           skills: d.skills, model: model.id, effort: d.effort,
-          ...(d.scope === 'personal' && userId ? { userId } : {}),
-          ...(addedBy ? { addedBy } : {}),
+          ...(d.scope === 'personal' ? { userId: user.id } : {}),
+          addedBy: user.id,
         },
       },
     };
+  };
+
+  // Node-first target selection for a def-based group owner: if the caller named a
+  // node, verify ownership & connectivity; if a non-owner omitted nodeId while
+  // having paired node(s), bind to their online node so the owner AI runs on
+  // their own computer instead of falling back to the Hub host.
+  const resolveOwnerNodeId = (user: User, explicit: string | null | undefined): string | null => {
+    if (explicit) {
+      store.getNode(user.id, explicit);
+      if (!nodes.get(explicit)) throw new HttpError(409, '所选电脑节点当前不在线，请先启动你的桌面客户端后再试');
+      return explicit;
+    }
+    if (user.role !== 'owner') {
+      const list = store.listNodes(user.id);
+      if (list.length > 0) {
+        const online = nodes.onlineForUser(user.id);
+        if (!online) throw new HttpError(409, `「${list[0]!.name}」当前不在线，请先启动你的桌面客户端，或暂不设群主`);
+        return online.nodeId;
+      }
+    }
+    return null;
   };
 
   // ---- group owner (orchestrator): optional, at most one ----
@@ -526,6 +613,7 @@ export async function buildApp(opts: AppOptions) {
     const body = z.object({
       def: z.string().optional(),
       memberId: z.string().optional(),
+      modelId: z.string().optional(),
       effort: z.string().optional(),
       dirs: z.array(dirInputItem).max(20).optional(),
       nodeId: z.string().nullable().optional(),
@@ -535,11 +623,11 @@ export async function buildApp(opts: AppOptions) {
     const msgs: Message[] = [];
     let memberId = body.memberId;
     if (body.def) {
-      const nodeId = body.nodeId ?? null;
+      const nodeId = resolveOwnerNodeId(user, body.nodeId);
       const fallbackBranch = group.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
       const dirs = await resolveMemberDirs(user, nodeId, body.dirs ?? [], fallbackBranch);
       const projDirs = [...dirs.filter(() => !nodeId).map(d => d.path), ...groupProjectDirs(id)];
-      const pick = defPick(body.def, projDirs, body.effort, user.id, user.id);
+      const pick = await defPick(body.def, projDirs, user, { effort: body.effort, modelId: body.modelId, nodeId });
       if (store.members(id).some(m => m.kind === 'agent' && m.name === pick.def.snapshot.name)) {
         throw new HttpError(409, `群里已经有叫 ${pick.def.snapshot.name} 的成员`);
       }
@@ -577,9 +665,10 @@ export async function buildApp(opts: AppOptions) {
       permission: tier.optional(),
       collabFlow: z.boolean().default(false),
       featureBranch: z.string().trim().max(200).optional(),
-      // Optional initial owner AI (e.g. captain or any role), with optional working dirs.
+      // Optional initial owner AI (e.g. captain or any role), with optional working dirs and model override.
       owner: z.object({
         def: z.string(),
+        modelId: z.string().optional(),
         effort: z.string().optional(),
         dirs: z.array(dirInputItem).max(20).optional(),
         nodeId: z.string().nullable().optional(),
@@ -588,6 +677,7 @@ export async function buildApp(opts: AppOptions) {
       agents: z.array(z.object({
         id: z.string().optional(),
         def: z.string().optional(),
+        modelId: z.string().optional(),
         effort: z.string().optional(),
         dirs: z.array(dirInputItem).max(20).optional(),
         nodeId: z.string().nullable().optional(),
@@ -606,13 +696,13 @@ export async function buildApp(opts: AppOptions) {
       throw new HttpError(403, '只有创建者可以添加本机共享 AI；建群后可以从「我的 AI」拉入你的 AI');
     }
     const tempBranch = body.featureBranch?.trim() || 'agentchat/group';
-    const ownerNodeId = body.owner?.nodeId ?? null;
+    const ownerNodeId = body.owner ? resolveOwnerNodeId(user, body.owner.nodeId) : null;
     const ownerDirs = body.owner ? await resolveMemberDirs(user, ownerNodeId, body.owner.dirs ?? [], tempBranch) : [];
     const ownerPick = body.owner
-      ? defPick(body.owner.def, ownerNodeId ? [] : ownerDirs.map(d => d.path), body.owner.effort, user.id, user.id)
+      ? await defPick(body.owner.def, ownerNodeId ? [] : ownerDirs.map(d => d.path), user, { effort: body.owner.effort, modelId: body.owner.modelId, nodeId: ownerNodeId })
       : null;
 
-    const agentPlans: { pick: { model: AgentModel; effort?: string; def?: { id: string; snapshot: ReturnType<typeof defPick>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[] }[] = [];
+    const agentPlans: { pick: { model: AgentModel; effort?: string; def?: { id: string; snapshot: Awaited<ReturnType<typeof defPick>>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[] }[] = [];
     if (body.agents?.length) {
       if (body.agents.some(a => a.id && !catalog.get(a.id))) await catalog.refreshIfStale();
       const catalogNow = catalog.snapshot();
@@ -620,7 +710,7 @@ export async function buildApp(opts: AppOptions) {
         const nodeId = a.nodeId ?? null;
         const dirs = await resolveMemberDirs(user, nodeId, a.dirs ?? [], tempBranch);
         if (a.def) {
-          agentPlans.push({ pick: defPick(a.def, nodeId ? [] : dirs.map(d => d.path), a.effort, user.id, user.id), nodeId, dirs });
+          agentPlans.push({ pick: await defPick(a.def, nodeId ? [] : dirs.map(d => d.path), user, { effort: a.effort, modelId: a.modelId, nodeId }), nodeId, dirs });
         } else {
           const model = catalog.get(a.id!);
           if (!model) throw new HttpError(400, `未知模型：${a.id}`);
@@ -739,6 +829,7 @@ export async function buildApp(opts: AppOptions) {
       agents: z.array(z.object({
         id: z.string().optional(),
         def: z.string().optional(),
+        modelId: z.string().optional(),
         effort: z.string().optional(),
         dirs: z.array(dirInputItem).max(20).optional(),
         nodeId: z.string().nullable().optional(),
@@ -765,7 +856,7 @@ export async function buildApp(opts: AppOptions) {
       const dirs = await resolveMemberDirs(user, nodeId, a.dirs ?? [], fallbackBranch);
       if (a.def) {
         const projDirs = [...(nodeId ? [] : dirs.map(d => d.path)), ...baseProjDirs];
-        picks.push({ ...defPick(a.def, projDirs, a.effort, user.id, user.id), nodeId, addedBy: user.id, dirs });
+        picks.push({ ...await defPick(a.def, projDirs, user, { effort: a.effort, modelId: a.modelId, nodeId }), nodeId, addedBy: user.id, dirs });
       } else {
         const model = catalog.get(a.id!);
         if (!model) throw new HttpError(400, `未知模型：${a.id}`);
@@ -797,7 +888,11 @@ export async function buildApp(opts: AppOptions) {
     if (!canEditMember) throw new HttpError(403, '只有这个 AI 的主人或创建者可以修改它的设置');
     const msgs: Message[] = [];
     if (body.effort !== undefined) {
-      msgs.push(store.setEffort(id, memberId, body.effort, actor, catalog.get(target.def?.modelId ?? target.name)));
+      const mNodeId = store.nodeOfMember(memberId);
+      const modelKey = target.def?.modelId ?? target.name;
+      const nodeCat = mNodeId ? await nodes.ensureModels(mNodeId) : undefined;
+      const modelMeta = nodeCat?.models.find(m => m.id === modelKey) ?? catalog.get(modelKey);
+      msgs.push(store.setEffort(id, memberId, body.effort, actor, modelMeta));
     }
     if (body.dirs !== undefined) {
       if (target.agentOwnerId && target.agentOwnerId !== user.id) {
@@ -940,7 +1035,13 @@ export async function buildApp(opts: AppOptions) {
 
   // Which model decides whether the owner listens in on people's un-@ messages.
   app.get('/api/listen-model', async req => {
-    requireUser(req);
+    const user = requireUser(req);
+    const q = z.object({ refresh: z.string().optional() }).parse(req.query);
+    const force = (q.refresh === '1' || q.refresh === 'true') && user.role === 'owner' && (opts.detectRuntimes ?? !opts.adapters);
+    await Promise.race([
+      force ? catalog.refresh().catch(() => {}) : catalog.refreshIfStale(),
+      new Promise<void>(r => { const t = setTimeout(r, force ? 15_000 : 8_000); t.unref?.(); }),
+    ]);
     return listenModelState();
   });
 

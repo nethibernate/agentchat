@@ -58,6 +58,7 @@ export interface DefSnapshot {
   instructions: string;
   skills: string[];
   model: string;       // catalog id
+  modelPinned?: boolean; // true when the person explicitly chose a model on join (do not overwrite on role file edits)
   effort: string;
   userId?: string;     // scope 'personal': whose role it is, so later turns read the same file
   addedBy?: string;    // user who brought this def-based member into the group

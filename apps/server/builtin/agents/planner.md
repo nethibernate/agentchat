@@ -1,7 +1,7 @@
 ---
 name: 策划
 description: 整理需求方案、配置表结构、验收标准与文档，对齐前后端口径
-model: [claude-opus-5.5, codex-6.2-sol, deepseek-v4-pro]
+tier: top
 effort: high
 access: write
 avatar: custard

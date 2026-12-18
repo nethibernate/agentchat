@@ -59,20 +59,45 @@ export function priceFor(model: string): ModelPrice | undefined {
 const T = (capability: ModelTags['capability'], cost: ModelTags['cost'], speed: ModelTags['speed'], context: string, strengths: string[], note = ''): ModelTags =>
   ({ capability, cost, speed, context, strengths, note });
 
-// What is known about each family, used until you change it.
+// What is known about each family, used until you change it. Every runtime
+// (Claude Code, Codex, Kiro, Antigravity, API) is evaluated with the same scale.
 export function defaultTags(m: AgentModel): ModelTags {
   const id = m.id.toLowerCase();
-  if (id.includes('opus')) return T('top', 'high', 'slow', '1M', ['架构设计', '疑难问题', '关键代码', '方案']);
-  if (id.includes('fable')) return T('top', 'high', 'medium', '1M', ['复杂任务', '长链路推理']);
-  if (id.includes('sonnet')) return T('strong', 'medium', 'medium', '1M', ['日常开发', '前端', '测试', '重构']);
-  if (id.includes('haiku')) return T('standard', 'low', 'fast', '200k', ['文档', '简单修改', '整理']);
-  if (id.includes('deepseek-v4-pro')) return T('strong', 'low', 'medium', '1M', ['日常开发', '推理', '第二意见']);
+  const credits = m.runtime.startsWith('acp:') ? Number((m.note ?? '').match(/([\d.]+)x/)?.[1] ?? 0) : 0;
+  const acpCost = (fallback: ModelTags['cost']): ModelTags['cost'] =>
+    !credits ? fallback : credits >= 2 ? 'high' : credits >= 1 ? 'medium' : credits >= 0.3 ? 'low' : 'very-low';
+
+  if (id.includes('opus')) return T('top', acpCost('high'), 'slow', '1M', ['架构设计', '疑难问题', '关键代码', '方案'], m.note ?? '');
+  if (id.includes('fable')) return T('top', acpCost('high'), 'medium', '1M', ['复杂任务', '长链路推理'], m.note ?? '');
+  if (id.includes('sonnet')) return T('strong', acpCost('medium'), 'medium', '1M', ['日常开发', '前端', '测试', '重构'], m.note ?? '');
+  if (id.includes('haiku')) return T('standard', acpCost('low'), 'fast', '200k', ['文档', '简单修改', '整理'], m.note ?? '');
+  if (id.includes('deepseek-v4-pro') || id.includes('deepseek-reasoner')) return T('strong', 'low', 'medium', '1M', ['日常开发', '推理', '第二意见']);
   if (id.includes('deepseek')) return T('standard', 'very-low', 'fast', '1M', ['大批量简单活', '文档', '测试']);
-  if (m.runtime === 'codex') return T(id.includes('image') ? 'standard' : 'strong', 'subscription', 'medium', '', ['代码审查', '交叉验证', '另一家模型的视角']);
+  if (m.runtime === 'codex') {
+    const isLight = /(?:^|[-_])(mini|nano|image)(?:$|[-_\d])/i.test(id);
+    const isTop = !isLight && /(?:5\.|pro|max|codex)/i.test(id);
+    return T(isTop ? 'top' : isLight ? 'standard' : 'strong', 'subscription', isLight ? 'fast' : 'medium', '', isLight ? ['快速修改', '测试', '文档'] : ['架构设计', '代码编写', '代码审查', '交叉验证']);
+  }
+  if (id.includes('gemini') || m.runtime === 'acp:antigravity') {
+    const isLite = /flash-lite|lite|nano/i.test(id);
+    const isFlash = /flash|mini/i.test(id);
+    const isPro = /pro|ultra/i.test(id);
+    return T(
+      isPro ? 'top' : isLite ? 'light' : isFlash ? 'standard' : 'strong',
+      acpCost(isLite || isFlash ? 'low' : 'medium'),
+      isLite || isFlash ? 'fast' : 'medium',
+      '1M',
+      isLite || isFlash ? ['快速响应', '文档', '日常修改'] : ['架构设计', '复杂推理', '全栈开发'],
+      m.note ?? '',
+    );
+  }
+  if (/(?:^|[-_])(nano|lite)(?:$|[-_\d])/i.test(id)) return T('light', acpCost('very-low'), 'fast', '', ['快速响应', '文档', '简单修改'], m.note ?? '');
+  if (/(?:^|[-_])mini(?:$|[-_\d])/i.test(id)) return T('standard', acpCost('low'), 'fast', '', ['日常修改', '文档', '测试'], m.note ?? '');
+  if (/\bgpt-5|\bo[13](?:$|-)|\bgrok-4/i.test(id)) return T('top', acpCost('medium'), 'medium', '', ['架构设计', '复杂推理', '关键代码'], m.note ?? '');
+  if (/\bgpt-4|\bo4-mini|\bgrok|\bqwen.*(coder|max)/i.test(id)) return T('strong', acpCost('medium'), 'medium', '', ['日常开发', '代码编写', '审查'], m.note ?? '');
   if (m.runtime.startsWith('acp:')) {
-    const credits = Number((m.note ?? '').match(/([\d.]+)x/)?.[1] ?? 1);
-    const cost = credits >= 2 ? 'high' : credits >= 1 ? 'medium' : credits >= 0.3 ? 'low' : 'very-low';
-    return T(credits >= 2 ? 'strong' : credits >= 1 ? 'strong' : 'standard', cost, 'medium', '', ['另一家模型的视角'], m.note ?? '');
+    const cap: ModelTags['capability'] = credits >= 2 ? 'top' : credits >= 1 ? 'strong' : 'standard';
+    return T(cap, acpCost('medium'), 'medium', '', ['日常开发', '代码审查'], m.note ?? '');
   }
   return T('standard', 'medium', 'medium', '', []);
 }
@@ -80,14 +105,34 @@ export function defaultTags(m: AgentModel): ModelTags {
 // Edits are stored per model id and only for fields you changed.
 export type TagOverrides = Record<string, Partial<ModelTags> & { ownerUse?: boolean }>;
 
-// Models the owner may use for new members when you have not chosen: the
-// main Claude models and one cheap and one cross-check option.
-const DEFAULT_OWNER_USE = /^(claude-(opus|sonnet|haiku)-|deepseek-flash$|codex-6\.2-sol$)/;
-
+// All runtimes and models are equal by default: every available model is allowed
+// for the owner unless the user explicitly switches it off in Model Tags.
 export function withTags(m: AgentModel, o: TagOverrides): AgentModel {
   const own = o[m.id] ?? {};
   const { ownerUse, ...tagEdits } = own;
-  return { ...m, tags: { ...defaultTags(m), ...tagEdits }, ownerUse: ownerUse ?? DEFAULT_OWNER_USE.test(m.id) };
+  return { ...m, tags: { ...defaultTags(m), ...tagEdits }, ownerUse: ownerUse ?? true };
+}
+
+const COST_RANK: Record<ModelTags['cost'], number> = { 'very-low': 0, low: 1, subscription: 2, medium: 3, high: 4 };
+const SPEED_RANK: Record<ModelTags['speed'], number> = { fast: 0, medium: 1, slow: 2 };
+const TRIAGE_CAP_RANK: Record<ModelTags['capability'], number> = { light: 0, standard: 1, strong: 2, top: 3 };
+
+// Pick the cheapest & fastest model across all available runtimes for listening triage.
+export function pickAutoTriageModel(models: AgentModel[]): AgentModel | null {
+  if (!models.length) return null;
+  let best = models[0]!;
+  let bestKey = triageScore(best);
+  for (let i = 1; i < models.length; i++) {
+    const m = models[i]!;
+    const k = triageScore(m);
+    if (k < bestKey) { best = m; bestKey = k; }
+  }
+  return best;
+}
+
+function triageScore(m: AgentModel): number {
+  const t = m.tags ?? defaultTags(m);
+  return COST_RANK[t.cost] * 100 + SPEED_RANK[t.speed] * 10 + TRIAGE_CAP_RANK[t.capability];
 }
 
 // One line per model for the owner's prompt.

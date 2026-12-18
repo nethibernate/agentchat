@@ -51,14 +51,17 @@ function tokens(s: string): string[] {
 }
 
 const key = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
-export const insideAny = (p: string, roots: string[]) => roots.some(r => {
+export const insideAny = (p: string, roots: string[]) => !!p && roots.some(r => {
+  if (!r) return false;
   const rel = relative(key(r), key(p));
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 });
 export function longestRootMatch(p: string, roots: string[]): { root: string; len: number } | null {
+  if (!p) return null;
   const kp = key(p);
   let best: { root: string; len: number } | null = null;
   for (const r of roots) {
+    if (!r) continue;
     const kr = key(r);
     const rel = relative(kr, kp);
     if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {

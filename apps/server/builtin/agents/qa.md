@@ -1,7 +1,7 @@
 ---
 name: 测试
 description: 编写和运行自动化测试，复现、定位缺陷并验证验收标准
-model: [claude-sonnet-5.5, codex-6.2-sol, deepseek-v4-pro]
+tier: strong
 effort: medium
 access: write
 avatar: blueberry

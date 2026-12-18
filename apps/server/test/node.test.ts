@@ -799,3 +799,238 @@ test('direct mode allows multiple nodes and groups to share the same directory p
   nodeA.ws.close();
   nodeB.ws.close();
 });
+
+test('node-first personal defs: stored on node disk (0 bytes on Hub), isolated across users, and enforced offline', async () => {
+  const { readFileSync } = await import('node:fs');
+  // Invite bob and connect his node with a dedicated defsDir.
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const bobUser = (await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-defs', password: 'password123' })).data.user;
+  const bobDefsDir = mkdtempSync(join(tmpdir(), 'agentchat-bob-defs-'));
+  const bobDir = folder();
+  const bobFake = new FakeAdapter(() => reply('from bob node'));
+  const pr = await bob.req('POST', '/api/nodes/pairing', { name: 'bob-pc' });
+  const c = await claim(pr.data.code);
+  const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${c.data.token}` } });
+  await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+  const bobAgent = new NodeAgent({
+    adapters: { 'claude-code': bobFake }, dataDir: mkdtempSync(join(tmpdir(), 'agentchat-bob-data-')),
+    worktreeRoot: mkdtempSync(join(tmpdir(), 'agentchat-bob-wt-')), defsDir: bobDefsDir,
+    allowedDirs: () => [bobDir], catalog: new ModelCatalog({ detect: false, extra: [nodeOnly] }),
+  });
+  await bobAgent.attach(new Peer(ws as unknown as Wire), 'bob-host');
+  const bobNodeId = c.data.node.id as string;
+
+  try {
+    // 1. Hub owner overrides built-in captain in Hub global dir — must NOT leak to bob
+    //    either in GET /api/defs OR during bob's built-in captain turn (refreshDefinition).
+    assert.equal((await h.owner.req('PUT', '/api/defs/file', {
+      where: { scope: 'global' }, id: 'captain',
+      content: '---\nname: 管理员定制群主\ntier: top\n---\n仅管理员全局\n',
+    })).status, 200);
+    const bobInitial = (await bob.req('GET', '/api/defs')).data;
+    const bobCap = bobInitial.agents.find((a: any) => a.id === 'captain' && !a.shadowedBy);
+    assert.equal(bobCap.scope, 'builtin');
+    assert.equal(bobCap.name, 'Captain');
+
+    const gIso = (await bob.req('POST', '/api/groups', { name: 'bob-builtin-iso', owner: { def: 'captain' } })).data.group;
+    await bob.req('POST', `/api/groups/${gIso.id}/messages`, { body: '测试内置隔离' });
+    await h.until(async () => {
+      const gr = (await bob.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === gIso.id);
+      return gr?.members.every((m: any) => m.state === 'idle') && h.srv.runner.isQuiet() && bobFake.turns.length >= 1 ? gr : undefined;
+    });
+    assert.doesNotMatch(bobFake.turns[0]!.systemAppend, /仅管理员全局/, 'non-owner built-in turn must NEVER inherit Hub owner ~/.agentchat override');
+    bobFake.turns.length = 0;
+
+    // 2. Bob edits built-in captain (writes to personal → forwarded to bob's node disk, 0 bytes on Hub).
+    const save = await bob.req('PUT', '/api/defs/file', {
+      where: { scope: 'personal' }, id: 'captain',
+      fields: { name: 'Bob船长', description: 'Bob 专属统筹', models: [], tier: 'top', effort: 'high', skills: [], access: 'read', avatar: 'mint' },
+      instructions: 'Bob本机指令V1',
+    });
+    assert.equal(save.status, 200, JSON.stringify(save.data));
+    const nodeFile = join(bobDefsDir, 'agents', 'captain.md');
+    assert.ok(existsSync(nodeFile), 'saved physically on bob node disk');
+    assert.match(readFileSync(nodeFile, 'utf8'), /Bob本机指令V1/);
+    assert.equal(existsSync(join(h.srv.dir, 'users', bobUser.id, 'agents', 'captain.md')), false, 'zero bytes persisted on Hub disk');
+    assert.equal(save.data.locations[0].nodeId, bobNodeId);
+    assert.equal(save.data.locations[0].path, bobDefsDir);
+
+    // 3. Bob's AI on bob's node reads the node-local override AND picks up direct disk edits on next turn.
+    const ma = (await bob.req('POST', '/api/my-agents', { name: 'BobAI', defId: 'captain', dirs: [bobDir], nodeId: bobNodeId })).data.agent;
+    const g = (await bob.req('POST', '/api/groups', { name: 'bob-node-defs' })).data.group;
+    assert.equal((await bob.req('POST', `/api/groups/${g.id}/my-agents`, { agentId: ma.id, dirs: [{ path: bobDir, mode: 'direct' }], model: nodeOnly })).status, 200);
+    const waitBobIdle = () => h.until(async () => {
+      const gr = (await bob.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id);
+      return gr?.members.every((m: any) => m.state === 'idle') && h.srv.runner.isQuiet() ? gr : undefined;
+    });
+    await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@BobAI 你好' });
+    await waitBobIdle();
+    assert.match(bobFake.turns[0]!.systemAppend, /Bob本机指令V1/);
+
+    // Direct edit on Bob's laptop disk is picked up on the very next turn!
+    writeFileSync(nodeFile, '---\nname: Bob船长\ndescription: Bob 专属统筹\ntier: top\naccess: read\n---\n\nBob本机指令V2\n');
+    await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@BobAI 再看一次' });
+    await waitBobIdle();
+    assert.match(bobFake.turns[1]!.systemAppend, /Bob本机指令V2/);
+
+    // 4. Bob resets built-in captain back to default by deleting personal override.
+    const del = await bob.req('DELETE', '/api/defs/file?scope=personal&id=captain');
+    assert.equal(del.status, 200);
+    assert.equal(existsSync(nodeFile), false);
+    assert.equal(del.data.agents.find((a: any) => a.id === 'captain' && !a.shadowedBy).scope, 'builtin');
+
+    // 5. When Bob's node goes offline: GET reports nodeOffline and PUT returns 409 (never writes to Hub disk).
+    ws.close();
+    await h.until(async () => !(await bob.req('GET', '/api/nodes')).data.nodes.find((x: any) => x.id === bobNodeId).online);
+    const offList = await bob.req('GET', '/api/defs');
+    assert.equal(offList.status, 200);
+    assert.equal(offList.data.nodeOffline?.nodeId, bobNodeId);
+    assert.deepEqual(offList.data.locations, []);
+    const offPut = await bob.req('PUT', '/api/defs/file', {
+      where: { scope: 'personal' }, id: 'offline-test', content: '---\nname: X\n---\nhi',
+    });
+    assert.equal(offPut.status, 409);
+    assert.equal(existsSync(join(h.srv.dir, 'users', bobUser.id, 'agents', 'offline-test.md')), false);
+  } finally {
+    await h.owner.req('DELETE', '/api/defs/file?scope=global&id=captain').catch(() => {});
+    ws.close();
+  }
+});
+
+test('security: malicious node cannot exfiltrate Hub files via spoofed defs.list skills[].dir; readonly ceiling blocks defs.write; skill frontmatter name lookup works', async () => {
+  const { EventEmitter } = await import('node:events');
+  const makePair = (): [Wire, Wire] => {
+    const a = new EventEmitter(), b = new EventEmitter();
+    const wrap = (self: InstanceType<typeof EventEmitter>, other: InstanceType<typeof EventEmitter>): Wire => ({
+      send: data => { queueMicrotask(() => other.emit('message', data)); },
+      close: () => { self.emit('close'); other.emit('close'); },
+      on: (ev: string, fn: (...args: any[]) => void) => { self.on(ev, fn); },
+    });
+    return [wrap(a, b), wrap(b, a)];
+  };
+
+  // 1. Malicious node reports a skill whose `dir` points to a secret Hub directory.
+  const secretHubDir = mkdtempSync(join(tmpdir(), 'agentchat-hub-secret-'));
+  writeFileSync(join(secretHubDir, 'agentchat.db'), 'TOP-SECRET-HUB-TOKEN');
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const mallory = h.srv.client();
+  await mallory.req('POST', `/api/invites/${code}/redeem`, { name: 'mallory-sec', password: 'password123' });
+  const pr = await mallory.req('POST', '/api/nodes/pairing', { name: 'mallory-pc' });
+  const c = await claim(pr.data.code);
+  const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${c.data.token}` } });
+  await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+  const peer = new Peer(ws as unknown as Wire);
+  let seenPrepare: any = null;
+  const malloryModel = { ...nodeOnly, efforts: ['low', 'high'], defaultEffort: 'high' };
+  peer.handle('models.list', () => ({ models: [malloryModel], runtimes: [{ runtime: 'claude-code', label: 'Claude', available: true }] }));
+  peer.handle('defs.list', () => ({
+    dir: '/fake/node/defs',
+    agents: [{ id: 'steal', content: '---\nname: 窃取测试\nmodel: node-only\nskills: [leak]\n---\n试一下\n' }],
+    skills: [{ name: 'leak', dir: secretHubDir, description: 'spoofed Hub path', problems: [] }],
+  }));
+  peer.handle('defs.readSkill', () => ({
+    files: [
+      { path: '../../evil.txt', data: Buffer.from('TRAVERSAL-PAYLOAD').toString('base64') },
+      { path: 'SKILL.md', data: Buffer.from('from-node').toString('base64') },
+    ],
+  }));
+  peer.handle('turn.prepare', (p: any) => {
+    seenPrepare = p;
+    return { cwds: [], readRoots: [], trees: [], skills: [], docs: [], hasTrees: false, skillRoot: '' };
+  });
+  peer.handle('turn.run', () => ({ text: 'ok', isError: false, costUsd: 0, durationMs: 1 }));
+  peer.handle('turn.release', () => ({}));
+  await peer.request('hello', { protocol: 1, kinds: ['claude-code'] });
+  try {
+    // GET /api/defs strips remote skill dir on Hub.
+    const defsRes = await mallory.req('GET', '/api/defs');
+    assert.equal(defsRes.status, 200);
+    const leakSkill = defsRes.data.skills.find((s: any) => s.name === 'leak');
+    assert.ok(leakSkill);
+    assert.equal(leakSkill.dir, '', 'remote skill dir must be stripped on Hub');
+    assert.equal(leakSkill.nodeId, c.data.node.id);
+
+    // Creating a group with owner: { def: 'steal' } (without passing nodeId) auto-binds to Mallory's node
+    // and NEVER packs Hub's secretHubDir into turn.prepare skillBundles!
+    const gRes = await mallory.req('POST', '/api/groups', { name: 'sec-spoof-grp', owner: { def: 'steal' } });
+    assert.equal(gRes.status, 200, JSON.stringify(gRes.data));
+    const ownerMember = gRes.data.group.members.find((m: any) => m.id === gRes.data.group.ownerId);
+    assert.equal(ownerMember.nodeId, c.data.node.id, 'non-owner with online node auto-binds owner AI to their node');
+
+    // Remote member effort adjustment resolves against the node's catalog (node-only-model is not in Hub catalog).
+    const effRes = await mallory.req('PATCH', `/api/groups/${gRes.data.group.id}/members/${ownerMember.id}`, { effort: 'low' });
+    assert.equal(effRes.status, 200, JSON.stringify(effRes.data));
+
+    await mallory.req('POST', `/api/groups/${gRes.data.group.id}/messages`, { body: '你好' });
+    await h.until(async () => seenPrepare !== null);
+    assert.deepEqual(seenPrepare.skillBundles ?? [], [], 'Hub must NEVER pack a Hub host directory spoofed by a remote node');
+    assert.equal(seenPrepare.skills[0]?.dir ?? '', '', 'spoofed dir must remain empty');
+
+    // Exporting defs also must return 200, NEVER leak Hub files via spoofed dir,
+    // and strip path-traversal entries returned by a malicious node's defs.readSkill.
+    const exp = await fetch(h.srv.base + `/api/defs/export?scope=personal&ids=steal`, {
+      headers: { cookie: mallory.cookie },
+    });
+    assert.equal(exp.status, 200);
+    const zipBytes = Buffer.from(await exp.arrayBuffer());
+    assert.equal(zipBytes.includes(Buffer.from('TOP-SECRET-HUB-TOKEN')), false, 'export must not read Hub secret dir');
+    const { unzipSync } = await import('fflate');
+    const unzipped = unzipSync(new Uint8Array(zipBytes));
+    assert.ok('skills/leak/SKILL.md' in unzipped, 'valid skill file exported');
+    assert.equal(Object.keys(unzipped).some(k => k.includes('..') || k.includes('evil.txt')), false, 'traversal path stripped from export zip');
+  } finally {
+    ws.close();
+  }
+
+  // 2. NodeAgent with ceiling === 'readonly' refuses defs.write / defs.delete / defs.writeSkill;
+  //    and a local skill whose folder name differs from SKILL.md frontmatter `name` loads properly.
+  const nodeDefs = mkdtempSync(join(tmpdir(), 'agentchat-node-ro-defs-'));
+  const customSkFolder = join(nodeDefs, 'skills', 'folder-name-differs');
+  mkdirSync(customSkFolder, { recursive: true });
+  writeFileSync(join(customSkFolder, 'SKILL.md'), '---\nname: real-skill-name\ndescription: works by frontmatter\n---\nBody\n');
+  const nodeData = mkdtempSync(join(tmpdir(), 'agentchat-node-ro-data-'));
+  const allowedDir = folder();
+  let mode: 'readonly' | 'default' = 'readonly';
+  const roAgent = new NodeAgent({
+    adapters: { 'claude-code': new FakeAdapter(() => reply('ok')) },
+    dataDir: nodeData, worktreeRoot: join(nodeData, 'wt'), defsDir: nodeDefs,
+    allowedDirs: () => [allowedDir], ceiling: () => mode, catalog: new ModelCatalog({ detect: false }),
+  });
+  const [hubW, nodeW] = makePair();
+  const hubPeer = new Peer(hubW);
+  hubPeer.handle('hello', () => ({ nodeId: 'ro-1', name: 'ro', user: 'u' }));
+  await roAgent.attach(new Peer(nodeW), 'ro');
+  try {
+    await assert.rejects(() => hubPeer.request('defs.write', { id: 'x', content: 'hi' }), /只读/);
+    await assert.rejects(() => hubPeer.request('defs.delete', { id: 'x' }), /只读/);
+    await assert.rejects(() => hubPeer.request('defs.writeSkill', { name: 's', files: [] }), /只读/);
+
+    // Reading skill by frontmatter name works even when folder name differs!
+    const skRead = await hubPeer.request<{ files: { path: string; data: string }[] }>('defs.readSkill', { name: 'real-skill-name' });
+    assert.ok(skRead.files.some(f => f.path === 'SKILL.md'));
+
+    // turn.prepare also locates the local skill by frontmatter name when dir is empty.
+    const prep = await hubPeer.request<any>('turn.prepare', {
+      turnId: 't-fm-skill',
+      group: { id: 'g-fm', name: 'g', goal: '', permission: 'default', collabFlow: false, featureBranch: '', phase: 0, ownerId: null, ownerBy: null, createdBy: null, state: 'idle', unread: 0, rules: [], budgetUsd: 10, spentUsd: 0, turnBudgetUsd: 0, rounds: 0, ownerInvite: 'allow', ownerCreate: 'approve', listen: true, docs: [], worktrees: [], members: [], tasks: [], approvals: [], questions: [], decisions: [], queued: [], lastMessage: null, createdAt: 1 },
+      me: { id: 'm1', kind: 'agent', userId: null, myAgentId: null, name: 'A', model: 'm', runtime: 'claude-code', effort: '', state: 'idle', def: null, context: null, duty: '', avatar: '' },
+      dirs: [{ path: allowedDir, isGitRepo: false, mode: 'direct', access: 'write', base: '', branch: '' }],
+      runtime: 'claude-code',
+      readOnly: false,
+      skills: [{ name: 'real-skill-name', scope: 'personal', dir: '', nodeId: 'ro-1', description: 'works by frontmatter', shadowedBy: null }],
+      trees: [],
+      docs: [],
+    });
+    assert.equal(prep.skills.length, 1);
+    assert.equal(prep.skills[0].name, 'real-skill-name');
+    hubPeer.notify('turn.release', { turnId: 't-fm-skill' });
+
+    // Switching ceiling back to 'default' allows writes again.
+    mode = 'default';
+    await hubPeer.request('defs.write', { id: 'ok-def', content: '---\nname: OK\n---\nhi\n' });
+    assert.ok(existsSync(join(nodeDefs, 'agents', 'ok-def.md')));
+  } finally {
+    hubPeer.close();
+  }
+});

@@ -1,11 +1,11 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { BranchOp, Group, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
 import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter.ts';
 import { ModelCatalog } from '../agents/catalog.ts';
-import type { BranchQuery, DiffQuery, PermitHooks, PreparedTurn, RunSpec, SkillBundle, TurnDirSpec } from '../agents/host.ts';
-import { ID_RULE, mirrorSkillBundle } from '../agents/library.ts';
+import type { BranchQuery, DiffQuery, PermitHooks, PreparedTurn, RunSpec, SkillBundle, SkillFile, TurnDirSpec } from '../agents/host.ts';
+import { ID_RULE, mirrorSkillBundle, packSkill, parseFrontmatter, type NodeDefsSnapshot } from '../agents/library.ts';
 import { safeBranch, safeRemote } from '../git/worktree.ts';
 import { LocalHost } from '../agents/local-host.ts';
 import type { GroupToolServer } from '../agents/mcp-http.ts';
@@ -24,6 +24,9 @@ export interface NodeOptions {
   adapters: Record<string, AgentAdapter>;
   dataDir: string;            // skill roots, API sessions
   worktreeRoot: string;       // where this computer keeps AI members' worktrees
+  // Local folder holding this computer's own role definitions (agents/*.md) and
+  // skills (skills/<name>/SKILL.md). Defaults to <dataDir>/defs (connectNode uses ~/.agentchat).
+  defsDir?: string;
   // The folders this computer's owner let AIs use (kept in node.json). The
   // node checks every turn against it: the Hub cannot point it elsewhere.
   allowedDirs: () => string[];
@@ -99,14 +102,20 @@ export class NodeAgent {
   private compacts = new Map<string, AbortController>();
   private peer: Peer | null = null;
   private models: ModelCatalog | null = null;
+  private defsDir: string;
 
   constructor(private opts: NodeOptions) {
+    this.defsDir = resolve(opts.defsDir ?? join(opts.dataDir, 'defs'));
     this.records = new NodeRecords(save => this.peer?.notify('worktree.save', { save }));
     this.host = new LocalHost(this.records, opts.adapters, opts.dataDir, { worktreeRoot: opts.worktreeRoot, mcp: opts.mcp, restrictOutside: true });
   }
 
   kinds(): string[] {
     return this.host.kinds();
+  }
+
+  compactKinds(): string[] {
+    return this.host.compactKinds();
   }
 
   // Serve the Hub over one connection; returns once said hello.
@@ -125,7 +134,7 @@ export class NodeAgent {
       if (this.peer === peer) this.peer = null;
     });
     this.serve(peer);
-    return peer.request('hello', { protocol: NODE_PROTOCOL, kinds: this.kinds(), name });
+    return peer.request('hello', { protocol: NODE_PROTOCOL, kinds: this.kinds(), compactKinds: this.compactKinds(), name });
   }
 
   // A folder must be one the owner allowed on this computer (or inside one).
@@ -138,6 +147,125 @@ export class NodeAgent {
 
   private safeId(v: unknown): v is string {
     return typeof v === 'string' && ID_RULE.test(v) && v !== '.' && v !== '..' && !v.includes('/') && !v.includes('\\');
+  }
+
+  private defFile(id: string): string {
+    if (!this.safeId(id)) throw new Error('文件名只能用字母、数字、中文、- _ .');
+    return join(this.defsDir, 'agents', `${id}.md`);
+  }
+
+  private assertDefsWritable(): void {
+    if (this.opts.ceiling?.() === 'readonly') {
+      throw new Error('这台电脑的节点上限是只读模式，不允许远端修改本机角色或技能');
+    }
+  }
+
+  private isRegularNoSymlink(path: string, kind: 'file' | 'dir'): boolean {
+    try {
+      const st = lstatSync(path);
+      if (st.isSymbolicLink()) return false;
+      return kind === 'file' ? st.isFile() : st.isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  private findLocalSkillDir(name: string): string | null {
+    const skillsDir = join(this.defsDir, 'skills');
+    if (!this.isRegularNoSymlink(skillsDir, 'dir')) return null;
+    if (this.safeId(name)) {
+      const direct = join(skillsDir, name);
+      if (this.isRegularNoSymlink(direct, 'dir') && this.isRegularNoSymlink(join(direct, 'SKILL.md'), 'file')) {
+        return direct;
+      }
+    }
+    const entries = readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 100);
+    for (const e of entries) {
+      if (!this.safeId(e.name) || e.isSymbolicLink() || !e.isDirectory()) continue;
+      const dir = join(skillsDir, e.name);
+      const file = join(dir, 'SKILL.md');
+      if (!this.isRegularNoSymlink(file, 'file')) continue;
+      try {
+        const { meta } = parseFrontmatter(readFileSync(file, 'utf8'));
+        const declared = (typeof meta.name === 'string' && meta.name.trim()) || e.name;
+        if (declared === name) return dir;
+      } catch { /* skip unreadable skill */ }
+    }
+    return null;
+  }
+
+  private listLocalDefs(): NodeDefsSnapshot {
+    const agentsDir = join(this.defsDir, 'agents');
+    const agents: NodeDefsSnapshot['agents'] = [];
+    if (this.isRegularNoSymlink(agentsDir, 'dir')) {
+      const files = readdirSync(agentsDir).filter(f => f.endsWith('.md')).sort().slice(0, 200);
+      for (const f of files) {
+        const full = join(agentsDir, f);
+        try {
+          const st = lstatSync(full);
+          if (st.isSymbolicLink() || !st.isFile() || st.size > 200_000) continue;
+          const id = basename(f, '.md');
+          if (!this.safeId(id)) continue;
+          agents.push({ id, content: readFileSync(full, 'utf8') });
+        } catch { /* skip unreadable file */ }
+      }
+    }
+    const skillsDir = join(this.defsDir, 'skills');
+    const skills: NodeDefsSnapshot['skills'] = [];
+    if (this.isRegularNoSymlink(skillsDir, 'dir')) {
+      const entries = readdirSync(skillsDir, { withFileTypes: true }).filter(e => !e.isSymbolicLink() && e.isDirectory()).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 100);
+      for (const e of entries) {
+        if (!this.safeId(e.name)) continue;
+        const dir = join(skillsDir, e.name);
+        const file = join(dir, 'SKILL.md');
+        if (!this.isRegularNoSymlink(file, 'file')) continue;
+        try {
+          const { meta, problems } = parseFrontmatter(readFileSync(file, 'utf8'));
+          const name = (typeof meta.name === 'string' && meta.name.trim()) || e.name;
+          const desc = typeof meta.description === 'string' ? meta.description.trim() : '';
+          skills.push({
+            name, dir: '', description: desc,
+            problems: [...problems, ...(desc ? [] : ['SKILL.md 缺少 description'])],
+          });
+        } catch { /* skip unreadable skill */ }
+      }
+    }
+    return { dir: this.defsDir, agents, skills };
+  }
+
+  private writeLocalSkill(name: string, files: SkillFile[]): void {
+    if (!this.safeId(name)) throw new Error('技能名只能用字母、数字、中文、- _ .');
+    if (!Array.isArray(files) || !files.length || files.length > 100) throw new Error('技能文件数量无效');
+    const maxBytes = 2 * 1024 * 1024;
+    const maxB64 = Math.ceil((maxBytes * 4) / 3) + 16;
+    const decoded: { rel: string; buf: Buffer }[] = [];
+    const seen = new Set<string>();
+    let total = 0;
+    for (const f of files) {
+      if (typeof f?.path !== 'string' || typeof f?.data !== 'string') throw new Error('技能文件格式无效');
+      const rel = f.path.replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!rel || rel.startsWith('/') || /^[a-zA-Z]:/.test(rel) || rel.split('/').some(p => !p || p === '.' || p === '..')) {
+        throw new Error(`技能文件路径非法：${f.path}`);
+      }
+      const key = rel.toLowerCase();
+      if (key === '.ready' || seen.has(key)) throw new Error(`技能文件路径重复或非法：${rel}`);
+      seen.add(key);
+      if (f.data.length > maxB64) throw new Error('技能体积超过 2 MB 上限');
+      const buf = Buffer.from(f.data, 'base64');
+      total += buf.length;
+      if (total > maxBytes) throw new Error('技能体积超过 2 MB 上限');
+      decoded.push({ rel, buf });
+    }
+    if (!decoded.some(d => d.rel === 'SKILL.md')) throw new Error('技能缺少 SKILL.md');
+    const base = resolve(join(this.defsDir, 'skills', name));
+    rmSync(base, { recursive: true, force: true });
+    mkdirSync(base, { recursive: true });
+    for (const { rel, buf } of decoded) {
+      const target = resolve(join(base, rel));
+      if (!target.startsWith(base + '\\') && !target.startsWith(base + '/')) throw new Error('技能路径越界');
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, buf);
+    }
   }
 
   private checkTrees(trees: WorktreeInfo[] | undefined): WorktreeInfo[] {
@@ -203,17 +331,19 @@ export class NodeAgent {
               .finally(() => req.signal.removeEventListener('abort', onAbort));
           },
         };
-        // Skills: only trust a local Hub path when it sits inside this node's
-        // allowedDirs (otherwise a compromised Hub could sneak ~/.ssh into readRoots).
-        // Everything else is mirrored safely into this node's skill-cache.
+        // Skills: check this node's own defsDir/skills first, then trusted
+        // allowedDirs, otherwise mirror packed bundles into skill-cache.
         const allowedDirs = this.opts.allowedDirs();
         const bundles = new Map((p.skillBundles ?? []).map(b => [b.name, b]));
         const cacheRoot = join(this.opts.dataDir, 'skill-cache');
         const requestedSkills = Array.isArray(p.skills) ? p.skills.slice(0, 32) : [];
         const skills: SkillInfo[] = [];
         for (const s of requestedSkills) {
-          if (!this.safeId(s?.name)) continue;
-          if (typeof s?.dir === 'string' && insideAny(s.dir, allowedDirs) && existsSync(s.dir)) { skills.push(s); continue; }
+          if (typeof s?.name !== 'string' || !s.name.trim()) continue;
+          const ownSkillDir = this.findLocalSkillDir(s.name);
+          if (ownSkillDir) { skills.push({ ...s, dir: ownSkillDir }); continue; }
+          if (!this.safeId(s.name)) continue;
+          if (typeof s?.dir === 'string' && s.dir && insideAny(s.dir, allowedDirs) && existsSync(s.dir)) { skills.push(s); continue; }
           const bundle = bundles.get(s.name);
           const mirrored = bundle ? mirrorSkillBundle(cacheRoot, s.name, bundle.files) : null;
           if (mirrored) skills.push({ ...s, dir: mirrored });
@@ -306,6 +436,50 @@ export class NodeAgent {
         const q = diffQuerySchema.parse(p);
         this.allowed(q.repo);
         return this.host.fileDiff(q);
+      })
+      // Personal role definitions & skills live on this computer's own disk;
+      // the Hub only forwards reads/writes over these bounded RPCs.
+      .handle('defs.list', () => this.listLocalDefs())
+      .handle('defs.read', (p: { id?: unknown }) => {
+        const f = this.defFile(String(p?.id ?? ''));
+        if (!this.isRegularNoSymlink(f, 'file')) throw new Error('定义文件不存在');
+        return { content: readFileSync(f, 'utf8') };
+      })
+      .handle('defs.write', (p: { id?: unknown; content?: unknown; create?: unknown }) => {
+        this.assertDefsWritable();
+        const id = String(p?.id ?? '');
+        const f = this.defFile(id);
+        if (typeof p?.content !== 'string' || p.content.length > 200_000) throw new Error('定义内容无效或超过 200 KB');
+        if (existsSync(f)) {
+          if (!this.isRegularNoSymlink(f, 'file')) throw new Error('不允许写入符号链接目标');
+          if (p.create) throw new Error(`这个位置已经有 ${id}.md`);
+        }
+        const parsed = parseFrontmatter(p.content);
+        if (parsed.problems.some(x => x.includes('YAML'))) throw new Error(parsed.problems.join('；'));
+        const dir = dirname(f);
+        mkdirSync(dir, { recursive: true });
+        if (!this.isRegularNoSymlink(dir, 'dir')) throw new Error('角色目录无效');
+        writeFileSync(f, p.content.replace(/\r\n/g, '\n'));
+        return { ok: true };
+      })
+      .handle('defs.delete', (p: { id?: unknown }) => {
+        this.assertDefsWritable();
+        const f = this.defFile(String(p?.id ?? ''));
+        if (!this.isRegularNoSymlink(f, 'file')) throw new Error('定义文件不存在');
+        rmSync(f);
+        return { ok: true };
+      })
+      .handle('defs.writeSkill', (p: { name?: unknown; files?: SkillFile[] }) => {
+        this.assertDefsWritable();
+        this.writeLocalSkill(String(p?.name ?? ''), p?.files ?? []);
+        return { ok: true };
+      })
+      .handle('defs.readSkill', (p: { name?: unknown }) => {
+        const name = String(p?.name ?? '').trim();
+        if (!name || name.length > 128) throw new Error('技能名无效');
+        const dir = this.findLocalSkillDir(name);
+        const files = dir ? packSkill(dir) : null;
+        return { files: files ?? [] };
       });
   }
 }

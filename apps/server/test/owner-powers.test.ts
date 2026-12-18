@@ -90,94 +90,105 @@ test('the owner sees who it can invite and pulls a defined member in, then hands
 });
 
 test('creating a member waits for the creator by default; approved, it joins as a group-only member and can be saved', async () => {
-  const g = await h.newGroup(['claude-opus-5.5']);
-  let result = '';
-  script = async function* (req) {
-    if (isOwnerTurn(req.prompt) && !result) {
-      assert.match(req.prompt, /【新建成员可用的模型】/);
-      assert.match(req.prompt, /- claude-haiku-5\.5（Claude Code）：能力中，价格低，快/);
-      assert.doesNotMatch(req.prompt, /- codex-test/); // not marked "owner may use"
-      result = (await callTool(req, 'create_member', {
-        name: '性能测试', description: '压测', instructions: '你负责压测。', model: 'claude-haiku-5.5', effort: 'turbo', access: 'read', reason: '要求 P99 < 200ms',
-      })).text;
-    }
-    yield* reply('等批准');
-  };
-  await h.say(g.id, '做性能优化');
-  await h.idle(g.id);
-  assert.match(result, /已请创建者批准/);
-  let card = (await h.cards(g.id)).find(m => m.meta.approval?.kind === 'member');
-  assert.ok(card);
-  assert.match(card.meta.approval.detail, /性能测试（claude-haiku-5\.5 · medium，只读）：压测/); // unknown effort → default
-  assert.equal((await h.group(g.id)).members.some((m: any) => m.name === '性能测试'), false);
+  // All runtimes are equal by default (ownerUse: true); explicitly disable codex-test to test the gate.
+  assert.equal((await h.owner.req('PUT', '/api/agent-models/codex-test/tags', { ownerUse: false })).status, 200);
+  try {
+    const g = await h.newGroup(['claude-opus-5.5']);
+    let result = '';
+    script = async function* (req) {
+      if (isOwnerTurn(req.prompt) && !result) {
+        assert.match(req.prompt, /【新建成员可用的模型】/);
+        assert.match(req.prompt, /- claude-haiku-5\.5（Claude Code）：能力中，价格低，快/);
+        assert.doesNotMatch(req.prompt, /- codex-test/); // explicitly turned off above
+        result = (await callTool(req, 'create_member', {
+          name: '性能测试', description: '压测', instructions: '你负责压测。', model: 'claude-haiku-5.5', effort: 'turbo', access: 'read', reason: '要求 P99 < 200ms',
+        })).text;
+      }
+      yield* reply('等批准');
+    };
+    await h.say(g.id, '做性能优化');
+    await h.idle(g.id);
+    assert.match(result, /已请创建者批准/);
+    let card = (await h.cards(g.id)).find(m => m.meta.approval?.kind === 'member');
+    assert.ok(card);
+    assert.match(card.meta.approval.detail, /性能测试（claude-haiku-5\.5 · medium，只读）：压测/); // unknown effort → default
+    assert.equal((await h.group(g.id)).members.some((m: any) => m.name === '性能测试'), false);
 
-  const turnsBefore = h.fake.turns.length;
-  assert.equal((await h.owner.req('POST', `/api/approvals/${card.meta.approval.id}`, { allow: true })).status, 200);
-  await h.idle(g.id);
-  const grp = await h.group(g.id);
-  const perf = grp.members.find((m: any) => m.name === '性能测试');
-  assert.equal(perf.def.scope, 'group');
-  assert.equal(perf.def.access, 'read');
-  const msgs = await h.messages(g.id);
-  assert.ok(msgs.some(m => /^✅ 性能测试 已加入群聊/.test(m.body)));
-  assert.ok(msgs.some(m => /创建了新成员 性能测试（claude-haiku-5\.5 · medium，只读）：要求 P99 < 200ms/.test(m.body)));
-  assert.ok(h.fake.turns.length > turnsBefore, 'the owner is told and carries on');
+    const turnsBefore = h.fake.turns.length;
+    assert.equal((await h.owner.req('POST', `/api/approvals/${card.meta.approval.id}`, { allow: true })).status, 200);
+    await h.idle(g.id);
+    const grp = await h.group(g.id);
+    const perf = grp.members.find((m: any) => m.name === '性能测试');
+    assert.equal(perf.def.scope, 'group');
+    assert.equal(perf.def.access, 'read');
+    const msgs = await h.messages(g.id);
+    assert.ok(msgs.some(m => /^✅ 性能测试 已加入群聊/.test(m.body)));
+    assert.ok(msgs.some(m => /创建了新成员 性能测试（claude-haiku-5\.5 · medium，只读）：要求 P99 < 200ms/.test(m.body)));
+    assert.ok(h.fake.turns.length > turnsBefore, 'the owner is told and carries on');
 
-  // Save it to the project dir: from now on it follows the file.
-  const save = (body: object) => h.owner.req('POST', `/api/groups/${g.id}/members/${perf.id}/save`, body);
-  assert.equal((await save({ scope: 'project', dir: h.srv.plain, fileId: 'perf' })).status, 200);
-  const file = join(h.srv.plain, '.agentchat', 'agents', 'perf.md');
-  assert.ok(existsSync(file));
-  assert.match(readFileSync(file, 'utf8'), /name: 性能测试[\s\S]*access: read[\s\S]*你负责压测。/);
-  const saved = (await h.group(g.id)).members.find((m: any) => m.name === '性能测试');
-  assert.equal(saved.def.scope, 'project');
-  assert.equal((await save({ scope: 'project', dir: h.srv.plain, fileId: 'perf' })).status, 400); // no longer group-only
+    // Save it to the project dir: from now on it follows the file.
+    const save = (body: object) => h.owner.req('POST', `/api/groups/${g.id}/members/${perf.id}/save`, body);
+    assert.equal((await save({ scope: 'project', dir: h.srv.plain, fileId: 'perf' })).status, 200);
+    const file = join(h.srv.plain, '.agentchat', 'agents', 'perf.md');
+    assert.ok(existsSync(file));
+    assert.match(readFileSync(file, 'utf8'), /name: 性能测试[\s\S]*access: read[\s\S]*你负责压测。/);
+    const saved = (await h.group(g.id)).members.find((m: any) => m.name === '性能测试');
+    assert.equal(saved.def.scope, 'project');
+    assert.equal((await save({ scope: 'project', dir: h.srv.plain, fileId: 'perf' })).status, 400); // no longer group-only
 
-  // Refused: the card says so, nothing is added.
-  result = '';
-  script = async function* (req) {
-    if (isOwnerTurn(req.prompt) && !result) result = (await callTool(req, 'create_member', { name: '文档', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text;
-    yield* reply('好');
-  };
-  await h.say(g.id, '写文档');
-  await h.idle(g.id);
-  card = (await h.cards(g.id)).filter(m => m.meta.approval?.kind === 'member').pop();
-  await h.owner.req('POST', `/api/approvals/${card.meta.approval.id}`, { allow: false });
-  await h.idle(g.id);
-  assert.ok((await h.messages(g.id)).some(m => m.body === '✖ 创建者没有同意创建 文档。'));
-  assert.equal((await h.group(g.id)).members.some((m: any) => m.name === '文档'), false);
+    // Refused: the card says so, nothing is added.
+    result = '';
+    script = async function* (req) {
+      if (isOwnerTurn(req.prompt) && !result) result = (await callTool(req, 'create_member', { name: '文档', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text;
+      yield* reply('好');
+    };
+    await h.say(g.id, '写文档');
+    await h.idle(g.id);
+    card = (await h.cards(g.id)).filter(m => m.meta.approval?.kind === 'member').pop();
+    await h.owner.req('POST', `/api/approvals/${card.meta.approval.id}`, { allow: false });
+    await h.idle(g.id);
+    assert.ok((await h.messages(g.id)).some(m => m.body === '✖ 创建者没有同意创建 文档。'));
+    assert.equal((await h.group(g.id)).members.some((m: any) => m.name === '文档'), false);
+  } finally {
+    await h.owner.req('PUT', '/api/agent-models/codex-test/tags', { reset: true });
+  }
 });
 
 test('owner policies: allow, deny, limits, and only the creator changes them', async () => {
-  await putDef('qa', { name: '测试' });
-  const g = await h.newGroup(['claude-opus-5.5']);
-  const other = await person(g.id);
-  assert.equal((await other.c.req('PATCH', `/api/groups/${g.id}`, { ownerCreate: 'allow' })).status, 403);
-  assert.equal((await patch(g.id, { ownerInvite: 'deny', ownerCreate: 'allow' })).status, 200);
-  const grp = await h.group(g.id);
-  assert.equal(grp.ownerInvite, 'deny');
-  assert.equal(grp.ownerCreate, 'allow');
+  await h.owner.req('PUT', '/api/agent-models/codex-test/tags', { ownerUse: false });
+  try {
+    await putDef('qa', { name: '测试' });
+    const g = await h.newGroup(['claude-opus-5.5']);
+    const other = await person(g.id);
+    assert.equal((await other.c.req('PATCH', `/api/groups/${g.id}`, { ownerCreate: 'allow' })).status, 403);
+    assert.equal((await patch(g.id, { ownerInvite: 'deny', ownerCreate: 'allow' })).status, 200);
+    const grp = await h.group(g.id);
+    assert.equal(grp.ownerInvite, 'deny');
+    assert.equal(grp.ownerCreate, 'allow');
 
-  Object.assign(LIMITS, { maxCreated: 1 });
-  const results: string[] = [];
-  script = async function* (req) {
-    if (isOwnerTurn(req.prompt) && !results.length) {
-      assert.doesNotMatch(req.prompt, /【可以拉进群的 AI 成员】/);
-      results.push((await callTool(req, 'invite_member', { member: 'qa', reason: 'x' })).text);
-      results.push((await callTool(req, 'create_member', { name: '甲', description: 'd', instructions: 'i', model: 'codex-test', reason: 'r' })).text);
-      results.push((await callTool(req, 'create_member', { name: '测试', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text);
-      results.push((await callTool(req, 'create_member', { name: '甲', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text);
-      results.push((await callTool(req, 'create_member', { name: '乙', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text);
-    }
-    yield* reply('好');
-  };
-  await h.say(g.id, '@claude-opus-5.5 开始');
-  await h.idle(g.id);
-  assert.match(results[0]!, /本群不允许群主拉入 qa|不允许/);
-  assert.match(results[1]!, /不能用 codex-test/);
-  assert.match(results[2]!, /已经有叫 测试 的成员或定义/);
-  assert.match(results[3]!, /甲 已加入群聊/);           // allowed: no card
-  assert.match(results[4]!, /已经创建了 1 个新成员/);
+    Object.assign(LIMITS, { maxCreated: 1 });
+    const results: string[] = [];
+    script = async function* (req) {
+      if (isOwnerTurn(req.prompt) && !results.length) {
+        assert.doesNotMatch(req.prompt, /【可以拉进群的 AI 成员】/);
+        results.push((await callTool(req, 'invite_member', { member: 'qa', reason: 'x' })).text);
+        results.push((await callTool(req, 'create_member', { name: '甲', description: 'd', instructions: 'i', model: 'codex-test', reason: 'r' })).text);
+        results.push((await callTool(req, 'create_member', { name: '测试', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text);
+        results.push((await callTool(req, 'create_member', { name: '甲', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text);
+        results.push((await callTool(req, 'create_member', { name: '乙', description: 'd', instructions: 'i', model: 'claude-haiku-5.5', reason: 'r' })).text);
+      }
+      yield* reply('好');
+    };
+    await h.say(g.id, '@claude-opus-5.5 开始');
+    await h.idle(g.id);
+    assert.match(results[0]!, /本群不允许群主拉入 qa|不允许/);
+    assert.match(results[1]!, /不能用 codex-test/);
+    assert.match(results[2]!, /已经有叫 测试 的成员或定义/);
+    assert.match(results[3]!, /甲 已加入群聊/);           // allowed: no card
+    assert.match(results[4]!, /已经创建了 1 个新成员/);
+  } finally {
+    await h.owner.req('PUT', '/api/agent-models/codex-test/tags', { reset: true });
+  }
 });
 
 // ---- model tags ----
@@ -308,6 +319,25 @@ test('triage answers are read leniently', () => {
   assert.equal(parseTriage('我觉得应该叫群主').join, true); // unclear → the owner decides
 });
 
+test('listen-model treats all available runtimes equally (Claude Code, Codex, Kiro, API)', async () => {
+  const r = await h.owner.req('GET', '/api/listen-model');
+  assert.equal(r.status, 200);
+  const ids = r.data.options.map((o: any) => o.id);
+  assert.ok(ids.includes('claude-haiku-5.5'), 'claude-code listed');
+  assert.ok(ids.includes('codex-test'), 'codex listed');
+  assert.ok(ids.includes('kiro-test'), 'acp:kiro listed');
+  assert.ok(ids.includes('api-test'), 'api listed');
+
+  // Owner can choose Codex or Kiro as the listening triage model without restriction.
+  const setCodex = await h.owner.req('PUT', '/api/listen-model', { value: 'codex-test' });
+  assert.equal(setCodex.status, 200);
+  assert.equal(setCodex.data.effective, 'codex-test');
+  const setKiro = await h.owner.req('PUT', '/api/listen-model', { value: 'kiro-test' });
+  assert.equal(setKiro.status, 200);
+  assert.equal(setKiro.data.effective, 'kiro-test');
+  await h.owner.req('PUT', '/api/listen-model', { value: '' });
+});
+
 // ---- context, reset, compact ----
 
 test('context use is shown per member; reset starts over, compact asks the runtime', async () => {
@@ -382,4 +412,15 @@ test('DeepSeek: listed with or without a key, Claude Code pointed at its endpoin
   const p = DEEPSEEK_PRICES['deepseek-flash']!;
   assert.ok(Math.abs(costOf(p, u, new Date('2026-11-30T02:00:00Z')) - 1.506) < 1e-9);
   assert.ok(Math.abs(costOf(p, u, new Date('2026-11-28T02:00:00Z')) - 0.753) < 1e-9);
+});
+
+test('GET /api/listen-model?refresh=1 works cleanly for both owner and regular members without triggering unguarded probes', async () => {
+  const g = await h.newGroup(['claude-opus-5.5']);
+  const bob = await person(g.id);
+  const rOwner = await h.owner.req('GET', '/api/listen-model?refresh=1');
+  assert.equal(rOwner.status, 200);
+  assert.ok(Array.isArray(rOwner.data.options));
+  const rMember = await bob.c.req('GET', '/api/listen-model?refresh=1');
+  assert.equal(rMember.status, 200);
+  assert.ok(Array.isArray(rMember.data.options));
 });

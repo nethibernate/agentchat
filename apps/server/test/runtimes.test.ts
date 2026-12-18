@@ -498,3 +498,102 @@ test('multi-dimensional cost estimation and per-turn budget gate on Codex, ACP a
     server.close();
   }
 });
+
+test('ApiAdapter.compact summarizes stored JSON conversation history and reports cost', async () => {
+  let reqCount = 0;
+  const server = createServer(async (rq, rs) => {
+    const chunks: Buffer[] = [];
+    for await (const c of rq) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { stream?: boolean; messages: any[] };
+    reqCount++;
+    if (!body.stream) {
+      rs.writeHead(200, { 'content-type': 'application/json' });
+      rs.end(JSON.stringify({
+        choices: [{ message: { content: '目标：实现导出接口；已确认 schema，待补测试。' } }],
+        usage: { prompt_tokens: 1000, completion_tokens: 120 },
+      }));
+      return;
+    }
+    rs.writeHead(200, { 'content-type': 'text/event-stream' });
+    rs.end([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: `reply #${reqCount}` } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 50 } })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join(''));
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as AddressInfo).port;
+  process.env.AGENTCHAT_COMPACT_KEY = 'k';
+  try {
+    const sessions = mkdtempSync(join(tmpdir(), 'agentchat-api-compact-'));
+    const api = new ApiAdapter({
+      apiConfig: () => ({
+        name: 'compact-m', baseUrl: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'AGENTCHAT_COMPACT_KEY', model: 'gpt-4o',
+        contextWindow: 256_000,
+        price: { inputPerM: 2, cachedPerM: 0.5, outputPerM: 10 },
+      }),
+    }, sessions);
+    const ev1 = await collect(api.run(turnReq({ runtime: 'api:compact-m', model: 'gpt-4o', prompt: 'turn 1' })));
+    const ctxEv = ev1.find(e => e.type === 'context') as { type: 'context'; used: number; window: number } | undefined;
+    assert.deepEqual(ctxEv, { type: 'context', used: 550, window: 256_000 });
+    const sid = (ev1[0] as any).id as string;
+    await collect(api.run(turnReq({ runtime: 'api:compact-m', model: 'gpt-4o', prompt: 'turn 2', resumeId: sid })));
+    const beforeLen = JSON.parse(readFileSync(join(sessions, `${sid}.json`), 'utf8')).length;
+    assert.equal(beforeLen, 5);
+
+    const res = await api.compact({ runtime: 'api:compact-m', model: 'gpt-4o', sessionId: sid, cwd: tmpdir() });
+    assert.equal(res.ok, true, res.message);
+    assert.equal(res.window, 256_000);
+    assert.ok((res.used ?? 0) > 120, 'used includes system prompt estimate plus summary tokens');
+    assert.ok((res.costUsd ?? 0) > 0);
+    const after = JSON.parse(readFileSync(join(sessions, `${sid}.json`), 'utf8')) as any[];
+    assert.equal(after.length, 3);
+    assert.match(after[2].content, /实现导出接口/);
+  } finally {
+    delete process.env.AGENTCHAT_COMPACT_KEY;
+    server.close();
+  }
+});
+
+test('apiTriage uses custom cfg.price when configured', async () => {
+  const { apiTriage } = await import('../src/agents/triage.ts');
+  const server = createServer((_rq, rs) => {
+    rs.writeHead(200, { 'content-type': 'application/json' });
+    rs.end(JSON.stringify({
+      choices: [{ message: { content: 'JOIN: 需要排查' } }],
+      usage: { prompt_tokens: 1_000_000, completion_tokens: 1_000_000 },
+    }));
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as AddressInfo).port;
+  process.env.AGENTCHAT_TRIAGE_PRICE_KEY = 'k';
+  try {
+    const cfg = {
+      name: 'custom-api', baseUrl: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'AGENTCHAT_TRIAGE_PRICE_KEY',
+      model: 'my-private-model', price: { inputPerM: 3, cachedPerM: 1, outputPerM: 7 },
+    };
+    const fn = apiTriage(cfg, { id: 'custom-api', model: 'my-private-model', runtime: 'api:custom-api', provider: 'Custom', client: 'API', efforts: [], defaultEffort: '' });
+    const r = await fn({ groupName: 'g', ownerName: 'Captain', people: ['a', 'b'], agents: [], tasks: [], earlier: [], fresh: [{ sender: 'a', body: '线上报错了' }] }, new AbortController().signal);
+    assert.equal(r.join, true);
+    assert.ok(Math.abs((r.costUsd ?? 0) - 10) < 1e-9, `expected $10 from cfg.price, got ${r.costUsd}`);
+  } finally {
+    delete process.env.AGENTCHAT_TRIAGE_PRICE_KEY;
+    server.close();
+  }
+});
+
+test('adapterTriage supports non-Claude/non-API adapters with tools denied', async () => {
+  const { adapterTriage } = await import('../src/agents/triage.ts');
+  const { FakeAdapter } = await import('../src/agents/fake.ts');
+  let toolAllowed: boolean | undefined;
+  const fake = new FakeAdapter(async function* (req) {
+    assert.equal(req.editsAllowed, false);
+    assert.deepEqual(req.tools, []);
+    toolAllowed = (await req.approve({ tool: 'Bash', input: { command: 'ls' }, signal: req.signal })).allow;
+    yield* reply('PASS: 只是人类寒暄');
+  });
+  const fn = adapterTriage(fake, { id: 'codex-test', model: 'gpt-test', runtime: 'codex', provider: 'OpenAI', client: 'Codex CLI', efforts: ['low', 'high'], defaultEffort: 'high' });
+  const r = await fn({ groupName: 'g', ownerName: 'Captain', people: ['a', 'b'], agents: [], tasks: [], earlier: [], fresh: [{ sender: 'a', body: '中午吃啥' }] }, new AbortController().signal);
+  assert.equal(toolAllowed, false);
+  assert.deepEqual({ join: r.join, reason: r.reason }, { join: false, reason: '只是人类寒暄' });
+});

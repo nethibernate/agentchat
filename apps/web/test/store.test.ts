@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Group, Message, User } from '@agentchat/shared';
+import type { Group, Member, Message, User } from '@agentchat/shared';
 
 // Capture desktop bridge calls and stub browser globals before importing store.ts.
 const badges: number[] = [];
@@ -68,6 +68,43 @@ function reset() {
   storage.clear();
   actions.setMe(null);
 }
+
+const mkAgent = (id: string, over: Partial<Member> = {}): Member => ({
+  id, kind: 'agent', userId: null, name: id, model: 'claude-sonnet-5.5', runtime: 'claude-code',
+  effort: 'medium', state: 'idle', def: null, context: null, duty: '', avatar: '', ...over,
+});
+
+test('non-owner skips /api/agent-models on loadAll when no Hub AI exists, and lazy-loads it on group.upserted', async () => {
+  reset();
+  assert.equal(getState().catalog.loaded, false);
+  let catalogHits = 0;
+  fetchHandler = async url => {
+    if (url === '/api/folders') return okJson({ folders: [] });
+    if (url === '/api/recent-dirs') return okJson({ dirs: [] });
+    if (url === '/api/groups') return okJson({ groups: [mkGroup('g-remote', { members: [mkAgent('m1', { name: 'remote-ai', nodeId: 'n1' })] })] });
+    if (url === '/api/users') return okJson({ users: [] });
+    if (url === '/api/notifications') return okJson({ notifications: [], unread: 0 });
+    if (url === '/api/agent-models') {
+      catalogHits++;
+      return okJson({ models: [{ id: 'hub-m', model: 'hub-m', runtime: 'claude-code', provider: 'Anthropic', client: 'Claude Code', efforts: [], defaultEffort: '' }], runtimes: [] });
+    }
+    return okJson({});
+  };
+  actions.setMe(mkUser({ role: 'member' }));
+  await actions.loadAll();
+  assert.equal(catalogHits, 0, 'non-owner with only remote AIs should not fetch Hub catalog on loadAll');
+  assert.equal(getState().catalog.loaded, false);
+
+  // WS group.upserted bringing a Hub-local agent (`nodeId: null`) lazily loads Hub catalog once.
+  actions.onEvent({
+    type: 'group.upserted',
+    group: mkGroup('g-hub', { members: [mkAgent('m2', { name: 'hub-ai', nodeId: null })] }),
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(catalogHits, 1, 'group.upserted with Hub-local AI should lazily load Hub catalog');
+  assert.equal(getState().catalog.loaded, true);
+  reset();
+});
 
 test('syncGroup merges incremental updates, removes vanished streaming [[PASS]], and refreshes pending questions', async () => {
   reset();

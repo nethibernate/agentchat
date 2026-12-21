@@ -123,3 +123,78 @@ function render(s) {
 }
 
 bridge.servers.list().then(render);
+
+// ---- local tool diagnostics right on the launcher (zero Hub needed) ----
+let envOpen = false;
+let envBusy = false;
+let envLoaded = false;
+
+function renderEnv(data) {
+  const list = $('env-list');
+  list.replaceChildren();
+  const items = [...(data.agents || []), ...(data.tools || [])];
+  const readyCount = (data.agents || []).filter(a => a.ok).length;
+  const sum = $('env-summary');
+  sum.hidden = false;
+  sum.className = readyCount > 0 ? 'tag ok' : 'tag';
+  sum.textContent = readyCount > 0 ? `${readyCount} 个 AI 可用` : '未检测到可用 AI';
+  for (const t of items) {
+    const cls = t.ok ? 'ok' : t.installed ? 'warn' : '';
+    const title = el('b', {}, t.label);
+    if (t.version) title.append(el('span', { className: 'tag', textContent: `v${String(t.version).replace(/^v/i, '')}` }));
+    const meta = el('div', { className: 'env-meta' }, title, el('small', { textContent: t.detail || '' }));
+    if (t.path) meta.append(el('code', { textContent: t.path, title: t.path }));
+    list.append(el('div', { className: 'env-item' },
+      el('span', { className: `env-dot ${cls}`, title: t.ok ? '可用' : t.installed ? '已安装但未就绪' : '未安装' }),
+      meta,
+    ));
+  }
+}
+
+async function loadEnv(refresh = false, immediate = false) {
+  if (!bridge?.local?.checkEnv) return;
+  if (envBusy && !immediate) return;
+  if (!immediate) {
+    envBusy = true;
+    $('btn-env-refresh').disabled = true;
+    $('btn-env-refresh').textContent = '检测中…';
+    $('env-err').hidden = true;
+    if (!envLoaded) {
+      $('env-list').replaceChildren(el('p', { className: 'hint', textContent: '正在检测本机 Claude Code、Codex、Kiro、Antigravity、Git 与飞书 CLI…' }));
+    }
+  }
+  try {
+    const data = await bridge.local.checkEnv(refresh, immediate);
+    envLoaded = true;
+    renderEnv(data);
+  } catch (e) {
+    if (!immediate) {
+      $('env-err').hidden = false;
+      $('env-err').textContent = String(e?.message || e);
+    }
+  } finally {
+    if (!immediate) {
+      envBusy = false;
+      $('btn-env-refresh').disabled = false;
+      $('btn-env-refresh').textContent = '重新检测';
+    }
+  }
+}
+
+$('btn-env-toggle').addEventListener('click', () => {
+  envOpen = !envOpen;
+  $('env-panel').hidden = !envOpen;
+  $('btn-env-refresh').hidden = !envOpen;
+  $('btn-env-toggle').textContent = envOpen ? '收起' : '本机工具检测';
+  if (envOpen && !envLoaded) void loadEnv(false);
+});
+
+$('btn-env-refresh').addEventListener('click', () => {
+  void loadEnv(true);
+});
+
+if (bridge?.local?.onModelsChanged) {
+  bridge.local.onModelsChanged(() => {
+    if (envOpen || envLoaded) void loadEnv(false, true);
+  });
+}

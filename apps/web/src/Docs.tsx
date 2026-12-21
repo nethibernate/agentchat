@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Group, GroupDoc, GroupDocInfo, GroupDocRev } from '@agentchat/shared';
 import { DOC_LIMITS, DOC_PATH } from '@agentchat/shared';
 import { api } from './api.ts';
+import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
 import { ago } from './parts.tsx';
 import { Icon } from './Icon.tsx';
@@ -51,16 +52,25 @@ export function DocsPane({ g }: { g: Group }) {
   );
 }
 
-// Whether lark-cli is on the server's computer; asked once per page load.
-let larkCache: Promise<boolean> | null = null;
+// Whether lark-cli is on THIS computer (desktop IPC) or Hub (owner in plain browser).
+// Keyed by user role in plain browser mode so switching accounts does not reuse stale results.
+const larkCache = new Map<string, Promise<boolean>>();
 function useLark() {
+  const role = useStore(s => s.me?.role ?? '');
   const [ok, setOk] = useState(false);
   useEffect(() => {
-    larkCache ??= api<{ available: boolean }>('GET', '/api/lark').then(r => r.available).catch(() => false);
+    const key = desktop?.local?.larkAvailable ? 'desktop' : `web:${role}`;
+    let p = larkCache.get(key);
+    if (!p) {
+      p = desktop?.local?.larkAvailable
+        ? desktop.local.larkAvailable().then(r => r.available).catch(() => false)
+        : api<{ available: boolean }>('GET', '/api/lark').then(r => r.available).catch(() => false);
+      larkCache.set(key, p);
+    }
     let live = true;
-    larkCache.then(v => live && setOk(v));
+    p.then(v => live && setOk(v));
     return () => { live = false; };
-  }, []);
+  }, [role]);
   return ok;
 }
 
@@ -71,7 +81,29 @@ function ImportModal({ g, onClose, onDone }: { g: Group; onClose: () => void; on
   const pathOk = !p || (DOC_PATH.test(p) && p.length <= DOC_LIMITS.path);
   const urlOk = /^https:\/\/\S+$/i.test(url.trim());
   const { busy, error, run } = useSubmit(async () => {
-    const r = await api<{ doc: GroupDoc; group: Group }>('POST', `/api/groups/${g.id}/doc/import`, { url: url.trim(), ...(p ? { path: p } : {}) });
+    const cleanUrl = url.trim();
+    if (desktop?.local?.larkFetchDoc) {
+      // Node-first: run THIS computer's own lark-cli & Feishu login, then save the
+      // resulting Markdown doc into the shared group.
+      const got = await desktop.local.larkFetchDoc(cleanUrl);
+      const fromTitle = got.title
+        .replace(/[^\p{L}\p{N} _.\-]+/gu, ' ')
+        .replace(/^[.\s]+|[.\s]+$/g, '')
+        .replace(/\.{2,}/g, '.')
+        .trim()
+        .slice(0, 80);
+      const candidate = fromTitle ? `${fromTitle}.md` : '';
+      const target = p || (candidate && DOC_PATH.test(candidate) ? candidate : '需求.md');
+      const r = await api<{ doc: GroupDoc; group: Group }>('PUT', `/api/groups/${g.id}/doc`, {
+        path: target,
+        body: got.body,
+        note: `从飞书导入 ${cleanUrl}`.slice(0, 300),
+      });
+      upsert(r.group);
+      onDone(r.doc.path);
+      return;
+    }
+    const r = await api<{ doc: GroupDoc; group: Group }>('POST', `/api/groups/${g.id}/doc/import`, { url: cleanUrl, ...(p ? { path: p } : {}) });
     upsert(r.group);
     onDone(r.doc.path);
   });

@@ -52,10 +52,15 @@ export function registerDocRoutes(app: FastifyInstance, ctx: DocRouteCtx) {
     return { doc: r.doc, group: store.getGroup(id, user.id) };
   });
 
-  // A Feishu document, read on this computer with lark-cli, saved as a group document.
-  app.get('/api/lark', async req => { requireUser(req); return { available: !!larkCli() }; });
-  app.post('/api/groups/:id/doc/import', async req => {
+  // A Feishu document, read on the Hub computer with the Hub owner's lark-cli.
+  // Remote desktop nodes use their own local lark-cli via Electron IPC and PUT /api/groups/:id/doc,
+  // so colleagues never borrow the Hub host's Feishu credentials.
+  app.get('/api/lark', async req => {
     const user = requireUser(req);
+    return { available: user.role === 'owner' && !!larkCli() };
+  });
+  app.post('/api/groups/:id/doc/import', async req => {
+    const user = ctx.requireOwner(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
     const me = requireMember(id, user);
     const { url, path } = z.object({

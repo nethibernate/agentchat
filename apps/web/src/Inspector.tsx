@@ -219,7 +219,7 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
                   {m.id === g.ownerId && <span className="tag owner">群主</span>}
                   {m.def?.access === 'read' && <span className="tag">只读</span>}
                   {m.def?.scope === 'group' && <span className="tag temp" title="群主创建的成员，只在本群；保存后成为 AI 成员库里的定义文件">未保存</span>}
-                  {m.def?.scope === 'group' && isOwner && <button className="link-btn" onClick={() => setSaving(m)}>保存…</button>}
+                  {m.def?.scope === 'group' && (m.nodeId ? m.agentOwnerId === me.id : isOwner) && <button className="link-btn" onClick={() => setSaving(m)}>保存…</button>}
                 </div>
                 {m.duty && <div className="m-duty" title={`本群职责（群主写下）：${m.duty}`}>{m.duty}</div>}
                 {m.kind === 'agent' ? (
@@ -358,10 +358,14 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
   const [loc, setLoc] = useState(0);
   const [fileId, setFileId] = useState(FILE_ID.test(m.name) ? m.name : '');
   useEffect(() => {
-    api<DefLibrary>('GET', `/api/defs?groupId=${encodeURIComponent(g.id)}`)
-      .then(l => setLib({ ...l, locations: l.locations.filter(x => x.scope === 'project' || x.scope === 'global') }))
+    const q = m.nodeId ? `groupId=${encodeURIComponent(g.id)}&nodeId=${encodeURIComponent(m.nodeId)}` : `groupId=${encodeURIComponent(g.id)}`;
+    api<DefLibrary>('GET', `/api/defs?${q}`)
+      .then(l => setLib({
+        ...l,
+        locations: l.locations.filter(x => (m.nodeId ? x.scope === 'personal' : (x.scope === 'project' || x.scope === 'global'))),
+      }))
       .catch(() => setLib({ agents: [], skills: [], locations: [] }));
-  }, [g.id]);
+  }, [g.id, m.nodeId]);
   const { busy, error, run } = useSubmit(async () => {
     const l = lib!.locations[loc]!;
     const body = { scope: l.scope, dir: l.dir, fileId: fileId.trim() };
@@ -374,18 +378,32 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
     }
     onClose();
   });
-  const label = (l: DefLibrary['locations'][number]) => (l.scope === 'project' ? `项目 · ${l.dir?.split(/[\\/]/).filter(Boolean).pop()}` : DEF_SCOPE_LABEL[l.scope]);
+  const label = (l: DefLibrary['locations'][number]) => (
+    l.scope === 'project'
+      ? `项目 · ${l.dir?.split(/[\\/]/).filter(Boolean).pop()}`
+      : l.scope === 'personal' && l.nodeName
+        ? `本机节点 · ${l.nodeName}`
+        : DEF_SCOPE_LABEL[l.scope]
+  );
   return (
     <Modal title={`保存 ${m.name}`} sub="写成 AI 成员库里的一个定义文件。保存后它按文件里的设定工作，之后可以在 AI 成员库里修改指令和模型。" onClose={onClose}>
       <div className="def-sub field-gap">
         {m.def?.modelId}{m.effort ? ` · ${m.effort}` : ''}{m.def?.access === 'read' ? ' · 只读' : ''}{m.def?.description && <> · {m.def.description}</>}
       </div>
-      {!lib ? <div className="muted small">读取中…</div> : <>
+      {!lib ? <div className="muted small">读取中…</div> : !lib.locations.length ? (
+        <div className="warn-box">
+          {lib.nodeOffline || m.nodeId
+            ? `「${m.node?.name ?? '该电脑节点'}」当前离线，请先让该电脑上线后再保存到其角色库。`
+            : '当前没有可保存的目标目录。'}
+        </div>
+      ) : <>
         <div className="field"><label>保存到</label>
           <select className="loc-select" value={loc} onChange={e => setLoc(Number(e.target.value))}>
             {lib.locations.map((l, i) => <option key={l.path} value={i}>{label(l)} — {l.path}</option>)}
           </select>
-          <small className="muted">项目目录里的文件可以提交到 git，和同事共用</small></div>
+          <small className="muted">
+            {m.nodeId ? '保存在你自己的电脑节点（~/.agentchat/agents），之后可在 AI 成员库里修改和复用' : '项目目录里的文件可以提交到 git，和同事共用'}
+          </small></div>
         <div className="field"><label>文件名（不含 .md）</label>
           <input value={fileId} placeholder="例如 perf-tester" maxLength={64} onChange={e => setFileId(e.target.value)} /></div>
       </>}

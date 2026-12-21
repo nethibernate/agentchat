@@ -1,6 +1,9 @@
 // What the desktop app (apps/desktop) adds to the page through its preload
 // script. In a plain browser `desktop` is undefined and the page works as before.
-import type { ClaudeSubagentCandidate, EnvStatus, ListenModelState, LocalModelsResult } from '@agentchat/shared';
+import type {
+  ClaudeSubagentCandidate, ColorMode, EnvStatus, LarkFetchResult,
+  ListenModelState, LocalModelsResult, LocalThemesResult, ThemeChoice, ThemeInfo, ThemeManifest,
+} from '@agentchat/shared';
 
 export interface DesktopNodeStatus {
   paired: boolean;
@@ -53,6 +56,15 @@ export interface DesktopBridge {
     setModelTags(id: string, body: Record<string, unknown>): Promise<LocalModelsResult>;
     setListenModel(value: string): Promise<ListenModelState>;
     claudeSubagents(): Promise<{ candidates: ClaudeSubagentCandidate[] }>;
+    themes?(): Promise<LocalThemesResult>;
+    setTheme?(theme: ThemeChoice | null): Promise<LocalThemesResult>;
+    setColorMode?(mode: ColorMode): Promise<{ colorMode: ColorMode }>;
+    installTheme?(body: { name: string; data: string; overwrite?: boolean; dryRun?: boolean }): Promise<
+      { theme: ThemeManifest; exists: ThemeInfo['source'] | null } | { theme: ThemeInfo; themes: ThemeInfo[] }
+    >;
+    removeTheme?(id: string): Promise<{ themes: ThemeInfo[] }>;
+    larkAvailable?(): Promise<{ available: boolean }>;
+    larkFetchDoc?(url: string): Promise<LarkFetchResult>;
     onModelsChanged?(cb: () => void): () => void;
   };
 }

@@ -756,6 +756,18 @@ export interface LocalModelsResult {
   listen: ListenModelState;
 }
 
+export interface LocalThemesResult {
+  themes: ThemeInfo[];
+  picked: ThemeChoice | null;
+  colorMode: ColorMode;
+  configured?: boolean;
+}
+
+export interface LarkFetchResult {
+  title: string;
+  body: string;
+}
+
 export interface ClaudeSubagentCandidate {
   source: string;
   id: string;

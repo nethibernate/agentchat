@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { canManageGroup, PERMISSION_TIERS, type AuditEntry, type Group, type OwnerPolicy, type PermissionTier } from '@agentchat/shared';
 import type { ListenModelState } from './Models.tsx';
 import { api } from './api.ts';
+import { desktop } from './desktop.ts';
 import { useStore } from './store.ts';
 import { Icon } from './Icon.tsx';
 import { Modal } from './Modals.tsx';
@@ -30,7 +31,42 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
   const [entries, setEntries] = useState<AuditEntry[] | null>(null);
   const [error, setError] = useState('');
   const [listenModel, setListenModel] = useState<ListenModelState | null>(null);
-  useEffect(() => { if (canEdit) api<ListenModelState>('GET', '/api/listen-model').then(setListenModel).catch(() => {}); }, []);
+  const [listenHere, setListenHere] = useState(false);
+  const owner = g.members.find(m => m.id === g.ownerId);
+
+  // Listening triage runs on whichever computer hosts the group's owner AI:
+  // read THIS computer's local setting via IPC when our computer hosts it,
+  // instead of querying Hub's /api/listen-model.
+  useEffect(() => {
+    if (!canEdit) return;
+    let live = true;
+    (async () => {
+      if (desktop?.local) {
+        const [info, nodeSt] = await Promise.all([
+          desktop.serverInfo?.().catch(() => null),
+          desktop.node.status().catch(() => null),
+        ]);
+        const myLocalNodeId = nodeSt?.paired && (!nodeSt.userId || nodeSt.userId === me.id) ? nodeSt.nodeId : undefined;
+        const ownerIsHere = owner
+          ? (owner.nodeId ? owner.nodeId === myLocalNodeId : !!info?.isLocal)
+          : !!info?.isLocal;
+        if (!live) return;
+        setListenHere(ownerIsHere);
+        if (ownerIsHere) {
+          const r = await desktop.local.models(false, true).catch(() => null);
+          if (live && r) setListenModel(r.listen);
+        } else {
+          setListenModel(null);
+        }
+        return;
+      }
+      if (!owner?.nodeId && isOwner) {
+        const r = await api<ListenModelState>('GET', '/api/listen-model').catch(() => null);
+        if (live && r) { setListenHere(true); setListenModel(r); }
+      }
+    })();
+    return () => { live = false; };
+  }, [canEdit, isOwner, me.id, owner?.id, owner?.nodeId]);
 
   const load = () => { if (canEdit) api<{ entries: AuditEntry[] }>('GET', `/api/groups/${groupId}/audit`).then(r => setEntries(r.entries)).catch(() => setEntries([])); };
   useEffect(load, [groupId, g.rules.length, g.permission]);
@@ -46,7 +82,6 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
     setError('');
     try { await api('PATCH', `/api/groups/${groupId}`, body); } catch (e) { setError((e as Error).message); }
   };
-  const owner = g.members.find(m => m.id === g.ownerId);
   const people = g.members.filter(m => m.kind === 'human').length;
   const removeRule = async (rule: string) => {
     try { await api('DELETE', `/api/groups/${groupId}/rules?rule=${encodeURIComponent(rule)}`); } catch (e) { setError((e as Error).message); }
@@ -85,7 +120,11 @@ export function PermissionModal({ groupId, onClose }: { groupId: string; onClose
           <label className="owner-use">
             <button className={`switch ${g.listen ? 'on' : ''}`} disabled={!canEdit} onClick={() => patch({ listen: !g.listen })}><i /></button>
             <small>{g.listen
-              ? <>群里有两个及以上的人类时，没有 @ 的消息先由{listenModel?.effective ? ` ${listenModel.effective} ` : '群主'}判断要不要群主参与{people < 2 ? '（现在只有一个人类，消息都交给群主）' : ''}</>
+              ? <>群里有两个及以上的人类时，没有 @ 的消息先由{listenHere
+                  ? (listenModel?.effective ? `本机 ${listenModel.effective} ` : '群主')
+                  : owner?.node
+                    ? `群主所在电脑（${owner.node.name}）的旁听模型`
+                    : '群主所在电脑的旁听模型'}判断要不要群主参与{people < 2 ? '（现在只有一个人类，消息都交给群主）' : ''}</>
               : '关闭：人类之间没有 @ 的消息不叫群主，需要时 @ 它'}</small>
           </label>
         </div>

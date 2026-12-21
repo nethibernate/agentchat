@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { posix as pathPosix, win32 as pathWin32 } from 'node:path';
 import type { EnvStatus, ToolCheck } from '@agentchat/shared';
 import type { ModelCatalog } from './catalog.ts';
 import { probeClaude } from './claude-bin.ts';
@@ -19,6 +22,52 @@ const execVersion = (cmd: string, args: string[], kind: EnvKind, ms = 6000) =>
   });
 
 const firstLine = (s: string) => s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? '';
+
+// Detect Antigravity Desktop App so users who only installed the desktop IDE
+// (which does not bundle the standalone `agy` CLI) get an actionable hint.
+export function findAntigravityApp(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  exists?: (p: string) => boolean;
+} = {}): string | null {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const exists = opts.exists ?? existsSync;
+  const pjoin = platform === 'win32' ? pathWin32.join : pathPosix.join;
+  const candidates: string[] = [];
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA ?? pjoin(home, 'AppData', 'Local');
+    const programFiles = env.ProgramFiles ?? env.PROGRAMFILES ?? 'C:\\Program Files';
+    candidates.push(
+      pjoin(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+      pjoin(programFiles, 'Antigravity', 'Antigravity.exe'),
+    );
+  } else if (platform === 'darwin') {
+    candidates.push(
+      '/Applications/Antigravity.app',
+      pjoin(home, 'Applications', 'Antigravity.app'),
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/antigravity',
+      '/usr/local/bin/antigravity',
+      '/opt/Antigravity/antigravity',
+      pjoin(home, '.local', 'bin', 'antigravity'),
+    );
+  }
+  for (const p of candidates) {
+    if (p && exists(p)) return p;
+  }
+  return null;
+}
+
+export function agyInstallCommand(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32'
+    ? 'irm https://antigravity.google/cli/install.ps1 | iex'
+    : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+}
 
 async function checkGit(): Promise<ToolCheck> {
   const r = await execVersion('git', ['--version'], 'git');
@@ -45,9 +94,16 @@ async function checkLark(): Promise<ToolCheck> {
 export async function checkLocalEnv(
   catalog: ModelCatalog,
   dataDir: string,
-  opts: { refresh?: boolean; probe?: boolean; immediate?: boolean } = {},
+  opts: {
+    refresh?: boolean;
+    probe?: boolean;
+    immediate?: boolean;
+    findAntigravityApp?: () => string | null;
+    platform?: NodeJS.Platform;
+  } = {},
 ): Promise<EnvStatus> {
   const doProbe = opts.probe !== false;
+  const platform = opts.platform ?? process.platform;
   if (opts.refresh && doProbe) {
     await Promise.race([catalog.refresh(), new Promise(r => setTimeout(r, 15_000))]);
   } else if (!opts.immediate) {
@@ -108,7 +164,17 @@ export async function checkLocalEnv(
     const info = byRuntime.get(rt);
     const n = countModels(rt);
     const binPath = doProbe ? (findCli(cli, { env: agentEnv(envKind) }) ?? undefined) : undefined;
+    const desktopApp = rt === 'acp:antigravity' && !binPath
+      ? (opts.findAntigravityApp ? opts.findAntigravityApp() : (doProbe ? findAntigravityApp({ platform }) : null))
+      : null;
     if (!info) {
+      if (desktopApp) {
+        agents.push({
+          id: rt, label, installed: true, ok: false, path: desktopApp, models: 0, optional: true,
+          detail: `已检测到 Antigravity 桌面应用，但协作需要安装独立 CLI（agy，与桌面应用共享账号）。安装命令：${agyInstallCommand(platform)}`,
+        });
+        continue;
+      }
       agents.push({
         id: rt, label, installed: !!binPath, ok: false, path: binPath, optional: true,
         detail: doProbe ? (binPath ? '已找到程序，正在探测可用模型…（冷启动可能需要 10–30 秒，稍后点「重新检测」）' : '正在检测…') : '未启用探测',
@@ -116,6 +182,27 @@ export async function checkLocalEnv(
       continue;
     }
     const missing = !info.available && /没有安装/.test(info.reason ?? '');
+    if (missing && binPath) {
+      agents.push({
+        id: rt, label: info.label, installed: true, ok: false, version: info.version, path: binPath, models: n, optional: true,
+        detail: '已找到程序，正在探测可用模型…（冷启动可能需要 10–30 秒，稍后自动刷新）',
+      });
+      continue;
+    }
+    if (missing && !binPath && desktopApp) {
+      agents.push({
+        id: rt, label: info.label, installed: true, ok: false, path: desktopApp, models: n, optional: true,
+        detail: `已检测到 Antigravity 桌面应用，但协作需要安装独立 CLI（agy，与桌面应用共享账号）。安装命令：${agyInstallCommand(platform)}`,
+      });
+      continue;
+    }
+    if (missing && !binPath && rt === 'acp:antigravity') {
+      agents.push({
+        id: rt, label: info.label, installed: false, ok: false, version: info.version, models: n, optional: true,
+        detail: `${info.reason ?? '没有安装 agy'}（安装命令：${agyInstallCommand(platform)}）`,
+      });
+      continue;
+    }
     agents.push({
       id: rt, label: info.label, installed: !missing || !!binPath, ok: info.available, version: info.version, path: binPath, models: n, optional: true,
       detail: info.available ? [info.detail, n ? `${n} 个模型` : ''].filter(Boolean).join(' · ') || '可用' : (info.reason ?? '不可用'),

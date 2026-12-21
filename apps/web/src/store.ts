@@ -102,17 +102,58 @@ const upsert = <T extends { id: string }>(list: T[], item: T) =>
 
 let toastSeq = 0;
 const TOAST_MS = 8000;
+let localUiConfigured: boolean | null = null;
+let catalogLoading = false;
 
 export const actions = {
   setMe: (me: User | null) => {
     clearTimeout(draftTimer);
+    const localThemes = !!desktop?.local?.themes;
     if (!me) {
       pendingOpenGroup = null;
       set({
-        me: null, myTheme: null, drafts: {}, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {},
+        me: null, ...(localThemes ? {} : { myTheme: null }), drafts: {}, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {},
         messages: {}, hasMore: {}, loadingOlder: {}, notifications: [], unreadNotes: 0,
         activeFolder: ALL_FOLDERS, activeGroup: null, side: null, inbox: false, tabs: [],
       });
+      return;
+    }
+    if (localThemes) {
+      // Desktop node owns its own UI theme & color mode (~/.agentchat/ui-prefs.json);
+      // do not let a remote Hub account clobber local appearance. If upgrading from
+      // an older version before ui-prefs.json existed, migrate the user's own local
+      // server theme/colorMode once.
+      set({ me, drafts: loadDrafts() });
+      if (localUiConfigured !== true) {
+        void (async () => {
+          const info = await desktop?.serverInfo?.().catch(() => null);
+          if (!info?.isLocal) return;
+          if (localUiConfigured === null) {
+            const cur = await desktop?.local?.themes?.().catch(() => null);
+            if (!cur || cur.configured !== false) { localUiConfigured = true; return; }
+            localUiConfigured = false;
+          }
+          if (localUiConfigured) return;
+          let picked = me.theme ?? null;
+          let mode = me.colorMode;
+          if (me.theme === undefined) {
+            const r = await api<{ picked: ThemeChoice | null; colorMode: ColorMode }>('GET', '/api/me/theme').catch(() => null);
+            if (r) { picked = r.picked; mode = r.colorMode; }
+          }
+          if (localUiConfigured) return;
+          localUiConfigured = true;
+          const finalMode = mode && mode !== 'system' ? mode : storedMode();
+          if (picked) {
+            set({ myTheme: picked });
+            desktop?.local?.setTheme?.(picked).catch(() => {});
+          }
+          if (finalMode !== 'system') {
+            set({ colorMode: finalMode });
+            rememberMode(finalMode);
+            desktop?.local?.setColorMode?.(finalMode).catch(() => {});
+          }
+        })();
+      }
       return;
     }
     set({ me, myTheme: me.theme ?? null, ...(me.colorMode ? { colorMode: me.colorMode } : {}), drafts: loadDrafts() });
@@ -126,21 +167,71 @@ export const actions = {
 
   // ---- looks ----
   async loadThemes() {
+    if (desktop?.local?.themes) {
+      const local = await desktop.local.themes();
+      const info = await desktop.serverInfo?.().catch(() => null);
+      if (local.configured !== false) {
+        localUiConfigured = true;
+        rememberMode(local.colorMode);
+        set({ themes: local.themes, myTheme: local.picked, colorMode: local.colorMode });
+      } else {
+        if (localUiConfigured === null) localUiConfigured = false;
+        // Upgrading from an older version without ~/.agentchat/ui-prefs.json:
+        // preserve existing localStorage colorMode rather than resetting it to 'system'.
+        const savedMode = storedMode();
+        set({ themes: local.themes, colorMode: savedMode });
+        if (!info?.isLocal && savedMode !== 'system') {
+          localUiConfigured = true;
+          desktop.local.setColorMode?.(savedMode).catch(() => {});
+        }
+      }
+      // Only check defaultTheme on the user's own local server (for browser visitors' default).
+      if (info?.isLocal) {
+        api<ThemeList>('GET', '/api/themes').then(r => set({ defaultTheme: r.default })).catch(() => {});
+      }
+      return;
+    }
     const r = await api<ThemeList>('GET', '/api/themes');
     set({ themes: r.themes, defaultTheme: r.default });
   },
-  // Pick a look for myself (null: follow the default). Shows at once, then saves.
   // Light, dark or system, for every theme. Shows at once, then saves.
   async setColorMode(mode: ColorMode) {
     const before = state.colorMode;
     set({ colorMode: mode });
     rememberMode(mode);
+    if (desktop?.local?.setColorMode) {
+      localUiConfigured = true;
+      try {
+        await desktop.local.setColorMode(mode);
+      } catch (e) {
+        set({ colorMode: before }); rememberMode(before); throw e;
+      }
+      if (state.me) {
+        const info = await desktop.serverInfo?.().catch(() => null);
+        if (info?.isLocal) api('PUT', '/api/me/color-mode', { mode }).catch(() => {});
+      }
+      return;
+    }
     if (!state.me) return;
     try { await api('PUT', '/api/me/color-mode', { mode }); } catch (e) { set({ colorMode: before }); rememberMode(before); throw e; }
   },
   async setMyTheme(theme: ThemeChoice | null) {
     const before = state.myTheme;
     set({ myTheme: theme });
+    if (desktop?.local?.setTheme) {
+      localUiConfigured = true;
+      try {
+        const r = await desktop.local.setTheme(theme);
+        set({ themes: r.themes, myTheme: r.picked });
+      } catch (e) {
+        set({ myTheme: before }); throw e;
+      }
+      if (state.me) {
+        const info = await desktop.serverInfo?.().catch(() => null);
+        if (info?.isLocal) api('PUT', '/api/me/theme', { theme }).catch(() => {});
+      }
+      return;
+    }
     try { await api('PUT', '/api/me/theme', { theme }); } catch (e) { set({ myTheme: before }); throw e; }
   },
   async setDefaultTheme(theme: ThemeChoice) {
@@ -207,7 +298,11 @@ export const actions = {
       await actions.openGroup(targetOpen);
     } else if (keepId) await actions.syncGroup(keepId);
     else if (state.activeGroup) set({ activeGroup: null });
-    if (!state.catalog.loaded) void actions.loadCatalog();
+    // Only pull Hub's model catalog if this account can use Hub-local AIs or a
+    // group already contains Hub-local AIs needing model metadata.
+    const needHubCatalog = state.me?.role === 'owner'
+      || g.groups.some(x => x.members.some(m => m.kind === 'agent' && !m.nodeId));
+    if (!state.catalog.loaded && needHubCatalog) void actions.loadCatalog();
   },
 
   async loadRecentDirs() {
@@ -281,9 +376,15 @@ export const actions = {
   },
 
   async loadCatalog(refresh = false) {
-    const c = await api<Catalog>('GET', refresh ? '/api/agent-models?refresh=1' : '/api/agent-models').catch(() => null);
-    if (c) set({ catalog: { ...c, loaded: true } });
-    return c;
+    if (!refresh && catalogLoading) return null;
+    catalogLoading = true;
+    try {
+      const c = await api<Catalog>('GET', refresh ? '/api/agent-models?refresh=1' : '/api/agent-models').catch(() => null);
+      if (c) set({ catalog: { ...c, loaded: true } });
+      return c;
+    } finally {
+      catalogLoading = false;
+    }
   },
 
   // A group was deleted (here or by someone else): forget it and its notifications.
@@ -377,6 +478,10 @@ export const actions = {
       set({ folders, groups, activeFolder: state.activeFolder === e.folderId ? ALL_FOLDERS : state.activeFolder });
     } else if (e.type === 'group.upserted') {
       set({ groups: upsert(state.groups, e.group) });
+      // Lazily pull Hub's model catalog if this session later joins a group with a Hub-local AI.
+      if (!state.catalog.loaded && e.group.members.some(m => m.kind === 'agent' && !m.nodeId)) {
+        void actions.loadCatalog();
+      }
       // The server sends the new message first and the updated unread count
       // second, so the open group gets marked read here.
       if (state.activeGroup === e.group.id && e.group.unread > 0) actions.markRead(e.group.id);

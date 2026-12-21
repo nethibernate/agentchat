@@ -155,9 +155,10 @@ export function memberStatus(m: Member, g: Group): { text: string; cls: string }
   if ((g.approvals ?? []).some(a => a.memberId === m.id)) return { text: '等批准', cls: 'c-warn' };
   if (m.state === 'busy') return { text: queued ? '处理中，之后还有消息' : '处理中', cls: 'c-run' };
   if (queued) return { text: '排队中', cls: 'c-run' };
-  const rt = getState().catalog.runtimes.find(r => r.runtime === (m.runtime ?? 'claude-code'));
   if (m.node && !m.node.online) return { text: `${m.node.name} 离线`, cls: 'c-err' };
-  if (rt && !rt.available && !m.node) return { text: '不可用', cls: 'c-err' };
+  const rtList = m.nodeId ? getState().nodeCatalogs[m.nodeId]?.runtimes : getState().catalog.runtimes;
+  const rt = rtList?.find(r => r.runtime === (m.runtime ?? 'claude-code'));
+  if (rt && !rt.available) return { text: '不可用', cls: 'c-err' };
   if ((g.questions ?? []).some(q => q.askerId === m.id)) return { text: '等人回答', cls: 'c-warn' };
   return { text: '空闲', cls: '' };
 }

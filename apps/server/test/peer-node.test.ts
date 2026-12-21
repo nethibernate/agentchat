@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zipSync, strToU8 } from 'fflate';
 import WebSocket from 'ws';
 import type { AgentModel } from '@agentchat/shared';
 import { findCli, shellSafeCommand, winNeedsShell } from '../src/agents/cli-bin.ts';
 import { ModelCatalog } from '../src/agents/catalog.ts';
-import { FakeAdapter, reply } from '../src/agents/fake.ts';
+import { agyInstallCommand, checkLocalEnv, findAntigravityApp } from '../src/agents/env-check.ts';
+import { callTool, FakeAdapter, reply } from '../src/agents/fake.ts';
 import { createLocalOps } from '../src/agents/local-ops.ts';
 import { FileModelPrefs } from '../src/agents/node-config.ts';
 import type { TriageInput, TriageResult } from '../src/agents/triage.ts';
@@ -17,6 +19,8 @@ import { NodeAgent } from '../src/node/client.ts';
 import { Peer, type Wire } from '../src/node/peer.ts';
 import { sanitizeCatalog } from '../src/node/remote-host.ts';
 import { LIMITS } from '../src/agents/runner.ts';
+import { ThemeLibrary } from '../src/themes.ts';
+import { createLocalUiHandler } from '../../desktop/src/local-ui.ts';
 import { agentHarness } from './harness.ts';
 
 // Tests for peer-equal node capabilities:
@@ -447,4 +451,320 @@ function describePeerHubTests() {
       ws.close();
     }
   });
+
+  test('Hub /api/lark and /doc/import are owner-only (remote colleagues cannot borrow Hub lark-cli)', async () => {
+    const { client: bob, user: bobUser } = await addMemberUser('bob-lark');
+    const gr = await h.owner.req('POST', '/api/groups', { name: '飞书隔离测试' });
+    const gid = gr.data.group.id as string;
+    await h.owner.req('POST', `/api/groups/${gid}/members`, { userIds: [bobUser.id] });
+
+    const larkRes = await bob.req('GET', '/api/lark');
+    assert.equal(larkRes.status, 200);
+    assert.equal(larkRes.data.available, false);
+
+    const impRes = await bob.req('POST', `/api/groups/${gid}/doc/import`, { url: 'https://example.feishu.cn/docx/abc' });
+    assert.equal(impRes.status, 403);
+  });
+
+  test('remote node owner can save a group-only AI member straight to their own node (personal)', async () => {
+    const { client: bob, user: bobUser } = await addMemberUser('bob-save');
+    let askedCreate = false;
+    const ownerAdapter = new FakeAdapter(async function* (req) {
+      if (!askedCreate) {
+        askedCreate = true;
+        await callTool(req, 'create_member', {
+          name: '协议专员',
+          description: '校验 protobuf 变更',
+          instructions: '只读审查 proto 协议变更',
+          model: 'claude-sonnet-5.5',
+          effort: 'medium',
+          access: 'read',
+          reason: '需要专人校验协议',
+        });
+      }
+      yield* reply('已提议新建协议专员');
+    });
+    const { ws, nodeId, agent } = await pairAndConnect(bob, { adapter: ownerAdapter });
+    try {
+      const gr = await bob.req('POST', '/api/groups', {
+        name: '远程保存成员测试',
+        owner: { def: 'captain', nodeId },
+      });
+      assert.equal(gr.status, 200, JSON.stringify(gr.data));
+      const gid = gr.data.group.id as string;
+      const hubOwnerId = ((await bob.req('GET', '/api/users')).data.users as { id: string; role: string }[]).find(u => u.role === 'owner')!.id;
+      await bob.req('POST', `/api/groups/${gid}/members`, { userIds: [hubOwnerId] });
+
+      // Trigger Bob's remote owner AI to propose creating a group-only specialist, then Bob approves it.
+      await bob.req('POST', `/api/groups/${gid}/messages`, { body: '@Captain 请新建一个协议专员' });
+      const card = await h.until(async () => {
+        const list = (await bob.req('GET', `/api/groups/${gid}/approvals`)).data.approvals as any[];
+        return list.find(a => a.kind === 'member');
+      });
+      assert.equal((await bob.req('POST', `/api/approvals/${card.id}`, { allow: true })).status, 200);
+      await h.idle(gid);
+
+      const gAfter = (await bob.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === gid);
+      const created = gAfter.members.find((m: any) => m.name === '协议专员');
+      assert.ok(created, 'approved specialist should join group');
+      assert.equal(created.def?.scope, 'group');
+      assert.equal(created.agentOwnerId, bobUser.id);
+
+      // Hub owner cannot save Bob's remote AI member (403).
+      const ownerTry = await h.owner.req('POST', `/api/groups/${gid}/members/${created.id}/save`, {
+        scope: 'personal',
+        fileId: 'proto-spec',
+      });
+      assert.equal(ownerTry.status, 403);
+
+      // Bob cannot save a remote AI member to Hub global (400).
+      const wrongScope = await bob.req('POST', `/api/groups/${gid}/members/${created.id}/save`, {
+        scope: 'global',
+        fileId: 'proto-spec',
+      });
+      assert.equal(wrongScope.status, 400);
+
+      // Bob saves it to his own node (`personal`) → Hub forwards `defs.write` to Bob's node and links it.
+      const ok = await bob.req('POST', `/api/groups/${gid}/members/${created.id}/save`, {
+        scope: 'personal',
+        fileId: 'proto-spec',
+      });
+      assert.equal(ok.status, 200, JSON.stringify(ok.data));
+      const updated = ok.data.group.members.find((m: any) => m.id === created.id);
+      assert.equal(updated.def.scope, 'personal');
+
+      // Verify the file was written onto Bob's node (accessible via /api/defs/file?scope=personal&nodeId=...).
+      const readBack = await bob.req('GET', `/api/defs/file?scope=personal&nodeId=${encodeURIComponent(nodeId)}&id=proto-spec`);
+      assert.equal(readBack.status, 200, JSON.stringify(readBack.data));
+      assert.match(readBack.data.content, /只读审查 proto 协议变更/);
+    } finally {
+      agent.dispose();
+      ws.close();
+    }
+  });
 }
+
+test('findAntigravityApp & checkLocalEnv surface actionable agy CLI install hint when only Desktop App is installed', async () => {
+  // 1. Platform path detection
+  assert.equal(
+    findAntigravityApp({
+      platform: 'win32',
+      home: 'C:\\Users\\demo',
+      env: { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local' },
+      exists: p => p.endsWith('Programs\\Antigravity\\Antigravity.exe') || p.endsWith('Programs/Antigravity/Antigravity.exe'),
+    }),
+    join('C:\\Users\\demo\\AppData\\Local', 'Programs', 'Antigravity', 'Antigravity.exe'),
+  );
+  assert.equal(
+    findAntigravityApp({
+      platform: 'darwin',
+      home: '/Users/demo',
+      env: {},
+      exists: p => p === '/Applications/Antigravity.app',
+    }),
+    '/Applications/Antigravity.app',
+  );
+  assert.match(agyInstallCommand('win32'), /install\.ps1/);
+  assert.match(agyInstallCommand('darwin'), /install\.sh/);
+
+  // 2. checkLocalEnv marks acp:antigravity as installed=true, ok=false (warning) with desktop path + CLI install command
+  const dir = mkTmp('agentchat-env-agy-');
+  const catalog = new ModelCatalog({ detect: false });
+  const envWin = await checkLocalEnv(catalog, dir, {
+    probe: false,
+    platform: 'win32',
+    findAntigravityApp: () => 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
+  });
+  const agyWin = envWin.agents.find(a => a.id === 'acp:antigravity');
+  assert.ok(agyWin);
+  assert.equal(agyWin.installed, true);
+  assert.equal(agyWin.ok, false);
+  assert.equal(agyWin.path, 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe');
+  assert.match(agyWin.detail, /Antigravity 桌面应用/);
+  assert.match(agyWin.detail, /install\.ps1/);
+
+  const envMac = await checkLocalEnv(catalog, dir, {
+    probe: false,
+    platform: 'darwin',
+    findAntigravityApp: () => '/Applications/Antigravity.app',
+  });
+  const agyMac = envMac.agents.find(a => a.id === 'acp:antigravity');
+  assert.ok(agyMac);
+  assert.equal(agyMac.installed, true);
+  assert.equal(agyMac.ok, false);
+  assert.match(agyMac.detail, /install\.sh/);
+});
+
+test('LocalOps manages per-computer UI themes & color mode locally without Hub', async () => {
+  const dir = mkTmp('agentchat-local-themes-');
+  const builtinDir = join(dir, 'builtin-themes');
+  const installDir = join(dir, 'installed-themes');
+  mkdirSync(join(builtinDir, 'harbor'), { recursive: true });
+  writeFileSync(join(builtinDir, 'harbor', 'theme.json'), JSON.stringify({
+    id: 'harbor', name: '海港', version: '1.0.0', scheme: 'light', modes: ['light', 'dark'],
+    layout: { groupList: 'conversations', groupHeader: 'crew', messages: 'bubbles', attention: ['crew', 'inbox'], inspector: 'tabs', tasks: 'lanes', statusBar: false },
+    options: [],
+  }));
+  writeFileSync(join(builtinDir, 'harbor', 'theme.css'), ':root { --ac-bg: #fff; }\n');
+
+  const prefs = new FileModelPrefs(dir);
+  const catalog = new ModelCatalog({ detect: false });
+  const themes = new ThemeLibrary(builtinDir, installDir);
+  const ops = createLocalOps({ catalog, adapters: {}, prefs, dataDir: dir, themes, probe: false });
+
+  const initial = ops.getThemes();
+  assert.equal(initial.themes.length, 1);
+  assert.equal(initial.themes[0]!.id, 'harbor');
+  assert.equal(initial.picked, null);
+  assert.equal(initial.colorMode, 'system');
+  assert.equal(initial.configured, false, 'fresh install without ui-prefs.json reports configured=false for upgrade migration');
+
+  // Persist local color mode & theme choice in ~/.agentchat/ui-prefs.json
+  assert.deepEqual(ops.setColorMode('dark'), { colorMode: 'dark' });
+  const afterPick = ops.setTheme({ id: 'harbor', options: {} });
+  assert.equal(afterPick.picked?.id, 'harbor');
+  assert.equal(afterPick.colorMode, 'dark');
+  assert.equal(afterPick.configured, true);
+
+  // Install a custom zip theme locally & remove it
+  const zip = zipSync({
+    'theme.json': strToU8(JSON.stringify({
+      id: 'my-neon', name: '霓虹', version: '1.0.0', scheme: 'dark',
+      layout: { groupList: 'conversations', groupHeader: 'crew', messages: 'bubbles', attention: ['crew', 'inbox'], inspector: 'tabs', tasks: 'lanes', statusBar: false },
+      options: [],
+    })),
+    'theme.css': strToU8(':root { --ac-bg: #111; }\n'),
+  });
+  const data = Buffer.from(zip).toString('base64');
+  const dry = ops.installTheme({ name: 'my-neon.zip', data, dryRun: true }) as { theme: { id: string }; exists: string | null };
+  assert.equal(dry.theme.id, 'my-neon');
+  assert.equal(dry.exists, null);
+
+  const installed = ops.installTheme({ name: 'my-neon.zip', data }) as { theme: { id: string }; themes: { id: string }[] };
+  assert.equal(installed.theme.id, 'my-neon');
+  assert.ok(installed.themes.some(t => t.id === 'my-neon'));
+
+  const removed = ops.removeTheme('my-neon');
+  assert.ok(!removed.themes.some(t => t.id === 'my-neon'));
+});
+
+test('createLocalUiHandler serves UI & local themes strictly from disk and only forwards /api/* & external URLs', async () => {
+  const dir = mkTmp('agentchat-local-ui-');
+  const webDir = join(dir, 'web');
+  const builtinThemes = join(dir, 'builtin-themes');
+  const installThemes = join(dir, 'installed-themes');
+  const mkManifest = (id: string) => JSON.stringify({
+    id, name: id, version: '1.0.0', scheme: 'light',
+    layout: { groupList: 'conversations', groupHeader: 'crew', messages: 'bubbles', attention: ['crew'], inspector: 'tabs', tasks: 'lanes', statusBar: false },
+  });
+  mkdirSync(join(webDir, 'assets'), { recursive: true });
+  mkdirSync(join(builtinThemes, 'harbor'), { recursive: true });
+  mkdirSync(join(builtinThemes, 'corrupt'), { recursive: true });
+  mkdirSync(join(builtinThemes, 'partial'), { recursive: true });
+  mkdirSync(join(installThemes, 'harbor'), { recursive: true });
+  mkdirSync(join(installThemes, 'corrupt'), { recursive: true });
+  mkdirSync(join(installThemes, 'partial'), { recursive: true });
+  mkdirSync(join(installThemes, 'evil'), { recursive: true });
+
+  writeFileSync(join(webDir, 'index.html'), '<!doctype html><html><body>LOCAL-NODE-UI</body></html>');
+  writeFileSync(join(webDir, 'assets', 'app-abc.js'), 'console.log("local");');
+  writeFileSync(join(builtinThemes, 'harbor', 'theme.json'), mkManifest('harbor'));
+  writeFileSync(join(builtinThemes, 'harbor', 'theme.css'), '/* builtin */');
+  writeFileSync(join(builtinThemes, 'harbor', 'only-in-builtin.txt'), 'builtin-only');
+  writeFileSync(join(installThemes, 'harbor', 'theme.json'), mkManifest('harbor'));
+  writeFileSync(join(installThemes, 'harbor', 'theme.css'), '/* installed-override */');
+  writeFileSync(join(builtinThemes, 'corrupt', 'theme.json'), mkManifest('corrupt'));
+  writeFileSync(join(builtinThemes, 'corrupt', 'theme.css'), '/* builtin-valid */');
+  writeFileSync(join(installThemes, 'corrupt', 'theme.json'), mkManifest('wrong-id'));
+  writeFileSync(join(installThemes, 'corrupt', 'theme.css'), '/* should-be-skipped */');
+  writeFileSync(join(builtinThemes, 'partial', 'theme.json'), mkManifest('partial'));
+  writeFileSync(join(builtinThemes, 'partial', 'theme.css'), '/* builtin-partial-fallback */');
+  writeFileSync(join(installThemes, 'partial', 'theme.json'), '{"id":"partial"}');
+  writeFileSync(join(installThemes, 'partial', 'theme.css'), '/* half-baked-should-skip */');
+  writeFileSync(join(installThemes, 'evil', 'theme.json'), mkManifest('evil'));
+  writeFileSync(join(installThemes, 'evil', 'theme.css'), '@import url("https://evil.example/a.css");');
+
+  const passthroughCalls: { url: string; noRedirect?: boolean }[] = [];
+  const handler = createLocalUiHandler({
+    webDir,
+    builtinThemesDir: builtinThemes,
+    installThemesDir: installThemes,
+    isOurOrigin: o => o === 'http://remote-hub:8787',
+    passthrough: async (req, pOpts) => {
+      passthroughCalls.push({ url: req.url, noRedirect: pOpts?.noRedirect });
+      if (req.url.endsWith('/api/redir-302')) return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:8787/api/setup' } });
+      if (req.url.endsWith('/api/redir-throw')) throw new Error('Redirect was cancelled');
+      if (req.url.endsWith('/api/not-mod')) return new Response(null, { status: 304 });
+      return new Response(JSON.stringify({ proxied: req.url }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  // 1. Root & SPA routes come 100% from local webDir (never touch remote Hub)
+  const rRoot = await handler(new Request('http://remote-hub:8787/'));
+  assert.equal(rRoot.status, 200);
+  assert.match(await rRoot.text(), /LOCAL-NODE-UI/);
+  assert.equal(rRoot.headers.get('cache-control'), 'no-store');
+  assert.match(rRoot.headers.get('content-security-policy') ?? '', /ws:\/\/remote-hub:8787/);
+
+  const rSpa = await handler(new Request('http://remote-hub:8787/join/ABC123'));
+  assert.equal(rSpa.status, 200);
+  assert.match(await rSpa.text(), /LOCAL-NODE-UI/);
+
+  // 2. Hashed static asset served locally with immutable cache; missing asset returns 404 (not Hub, not HTML)
+  const rAsset = await handler(new Request('http://remote-hub:8787/assets/app-abc.js'));
+  assert.equal(rAsset.status, 200);
+  assert.match(await rAsset.text(), /local/);
+  assert.match(rAsset.headers.get('cache-control') ?? '', /immutable/);
+
+  const rMissing = await handler(new Request('http://remote-hub:8787/assets/stale-hub-hash.js'));
+  assert.equal(rMissing.status, 404);
+
+  // 3. Path traversal & non-GET blocked locally (cannot read files outside webDir)
+  writeFileSync(join(dir, 'secret.txt'), 'TOP-SECRET');
+  assert.equal((await handler(new Request('http://remote-hub:8787/assets/%2e%2e%2fsecret.txt'))).status, 400);
+  assert.equal((await handler(new Request('http://remote-hub:8787/%2e%2e/secret.txt'))).status, 404);
+  assert.equal((await handler(new Request('http://remote-hub:8787/', { method: 'POST' }))).status, 405);
+
+  // 4. Local themes lock onto valid installDir (no mixing files from builtinDir), ignore invalid manifest id, block unsafe CSS
+  const rTheme = await handler(new Request('http://remote-hub:8787/themes/harbor/theme.css?v=1'));
+  assert.equal(rTheme.status, 200);
+  assert.match(await rTheme.text(), /installed-override/);
+  assert.match(rTheme.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+
+  // Valid installed override locks the theme root: missing sibling file must NOT leak from builtinDir.
+  assert.equal((await handler(new Request('http://remote-hub:8787/themes/harbor/only-in-builtin.txt'))).status, 404);
+
+  // Broken/mismatched or half-baked (missing layout) manifest in installDir is ignored (falls back to valid builtinDir).
+  const rCorruptFallback = await handler(new Request('http://remote-hub:8787/themes/corrupt/theme.css'));
+  assert.equal(rCorruptFallback.status, 200);
+  assert.match(await rCorruptFallback.text(), /builtin-valid/);
+  const rPartialFallback = await handler(new Request('http://remote-hub:8787/themes/partial/theme.css'));
+  assert.equal(rPartialFallback.status, 200);
+  assert.match(await rPartialFallback.text(), /builtin-partial-fallback/);
+
+  const rEvilTheme = await handler(new Request('http://remote-hub:8787/themes/evil/theme.css'));
+  assert.equal(rEvilTheme.status, 200);
+  assert.match(await rEvilTheme.text(), /没有通过检查/);
+
+  assert.equal((await handler(new Request('http://remote-hub:8787/themes/nonexistent/theme.css'))).status, 404);
+  assert.equal(passthroughCalls.length, 0, 'ZERO UI or theme requests should ever hit remote Hub');
+
+  // 5. Pure data /api/* passes through with noRedirect=true and blocks 30x redirects with 502 (allowing 304); external URLs pass through normally
+  const rApi = await handler(new Request('http://remote-hub:8787/api/groups'));
+  assert.equal(rApi.status, 200);
+  const rRedir302 = await handler(new Request('http://remote-hub:8787/api/redir-302'));
+  assert.equal(rRedir302.status, 502);
+  const rRedirThrow = await handler(new Request('http://remote-hub:8787/api/redir-throw', { method: 'POST' }));
+  assert.equal(rRedirThrow.status, 502);
+  const r304 = await handler(new Request('http://remote-hub:8787/api/not-mod'));
+  assert.equal(r304.status, 304);
+  const rExt = await handler(new Request('https://example.com/pic.png'));
+  assert.equal(rExt.status, 200);
+  assert.deepEqual(passthroughCalls, [
+    { url: 'http://remote-hub:8787/api/groups', noRedirect: true },
+    { url: 'http://remote-hub:8787/api/redir-302', noRedirect: true },
+    { url: 'http://remote-hub:8787/api/redir-throw', noRedirect: true },
+    { url: 'http://remote-hub:8787/api/not-mod', noRedirect: true },
+    { url: 'https://example.com/pic.png', noRedirect: undefined },
+  ]);
+});

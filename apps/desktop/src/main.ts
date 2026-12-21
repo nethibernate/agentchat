@@ -7,6 +7,7 @@ import { nodes, onDaemonModelsChanged, onNodesChanged } from './nodes.ts';
 import { paths } from './paths.ts';
 import { startServer, type LocalServer } from './server.ts';
 import { badgeImage } from './badge.ts';
+import { installLocalUi } from './local-ui.ts';
 import { SpaceMonitor, type SpaceTarget } from './space-monitor.ts';
 import { useLoginShellPath } from './shell-path.ts';
 import { usePortableData } from './portable.ts';
@@ -72,7 +73,7 @@ const localDbExists = () => existsSync(joinPath(paths.data(), 'agentchat.db'));
 function notifyLocalModelsChanged() {
   if (!win || win.isDestroyed()) return;
   const u = win.webContents.getURL();
-  if (!isLauncherUrl(u) && ours(originOf(u))) win.webContents.send('local-models-changed');
+  if (isLauncherUrl(u) || ours(originOf(u))) win.webContents.send('local-models-changed');
 }
 
 // Start the local server on demand (lazy): users who only connect to a remote
@@ -90,6 +91,7 @@ function ensureLocal(): Promise<LocalServer> {
   }, notifyLocalModelsChanged).then(srv => {
     local = srv;
     localStarting = null;
+    nodes.stopIfIdle();
     refreshTray();
     void monitor?.poll();
     return srv;
@@ -189,7 +191,12 @@ type ProbeResult = { ok: true; serverId?: string } | { ok: false; error: string;
 // initialized (remote clients must never initialize someone else's empty Hub).
 async function probe(origin: string): Promise<ProbeResult> {
   try {
-    const r = await net.fetch(`${origin}/api/setup`, { signal: AbortSignal.timeout(6000), cache: 'no-store' });
+    const r = await net.fetch(`${origin}/api/setup`, {
+      signal: AbortSignal.timeout(6000),
+      cache: 'no-store',
+      redirect: 'error',
+      bypassCustomProtocolHandlers: true,
+    });
     const body = r.ok ? await r.json().catch(() => null) as { needsSetup?: unknown; serverId?: unknown } | null : null;
     if (typeof body?.needsSetup !== 'boolean') return { ok: false, error: `${origin} 不是 AgentChat 服务器（HTTP ${r.status}）` };
     const serverId = typeof body.serverId === 'string' ? body.serverId : undefined;
@@ -227,6 +234,7 @@ async function open(
       return seq === navSeq ? (e as Error).message : null;
     }
   } else {
+    if (!knownHub(origin)) return '该协作空间已移除';
     if (!opts.skipProbe) {
       const res = await probe(origin);
       if (seq !== navSeq) return null;
@@ -447,24 +455,46 @@ ipcMain.handle('node', async (e, a: { op: string; code?: string; dir?: string; u
 });
 
 // Direct local node operations (tools diagnostics, models/tags, listening triage
-// model, Claude Code subagents): ALWAYS executed on this computer via IPC, never
-// bounced through a remote Hub.
-const LOCAL_OPS = new Set(['env', 'models', 'setModelTags', 'setListenModel', 'claudeSubagents']);
-ipcMain.handle('local', async (e, a: { op: string; refresh?: boolean; immediate?: boolean; id?: string; body?: unknown; value?: string }) => {
+// model, themes/UI prefs, local Feishu lark-cli, Claude Code subagents): ALWAYS
+// executed on this computer via IPC, never bounced through a remote Hub.
+const LOCAL_OPS = new Set([
+  'env', 'models', 'setModelTags', 'setListenModel', 'claudeSubagents',
+  'themes', 'setTheme', 'setColorMode', 'installTheme', 'removeTheme',
+  'larkAvailable', 'larkFetchDoc',
+]);
+ipcMain.handle('local', async (
+  e,
+  a: {
+    op: string;
+    refresh?: boolean;
+    immediate?: boolean;
+    id?: string;
+    body?: unknown;
+    value?: string;
+    theme?: unknown;
+    mode?: string;
+    url?: string;
+  },
+) => {
+  const launcher = fromLauncher(e);
   const from = senderOrigin(e);
-  if (!ours(from)) throw new Error('不允许访问本机能力');
+  if (!launcher && !ours(from)) throw new Error('不允许访问本机能力');
   if (!a || !LOCAL_OPS.has(a.op)) throw new Error(`未知的本机操作：${String(a?.op ?? '')}`);
+  if (launcher && a.op !== 'env') throw new Error('不允许从启动页执行该本机操作');
   const payload: Record<string, unknown> = {
-    origin: from,
+    ...(from ? { origin: from } : {}),
     ...(a.refresh !== undefined ? { refresh: !!a.refresh } : {}),
     ...(a.immediate !== undefined ? { immediate: !!a.immediate } : {}),
     ...(a.id !== undefined ? { id: String(a.id) } : {}),
     ...(a.body !== undefined ? { body: a.body } : {}),
     ...(a.value !== undefined ? { value: String(a.value) } : {}),
+    ...(a.theme !== undefined ? { theme: a.theme } : {}),
+    ...(a.mode !== undefined ? { mode: String(a.mode) } : {}),
+    ...(a.url !== undefined ? { url: String(a.url) } : {}),
   };
-  const onLocalServer = !!local && from === local.origin;
-  // Remote Hub web pages must never silently read local ~/.claude/agents files:
-  // require this Hub to be paired as a local node AND ask native user confirmation.
+  const onLocalServer = !!local && (launcher || from === local.origin);
+  // Require this remote Hub to be paired as a local node AND ask native user
+  // confirmation before scanning local ~/.claude/agents for import.
   if (a.op === 'claudeSubagents' && !onLocalServer) {
     const st = nodes.status(from);
     if (!st.paired) throw new Error('请先在「我的电脑」配对本机节点后再导入本机 Claude Code 子代理');
@@ -482,9 +512,10 @@ ipcMain.handle('local', async (e, a: { op: string; refresh?: boolean; immediate?
     const r = await (parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts));
     if (r.response !== 0) throw new Error('已取消读取本机 Claude Code 子代理');
   }
+  const timeoutMs = a.op === 'larkFetchDoc' ? 130_000 : 35_000;
   const res = onLocalServer
-    ? await local!.localCall(a.op, payload)
-    : await nodes.localCall(a.op, payload);
+    ? await local!.localCall(a.op, payload, timeoutMs)
+    : await nodes.localCall(a.op, payload, timeoutMs);
   // Keep both local processes synced when model tags are edited on this machine.
   if (a.op === 'setModelTags') {
     if (onLocalServer && nodes.isRunning()) void nodes.localCall('reloadPrefs').catch(() => {});
@@ -528,6 +559,13 @@ app.on('window-all-closed', () => { /* stay in the tray */ });
 
 if (first) app.whenReady().then(() => {
   appReady = true;
+  // Serve ALL UI HTML/JS/CSS and local themes straight from THIS computer's
+  // bundled resources and ~/.agentchat/themes; remote Hubs only handle /api/*.
+  installLocalUi(session.defaultSession, {
+    webDir: paths.web,
+    builtinThemesDir: paths.themes,
+    isOurOrigin: ours,
+  });
   tray = new Tray(nativeImage.createFromPath(paths.icon).resize({ width: 16, height: 16 }));
   tray.on('click', show);
   onNodesChanged(refreshTray);
@@ -537,7 +575,7 @@ if (first) app.whenReady().then(() => {
   monitor = new SpaceMonitor({
     spaces: allSpaces,
     activeOrigin,
-    fetch: (url, init) => session.defaultSession.fetch(url, init),
+    fetch: (url, init) => session.defaultSession.fetch(url, { ...init, redirect: 'error', bypassCustomProtocolHandlers: true }),
     onBadge: total => applyBadge(total),
     onNotify: (space, n) => {
       if (!Notification.isSupported()) return;

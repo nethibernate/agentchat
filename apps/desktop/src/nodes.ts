@@ -164,6 +164,17 @@ export const nodes = {
 
   isRunning: () => !!daemon,
 
+  // Release an idle launcher-only daemon (no paired Hubs and no in-flight local RPCs)
+  // once the local server has started to handle local diagnostics directly.
+  stopIfIdle() {
+    if (!daemon || wanted.size > 0 || pending.size > 0 || readyWaiters.length > 0) return;
+    if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
+    const proc = daemon;
+    daemon = null;
+    daemonReady = false;
+    proc.kill();
+  },
+
   // Direct local capability RPC into this computer's node daemon (zero Hub round-trip).
   async localCall<T = unknown>(op: string, payload: Record<string, unknown> = {}, timeoutMs = 35_000): Promise<T> {
     await ensureDaemon();

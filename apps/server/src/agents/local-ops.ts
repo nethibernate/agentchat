@@ -2,12 +2,18 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
-import type { ClaudeSubagentCandidate, EnvStatus, ListenModelState, LocalModelsResult } from '@agentchat/shared';
+import {
+  COLOR_MODES, DOC_LIMITS,
+  type ClaudeSubagentCandidate, type ColorMode, type EnvStatus, type LarkFetchResult,
+  type ListenModelState, type LocalModelsResult, type LocalThemesResult, type ThemeChoice, type ThemeInfo, type ThemeManifest,
+} from '@agentchat/shared';
 import type { AgentAdapter } from './adapter.ts';
 import type { ModelCatalog } from './catalog.ts';
 import { checkLocalEnv } from './env-check.ts';
+import { larkCli, larkFetchDoc } from './lark.ts';
 import { catalogLookup, fromClaudeSubagent, interpret } from './library.ts';
 import { applyTagEdit, listenModelStateOf, triageModelsFor, type ModelPrefsStore } from './node-config.ts';
+import { ThemeError, ThemeLibrary } from '../themes.ts';
 
 // Self-contained local node operations (zero Hub round-trip). Used identically by
 // Electron's local Hub server (`server.mjs`) and the local node daemon (`node.mjs daemon`)
@@ -25,11 +31,24 @@ export const tagEditSchema = z.object({
   reset: z.boolean().optional(),
 });
 
+const themeChoiceSchema = z.object({
+  id: z.string().max(40),
+  options: z.record(z.string(), z.string().max(20)).default({}),
+});
+const themeInstallSchema = z.object({
+  name: z.string().max(200),
+  data: z.string().max(8 * 1024 * 1024),
+  overwrite: z.boolean().optional(),
+  dryRun: z.boolean().optional(),
+});
+const larkUrlSchema = z.string().trim().url().max(2000).refine(u => /^https:\/\//i.test(u), '只支持 https 链接');
+
 export interface LocalOpsDeps {
   catalog: ModelCatalog;
   adapters: Record<string, AgentAdapter>;
   prefs: ModelPrefsStore;
   dataDir: string;
+  themes?: ThemeLibrary;
   probe?: boolean;
   homeDir?: string;   // tests may override homedir() for ~/.claude/agents scan
   extraClaudeDirs?: (origin?: string) => string[]; // optional trusted local dirs (scoped to calling Hub)
@@ -41,12 +60,20 @@ export interface LocalOps {
   setModelTags(id: string, body: unknown): LocalModelsResult;
   setListenModel(value: string): ListenModelState;
   listClaudeSubagents(extraDirs?: string[], origin?: string): { candidates: ClaudeSubagentCandidate[] };
+  getThemes(): LocalThemesResult;
+  setTheme(theme: unknown): LocalThemesResult;
+  setColorMode(mode: unknown): { colorMode: ColorMode };
+  installTheme(rawBody: unknown): { theme: ThemeManifest; exists: ThemeInfo['source'] | null } | { theme: ThemeInfo; themes: ThemeInfo[] };
+  removeTheme(id: string): { themes: ThemeInfo[] };
+  larkAvailable(): { available: boolean };
+  larkFetchDoc(url: string): Promise<LarkFetchResult>;
   reloadPrefs(): void;
   dispatch(op: string, payload?: Record<string, unknown>): Promise<unknown>;
 }
 
 export function createLocalOps(deps: LocalOpsDeps): LocalOps {
   const { catalog, adapters, prefs, dataDir } = deps;
+  const themes = deps.themes ?? new ThemeLibrary();
   const doProbe = deps.probe !== false;
 
   const waitCatalog = async (refresh: boolean) => {
@@ -119,12 +146,80 @@ export function createLocalOps(deps: LocalOpsDeps): LocalOps {
       catalog.notifyChanged();
     },
 
+    getThemes: (): LocalThemesResult => {
+      const ui = prefs.getUiPrefs?.() ?? { theme: null, colorMode: 'system' as ColorMode, configured: false };
+      const picked = ui.theme && themes.get(ui.theme.id) ? ui.theme : null;
+      return { themes: themes.list(), picked, colorMode: ui.colorMode, configured: ui.configured };
+    },
+
+    setTheme: (rawTheme: unknown): LocalThemesResult => {
+      const theme = themeChoiceSchema.nullable().parse(rawTheme);
+      if (theme) {
+        const bad = themes.validChoice(theme);
+        if (bad) throw new Error(bad);
+      }
+      prefs.setUiTheme?.(theme);
+      return ops.getThemes();
+    },
+
+    setColorMode: (rawMode: unknown): { colorMode: ColorMode } => {
+      const mode = z.enum(COLOR_MODES as [ColorMode, ...ColorMode[]]).parse(rawMode);
+      prefs.setUiColorMode?.(mode);
+      return { colorMode: mode };
+    },
+
+    installTheme: (rawBody: unknown) => {
+      const b = themeInstallSchema.parse(rawBody);
+      if (!/\.zip$/i.test(b.name)) throw new Error('主题要打包成 .zip');
+      const bytes = new Uint8Array(Buffer.from(b.data, 'base64'));
+      try {
+        if (b.dryRun) {
+          const { manifest } = themes.inspectZip(bytes);
+          return { theme: manifest, exists: themes.exists(manifest.id) };
+        }
+        const theme = themes.install(bytes, !!b.overwrite);
+        return { theme, themes: themes.list() };
+      } catch (e) {
+        if (e instanceof ThemeError) throw new Error(e.message);
+        throw e;
+      }
+    },
+
+    removeTheme: (rawId: string) => {
+      const id = z.string().min(1).max(40).parse(rawId);
+      try {
+        themes.remove(id);
+      } catch (e) {
+        if (e instanceof ThemeError) throw new Error(e.message);
+        throw e;
+      }
+      return { themes: themes.list() };
+    },
+
+    larkAvailable: () => ({ available: !!larkCli() }),
+
+    larkFetchDoc: async (rawUrl: string): Promise<LarkFetchResult> => {
+      const url = larkUrlSchema.parse(rawUrl);
+      const got = await larkFetchDoc(url, deps.homeDir ?? homedir());
+      if (got.body.length > DOC_LIMITS.body) {
+        throw new Error(`这份飞书文档有 ${got.body.length} 字，超过了 ${DOC_LIMITS.body} 字的上限`);
+      }
+      return got;
+    },
+
     async dispatch(op: string, payload: Record<string, unknown> = {}): Promise<unknown> {
       if (op === 'env') return ops.checkEnv(!!payload.refresh, !!payload.immediate);
       if (op === 'models') return ops.getModels(!!payload.refresh, !!payload.immediate);
       if (op === 'setModelTags') return ops.setModelTags(String(payload.id ?? ''), payload.body);
       if (op === 'setListenModel') return ops.setListenModel(String(payload.value ?? ''));
       if (op === 'claudeSubagents') return ops.listClaudeSubagents(undefined, typeof payload.origin === 'string' ? payload.origin : undefined);
+      if (op === 'themes') return ops.getThemes();
+      if (op === 'setTheme') return ops.setTheme(payload.theme ?? null);
+      if (op === 'setColorMode') return ops.setColorMode(payload.mode);
+      if (op === 'installTheme') return ops.installTheme(payload.body);
+      if (op === 'removeTheme') return ops.removeTheme(String(payload.id ?? ''));
+      if (op === 'larkAvailable') return ops.larkAvailable();
+      if (op === 'larkFetchDoc') return ops.larkFetchDoc(String(payload.url ?? ''));
       if (op === 'reloadPrefs') { ops.reloadPrefs(); return { ok: true }; }
       throw new Error(`未知的本机操作：${op}`);
     },

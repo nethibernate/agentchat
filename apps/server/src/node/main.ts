@@ -6,6 +6,7 @@ import { ModelCatalog } from '../agents/catalog.ts';
 import { createLocalOps } from '../agents/local-ops.ts';
 import { FileModelPrefs, nodeHomeDir } from '../agents/node-config.ts';
 import { TIER_ORDER } from '../agents/permissions.ts';
+import { ThemeLibrary } from '../themes.ts';
 import { connectNode, localMcp, nodeAdapters } from './connect.ts';
 
 // agentchat-node: this computer runs its owner's AIs for a Hub.
@@ -116,6 +117,7 @@ async function runDaemon() {
     adapters: sharedAdapters,
     prefs,
     dataDir: defsDir,
+    themes: new ThemeLibrary(undefined, join(defsDir, 'themes')),
     // Scope project `.claude/agents` scans strictly to the calling Hub's allowedDirs
     // so one Hub can never see another Hub's project folders.
     extraClaudeDirs: origin => {

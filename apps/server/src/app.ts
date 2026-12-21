@@ -135,6 +135,7 @@ export async function buildApp(opts: AppOptions) {
     adapters,
     prefs,
     dataDir,
+    themes,
     probe: opts.detectRuntimes ?? !opts.adapters,
     extraClaudeDirs: () => [...new Set(store.allGroupIds().flatMap(gid => groupProjectDirs(gid)))].slice(0, 50),
   });
@@ -220,6 +221,7 @@ export async function buildApp(opts: AppOptions) {
     const type = String(reply.getHeader('content-type') ?? '');
     if (type.startsWith('text/html')) {
       const host = req.headers.host ?? '';
+      reply.header('cache-control', 'no-cache');
       reply.header('content-security-policy', [
         "default-src 'self'", "script-src 'self'", "style-src 'self'", "font-src 'self' data:",
         "img-src * data: blob:", `connect-src 'self' ws://${host} wss://${host}`, "object-src 'none'", "base-uri 'none'", "form-action 'self'",
@@ -910,21 +912,52 @@ export async function buildApp(opts: AppOptions) {
     return { group: store.getGroup(id, user.id) };
   });
 
-  // Save a member the owner created into a definition file (creator).
+  // Save a member the owner created into a definition file:
+  //   - Hub-local member → Hub owner saves to project or global
+  //   - Remote-node member → its computer's owner saves straight to their own node (personal)
   app.post('/api/groups/:id/members/:memberId/save', async req => {
-    const user = requireOwner(req);
+    const user = requireUser(req);
     const { id, memberId } = z.object({ id: z.string(), memberId: z.string() }).parse(req.params);
     const actor = requireMember(id, user);
-    const b = z.object({ scope: z.enum(['project', 'global']), dir: z.string().nullable().optional(), fileId: z.string().regex(ID_RULE, '文件名只能用字母、数字、中文、- _ .'), overwrite: z.boolean().optional() }).parse(req.body);
+    const b = z.object({
+      scope: z.enum(['project', 'global', 'personal']),
+      dir: z.string().nullable().optional(),
+      fileId: z.string().regex(ID_RULE, '文件名只能用字母、数字、中文、- _ .'),
+      overwrite: z.boolean().optional(),
+    }).parse(req.body);
     const agent = store.getAgent(memberId);
     if (agent.groupId !== id || !agent.snapshot || agent.snapshot.scope !== 'group') throw new HttpError(400, '只有群主创建、还没保存的成员需要保存');
+    const s = agent.snapshot;
+    const content = composeDef(null, {
+      name: s.name, description: s.description, models: [s.model], effort: s.effort,
+      skills: s.skills, access: s.access, avatar: s.avatar || agent.avatar,
+    }, s.instructions);
+    const agentNodeId = store.nodeOfMember(memberId);
+    if (agentNodeId) {
+      const nodeRow = store.nodeById(agentNodeId);
+      const isMine = agent.agentOwnerId === user.id || nodeRow?.userId === user.id;
+      if (!isMine) throw new HttpError(403, '只有该 AI 所属电脑的主人可以保存它的角色定义');
+      if (b.scope !== 'personal') throw new HttpError(400, '远程电脑上的 AI 成员只能保存到你自己的电脑节点（个人目录）');
+      const conn = nodes.get(agentNodeId);
+      if (!conn) throw new HttpError(409, '该电脑节点当前离线，请上线后再保存');
+      try {
+        await nodes.writeNodeDef(conn, b.fileId, content, !b.overwrite);
+      } catch (e) {
+        const msg = (e as Error).message || '保存到节点失败';
+        throw new HttpError(msg.includes('已经有') ? 409 : 400, msg);
+      }
+      store.linkDefinition(memberId, b.fileId, { ...s, scope: 'personal', userId: user.id });
+      hub.groupChanged(id, [store.systemNotice(id, `${actor.name} 把 ${s.name} 保存到本机节点定义 ${b.fileId}.md，之后按文件里的设定工作`)]);
+      return { group: store.getGroup(id, user.id) };
+    }
+    if (user.role !== 'owner') throw new HttpError(403, '只有创建者可以保存服务器本机 AI 成员');
+    if (b.scope === 'personal') throw new HttpError(400, '本机服务 AI 成员请保存到项目或全局目录');
     const dirs = [...store.memberDirs(memberId).map(d => d.path), ...groupProjectDirs(id)];
     if (b.scope === 'project' && (!b.dir || !existsSync(b.dir))) throw new HttpError(400, '需要选择一个有效的项目目录');
     const projDirs = b.dir ? [b.dir, ...dirs] : dirs;
     const where = { scope: b.scope, dir: b.dir ?? null };
     if (!b.overwrite && library.exists(where, projDirs, b.fileId)) throw new HttpError(409, `那里已经有 ${b.fileId}.md`);
-    const s = agent.snapshot;
-    library.write(where, projDirs, b.fileId, composeDef(null, { name: s.name, description: s.description, models: [s.model], effort: s.effort, skills: s.skills, access: s.access, avatar: s.avatar || agent.avatar }, s.instructions));
+    library.write(where, projDirs, b.fileId, content);
     store.linkDefinition(memberId, b.fileId, { ...s, scope: b.scope });
     hub.groupChanged(id, [store.systemNotice(id, `${actor.name} 把 ${s.name} 保存为${({ project: '项目', global: '全局' })[b.scope]}定义 ${b.fileId}.md，之后按文件里的设定工作`)]);
     return { group: store.getGroup(id, user.id) };

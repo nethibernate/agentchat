@@ -136,9 +136,25 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
 
   useEffect(() => {
     if (!nodeReady) return;
-    void actions.loadCatalog();
-    if (nodeId) void actions.loadNodeCatalog(nodeId);
-  }, [nodeId, nodeReady]);
+    if (nodeId) {
+      void actions.loadNodeCatalog(nodeId);
+    } else if (!isRemoteDesktop) {
+      void actions.loadCatalog();
+    }
+  }, [nodeId, nodeReady, isRemoteDesktop]);
+
+  // In desktop mode, refresh this computer's node catalog when local probing finishes
+  // (e.g. slow Antigravity startup) so role availability updates live.
+  useEffect(() => {
+    const local = desktop?.local;
+    if (!local?.onModelsChanged || !nodeReady) return;
+    return local.onModelsChanged(() => {
+      local.models(false, true).then(res => {
+        if (nodeId) actions.setNodeCatalog(nodeId, res.catalog);
+        else if (!isRemoteDesktop) actions.setCatalog(res.catalog);
+      }).catch(() => {});
+    });
+  }, [nodeId, nodeReady, isRemoteDesktop]);
 
   // Re-fetch /api/defs whenever the target computer's catalog finishes probing
   // (e.g. slow Antigravity detection) so role availability updates live.

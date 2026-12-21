@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { ColorMode, EnvStatus, Scheme, ThemeChoice, ThemeInfo, ThemeList, ThemeManifest, ToolCheck } from '@agentchat/shared';
+import { DEFAULT_THEME, type ColorMode, type EnvStatus, type Scheme, type ThemeChoice, type ThemeInfo, type ThemeList, type ThemeManifest, type ToolCheck } from '@agentchat/shared';
 import { api } from './api.ts';
 import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
@@ -158,6 +158,16 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
   const picked = useStore(s => s.myTheme);
   const def = useStore(s => s.defaultTheme);
   const isOwner = me.role === 'owner';
+  const useLocalThemes = !!desktop?.local?.installTheme && !!desktop?.local?.removeTheme;
+  const [isLocalServer, setIsLocalServer] = useState(!desktop);
+  useEffect(() => {
+    if (!desktop?.serverInfo) return;
+    let live = true;
+    desktop.serverInfo().then(info => { if (live) setIsLocalServer(!!info?.isLocal); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
+  const canManageThemes = useLocalThemes || isOwner;
+  const canSetHubDefault = isOwner && (!useLocalThemes || isLocalServer);
   const [tab, setTab] = useState<'appearance' | 'env'>(initialTab === 'env' ? 'env' : 'appearance');
   useEffect(() => { setTab(initialTab === 'env' ? 'env' : 'appearance'); }, [initialTab]);
   const { choice } = resolveTheme(themes, picked, def);
@@ -183,24 +193,44 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
     setError(''); setNote(''); setBusy(true);
     try {
       const data = await toBase64(f);
-      const dry = await api<{ theme: ThemeManifest; exists: ThemeInfo['source'] | null }>('POST', '/api/themes/install', { name: f.name, data, dryRun: true });
+      const dry = (useLocalThemes
+        ? await desktop!.local!.installTheme!({ name: f.name, data, dryRun: true })
+        : await api<{ theme: ThemeManifest; exists: ThemeInfo['source'] | null }>('POST', '/api/themes/install', { name: f.name, data, dryRun: true })) as { theme: ThemeManifest; exists: ThemeInfo['source'] | null };
       const t = dry.theme;
       const what = `「${t.name}」${t.version}${t.author ? `，作者 ${t.author}` : ''}`;
       const ask = dry.exists === 'installed' ? `已经安装过 ${t.id}，用 ${what} 覆盖？`
         : dry.exists === 'builtin' ? `${what} 会替代内置主题「${t.id}」（删除它后内置的会回来）。安装？`
-        : `安装主题 ${what}？\n\n主题只能改样式和布局，不能运行代码；它的样式已经检查过，不会从别的网站加载东西。安装后所有成员都能选用。`;
+        : useLocalThemes
+          ? `将主题 ${what} 安装到这台电脑？\n\n主题只能改样式和布局，不能运行代码；安装在你本机 ~/.agentchat/themes，只影响你自己的界面。`
+          : `安装主题 ${what}？\n\n主题只能改样式和布局，不能运行代码；它的样式已经检查过，不会从别的网站加载东西。安装后所有成员都能选用。`;
       if (!confirm(ask)) return;
-      const r = await api<{ theme: ThemeInfo; themes: ThemeInfo[] }>('POST', '/api/themes/install', { name: f.name, data, overwrite: !!dry.exists });
+      const r = (useLocalThemes
+        ? await desktop!.local!.installTheme!({ name: f.name, data, overwrite: !!dry.exists })
+        : await api<{ theme: ThemeInfo; themes: ThemeInfo[] }>('POST', '/api/themes/install', { name: f.name, data, overwrite: !!dry.exists })) as { theme: ThemeInfo; themes: ThemeInfo[] };
       actions.setThemes(r.themes);
       setNote(`已安装「${r.theme.name}」。`);
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
   const remove = async (t: ThemeInfo) => {
-    if (!confirm(`删除主题「${t.name}」？正在用它的人会换回默认主题。`)) return;
+    const promptText = useLocalThemes && !isLocalServer
+      ? `从本机删除主题「${t.name}」？`
+      : `删除主题「${t.name}」？正在用它的人会换回默认主题。`;
+    if (!confirm(promptText)) return;
     setError('');
     try {
-      const r = await api<ThemeList>('DELETE', `/api/themes/${t.id}`);
-      actions.setThemes(r.themes, r.default);
+      if (useLocalThemes) {
+        const r = await desktop!.local!.removeTheme!(t.id);
+        actions.setThemes(r.themes, t.id === def.id ? DEFAULT_THEME : undefined);
+        if (picked?.id === t.id) await actions.setMyTheme(null);
+        // Clear stale DB settings.default_theme on the user's own local server too,
+        // so reinstalling a theme with the same id later will not revive it as default.
+        if (canSetHubDefault && t.id === def.id) {
+          await actions.setDefaultTheme(DEFAULT_THEME).catch(() => {});
+        }
+      } else {
+        const r = await api<ThemeList>('DELETE', `/api/themes/${t.id}`);
+        actions.setThemes(r.themes, r.default);
+      }
     } catch (e) { setError((e as Error).message); }
   };
 
@@ -245,7 +275,7 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
                 {!schemeFor(t, mode, system).supported && <small className="theme-only">只有{t.scheme === 'dark' ? '深色' : '浅色'}</small>}
               </span>
             </button>
-            {isOwner && t.source === 'installed' && <button className="link-btn danger theme-del" onClick={() => remove(t)}>删除</button>}
+            {canManageThemes && t.source === 'installed' && <button className="link-btn danger theme-del" onClick={() => remove(t)}>删除</button>}
           </li>
         ))}
       </ul>
@@ -266,17 +296,23 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
         </div>
       )}
 
-      {isOwner && (
+      {canManageThemes && (
         <div className="theme-admin">
-          <h4>创建者</h4>
+          <h4>{canSetHubDefault ? '主题管理' : '本机主题'}</h4>
           <div className="row">
-            <button className="btn" disabled={choice.id === def.id && JSON.stringify(choice.options) === JSON.stringify(def.options)} onClick={makeDefault}>把当前主题设为所有人的默认</button>
+            {canSetHubDefault && (
+              <button className="btn" disabled={choice.id === def.id && JSON.stringify(choice.options) === JSON.stringify(def.options)} onClick={makeDefault}>把当前主题设为所有人的默认</button>
+            )}
             <label className="btn file-btn">
               <Icon name="upload" />{busy ? '安装中…' : '安装主题（.zip）'}
               <input type="file" accept=".zip" disabled={busy} onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void install(f); }} />
             </label>
           </div>
-          <p className="muted small">主题是一个文件夹：theme.json 加 theme.css，可以带字体和图片。它只能改样式、从 AgentChat 已有的布局里选，不能运行代码。怎么做主题见 docs/themes.md。</p>
+          <p className="muted small">
+            {useLocalThemes
+              ? '主题保存在你本机 ~/.agentchat/themes（theme.json + theme.css），连任何服务器都保持你自己的外观，不从远端服务器拉取样式。'
+              : '主题是一个文件夹：theme.json 加 theme.css，可以带字体和图片。它只能改样式、从 AgentChat 已有的布局里选，不能运行代码。怎么做主题见 docs/themes.md。'}
+          </p>
         </div>
       )}
       {note && <div className="ok-box">{note}</div>}

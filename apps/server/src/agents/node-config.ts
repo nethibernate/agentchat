@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import type { AgentModel, ListenModelState, ModelTags } from '@agentchat/shared';
+import type { AgentModel, ColorMode, ListenModelState, ModelTags, ThemeChoice } from '@agentchat/shared';
 import type { AgentAdapter } from './adapter.ts';
 import { runtimeKind, type ModelCatalog } from './catalog.ts';
 import { pickAutoTriageModel, type TagOverrides } from './model-meta.ts';
@@ -13,16 +13,26 @@ import { adapterTriage, apiTriage, claudeTriage, type Triage } from './triage.ts
 
 export const nodeHomeDir = () => resolve(process.env.AGENTCHAT_HOME ?? join(homedir(), '.agentchat'));
 
+export interface UiPrefs {
+  theme: ThemeChoice | null;
+  colorMode: ColorMode;
+  configured: boolean;
+}
+
 export interface ModelPrefsStore {
   getTagOverrides(): TagOverrides;
   setTagOverrides(next: TagOverrides): void;
   getListenModel(): string;
   setListenModel(value: string): void;
+  getUiPrefs?(): UiPrefs;
+  setUiTheme?(theme: ThemeChoice | null): void;
+  setUiColorMode?(mode: ColorMode): void;
 }
 
 export class FileModelPrefs implements ModelPrefsStore {
   private tagsFile: string;
   private listenFile: string;
+  private uiFile: string;
 
   constructor(
     dir: string,
@@ -33,6 +43,7 @@ export class FileModelPrefs implements ModelPrefsStore {
   ) {
     this.tagsFile = join(dir, 'model-tags.json');
     this.listenFile = join(dir, 'listen-model.json');
+    this.uiFile = join(dir, 'ui-prefs.json');
   }
 
   getTagOverrides(): TagOverrides {
@@ -70,6 +81,38 @@ export class FileModelPrefs implements ModelPrefsStore {
   setListenModel(value: string): void {
     mkdirSync(dirname(this.listenFile), { recursive: true });
     writeFileSync(this.listenFile, JSON.stringify({ value }, null, 2));
+  }
+
+  getUiPrefs(): UiPrefs {
+    try {
+      if (existsSync(this.uiFile)) {
+        const raw = JSON.parse(readFileSync(this.uiFile, 'utf8')) as { theme?: unknown; colorMode?: unknown };
+        const colorMode: ColorMode = raw?.colorMode === 'light' || raw?.colorMode === 'dark' ? raw.colorMode : 'system';
+        const t = raw?.theme as { id?: unknown; options?: unknown } | null | undefined;
+        const theme: ThemeChoice | null = t && typeof t === 'object' && typeof t.id === 'string'
+          ? {
+            id: t.id,
+            options: t.options && typeof t.options === 'object' && !Array.isArray(t.options)
+              ? Object.fromEntries(Object.entries(t.options as Record<string, unknown>).filter(([, v]) => typeof v === 'string') as [string, string][])
+              : {},
+          }
+          : null;
+        return { theme, colorMode, configured: true };
+      }
+    } catch { /* corrupt file falls back to defaults */ }
+    return { theme: null, colorMode: 'system', configured: false };
+  }
+
+  setUiTheme(theme: ThemeChoice | null): void {
+    const cur = this.getUiPrefs();
+    mkdirSync(dirname(this.uiFile), { recursive: true });
+    writeFileSync(this.uiFile, JSON.stringify({ theme, colorMode: cur.colorMode }, null, 2));
+  }
+
+  setUiColorMode(colorMode: ColorMode): void {
+    const cur = this.getUiPrefs();
+    mkdirSync(dirname(this.uiFile), { recursive: true });
+    writeFileSync(this.uiFile, JSON.stringify({ theme: cur.theme, colorMode }, null, 2));
   }
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canManageGroup, isReservedName, mentionsAll, type Approval, type Group, type Message, type ToolCall } from '@agentchat/shared';
+import { canManageGroup, isReservedName, mentionsAll, NAME_RULE, type Approval, type Group, type Message, type ToolCall } from '@agentchat/shared';
 
 // Minimal browser globals so web modules can be imported cleanly under Node.
 const g = globalThis as Record<string, unknown>;
@@ -19,6 +19,10 @@ const { cleanDirectives, plainLine } = await import('../src/RichText.tsx');
 const { parseDiff, quoteLines } = await import('../src/Diff.tsx');
 const { fmtDuration, liveStep, stepKind, stepsSummary } = await import('../src/Process.tsx');
 const { preview, sortGroups } = await import('../src/GroupList.tsx');
+const {
+  buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
+  sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
+} = await import('../src/member-draft.ts');
 
 const mkGroup = (over: Partial<Group> = {}): Group => ({
   id: 'g1', folderId: null, collabFlow: false, featureBranch: '', name: '测试群', goal: '', phase: 0,
@@ -171,4 +175,98 @@ test('shared helpers: canManageGroup, mentionsAll, and isReservedName', () => {
   assert.equal(isReservedName('ALL'), true);
   assert.equal(isReservedName('所有人'), true);
   assert.equal(isReservedName('alice'), false);
+});
+
+test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, and per-AI buildMembersPayload', () => {
+  // Name suggestions avoid existing members, reserved names, duplicate suffixes, and 32-char overflow.
+  const taken = new Set(['alice', '服务器开发', '服务器开发-alice']);
+  assert.equal(suggestMemberName('客户端开发', 'alice', taken), '客户端开发');
+  assert.equal(suggestMemberName('服务器开发', 'alice', taken), '服务器开发-2');
+  assert.equal(suggestMemberName('all', 'alice', new Set()), 'all-alice');
+  const longUser = 'a'.repeat(32);
+  const longSuggested = suggestMemberName('服务器开发', longUser, new Set(['服务器开发']));
+  assert.ok(longSuggested.length <= 32 && NAME_RULE.test(longSuggested), `must satisfy NAME_RULE: ${longSuggested}`);
+
+  // Root-path normalization edge cases.
+  assert.equal(sameDirPath('/', ''), false);
+  assert.equal(sameDirPath('/', '///'), true);
+  assert.equal(sameDirPath('D:\\', 'd:/'), true);
+  assert.equal(sameDirPath('D:\\game\\', 'd:\\game'), true);
+
+  // Validation catches offline node, empty, reserved, existing member, selected human, and duplicate cart names.
+  const commonOpts = {
+    existingMemberNames: new Set(['alice', 'Captain']),
+    selectedHumanNames: new Set(['小王']),
+    allItems: [
+      { uid: '1', name: '服务端' },
+      { uid: '2', name: '服务端' },
+    ],
+    onlineNodeIds: new Set(['node-online']),
+    nodeNameOf: (id: string) => (id === 'node-off' ? '离线笔记本' : id),
+  };
+  assert.match(validatePendingAgent({ uid: 'x', name: '前端', nodeId: 'node-off' }, commonOpts)[0] ?? '', /离线笔记本.*不在线/);
+  assert.match(validatePendingAgent({ uid: 'x', name: '', nodeId: null }, commonOpts)[0] ?? '', /不能为空/);
+  assert.match(validatePendingAgent({ uid: 'x', name: 'bad name', nodeId: null }, commonOpts)[0] ?? '', /空格/);
+  assert.match(validatePendingAgent({ uid: 'x', name: 'all', nodeId: null }, commonOpts)[0] ?? '', /@所有人/);
+  assert.match(validatePendingAgent({ uid: 'x', name: 'Captain', nodeId: null }, commonOpts)[0] ?? '', /群里已经有/);
+  assert.match(validatePendingAgent({ uid: 'x', name: '小王', nodeId: null }, commonOpts)[0] ?? '', /待邀请同事/);
+  assert.match(validatePendingAgent({ uid: '1', name: '服务端', nodeId: null }, commonOpts)[0] ?? '', /待加入清单/);
+  assert.deepEqual(validatePendingAgent({ uid: '3', name: '前端', nodeId: 'node-online' }, commonOpts), []);
+
+  // copyDirsForRole clamps write/branch dirs to read-only direct when target role is read-only.
+  const srcDirs = [
+    { path: 'D:\\game\\server', access: 'write' as const, mode: 'branch' as const, branch: 'feat/a', sparse: 'src, proto' },
+    { path: 'D:\\game\\client', access: 'read' as const, mode: 'direct' as const, branch: '', sparse: '' },
+  ];
+  assert.deepEqual(copyDirsForRole(srcDirs, 'read'), [
+    { path: 'D:\\game\\server', access: 'read', mode: 'direct', branch: '', sparse: '' },
+    { path: 'D:\\game\\client', access: 'read', mode: 'direct', branch: '', sparse: '' },
+  ]);
+  assert.deepEqual(serializeDirDrafts(srcDirs), [
+    { path: 'D:\\game\\server', access: 'write', mode: 'branch', branch: 'feat/a', sparse: ['src', 'proto'] },
+    { path: 'D:\\game\\client', access: 'read', mode: 'direct' },
+  ]);
+
+  // buildMembersPayload keeps per-AI nodeId & dirs independent, omits unedited guardrails, and includes overridden ones.
+  const laptop = { ceiling: 'default' as const, shareDiff: false, groupBudgetUsd: 5 };
+  const payload = buildMembersPayload([
+    {
+      uid: 'a1', kind: 'role', sourceId: 'server', nodeId: null, name: '服务端', baseName: '服务器开发',
+      avatar: '', access: 'write', defModel: 'claude-opus', defEffort: 'high', modelId: '', effort: '',
+      dirs: [{ path: 'D:\\game\\server', access: 'write', mode: 'direct', branch: '', sparse: '' }],
+      guard: defaultGuardrailForNode(undefined), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
+    },
+    {
+      uid: 'a2', kind: 'role', sourceId: 'client', nodeId: 'node-laptop', name: '客户端-alice', baseName: '客户端开发',
+      avatar: '', access: 'write', defModel: 'claude-sonnet', defEffort: 'medium', modelId: 'codex-5.3', effort: 'high',
+      dirs: [{ path: 'E:\\work\\client', access: 'write', mode: 'branch', branch: 'feat/ui', sparse: 'Assets/Scripts' }],
+      guard: { ceiling: 'full', shareDiff: true, budget: '8' }, guardDirty: true, showGuard: false, showManualDir: false, manualPath: '',
+    },
+    {
+      uid: 'a3', kind: 'model', sourceId: 'claude-opus', nodeId: 'node-laptop', name: '架构师', baseName: 'claude-opus',
+      avatar: '', access: 'write', defModel: 'claude-opus', defEffort: '', modelId: 'claude-opus', effort: 'high',
+      dirs: [],
+      guard: defaultGuardrailForNode(laptop), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
+    },
+  ], ['u-wang']);
+
+  assert.deepEqual(payload.userIds, ['u-wang']);
+  assert.equal(payload.agents.length, 3);
+  // Item 1: Hub local, unedited guardrails omitted!
+  assert.deepEqual(payload.agents[0], {
+    def: 'server', name: '服务端',
+    dirs: [{ path: 'D:\\game\\server', access: 'write', mode: 'direct' }],
+  });
+  // Item 2: Remote laptop, explicit model override + branch + sparse + overridden guardrails!
+  assert.deepEqual(payload.agents[1], {
+    def: 'client', name: '客户端-alice', nodeId: 'node-laptop', modelId: 'codex-5.3', effort: 'high',
+    dirs: [{ path: 'E:\\work\\client', access: 'write', mode: 'branch', branch: 'feat/ui', sparse: ['Assets/Scripts'] }],
+    ceiling: 'full', shareDiff: true, groupBudgetUsd: 8,
+  });
+  // Item 3: Bare model on remote laptop with custom name, unedited guardrails omitted!
+  assert.deepEqual(payload.agents[2], {
+    id: 'claude-opus', name: '架构师', nodeId: 'node-laptop', effort: 'high',
+  });
+  assert.match(formatGuardSummary({ nodeId: 'node-laptop', guard: defaultGuardrailForNode(laptop), guardDirty: false }, laptop), /继承电脑默认：.*不传 diff.*\$5/);
+  assert.match(formatGuardSummary({ nodeId: 'node-laptop', guard: { ceiling: 'full', shareDiff: true, budget: '8' }, guardDirty: true }, laptop), /已覆盖：.*传 diff.*\$8/);
 });

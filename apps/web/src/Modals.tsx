@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
 import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
@@ -8,6 +8,12 @@ import { Avatar, repoName } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { desktop } from './desktop.ts';
 import { TagChips } from './Models.tsx';
+import {
+  buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary, sameDirPath,
+  serializeDirDrafts, suggestMemberName, toDirDrafts, validatePendingAgent,
+  type DirDraft, type GuardrailDraft, type PendingAgentDraft,
+} from './member-draft.ts';
+export { serializeDirDrafts, toDirDrafts, type DirDraft, type GuardrailDraft } from './member-draft.ts';
 
 // The add-member picker groups models by the program that runs them, in the
 // order the server detected them; a runtime that is not installed shows why.
@@ -26,7 +32,7 @@ export function modelSections(c: Catalog) {
   return out;
 }
 
-export function Modal({ title, sub, children, onClose, wide, size }: { title: string; sub?: string; children: ReactNode; onClose: () => void; wide?: boolean; size?: 'md' | 'wide' }) {
+export function Modal({ title, sub, children, onClose, wide, size }: { title: string; sub?: string; children: ReactNode; onClose: () => void; wide?: boolean; size?: 'md' | 'wide' | 'workbench' }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     addEventListener('keydown', k);
@@ -34,7 +40,7 @@ export function Modal({ title, sub, children, onClose, wide, size }: { title: st
   }, [onClose]);
   // On <body>, so a dialog opened from a panel that hides on narrow screens
   // (the inspector) stays on screen.
-  const cls = wide || size === 'wide' ? 'wide' : size === 'md' ? 'md' : '';
+  const cls = wide || size === 'wide' ? 'wide' : size === 'workbench' ? 'workbench' : size === 'md' ? 'md' : '';
   return createPortal(
     <div className="modal-mask" onMouseDown={e => e.target === e.currentTarget && onClose()}>
       <div className={`modal ${cls}`}>
@@ -63,28 +69,7 @@ export function useSubmit(fn: () => Promise<void>) {
 
 // ---- reusable per-AI directory picker (direct / worktree / branch + read-only ref dirs) ----
 
-export interface DirDraft {
-  path: string;
-  mode: DirMode;
-  access: DirAccess;
-  sparse: string;
-}
-
-export const toDirDrafts = (dirs: Pick<MemberDirPlan, 'path' | 'mode' | 'access' | 'sparse'>[] = []): DirDraft[] =>
-  dirs.map(d => ({ path: d.path, mode: d.mode ?? 'direct', access: d.access ?? 'write', sparse: (d.sparse ?? []).join(', ') }));
-
-export const serializeDirDrafts = (dirs: DirDraft[]) =>
-  dirs.filter(d => d.path.trim()).map(d => {
-    const sparse = d.mode === 'branch' ? d.sparse.split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean) : [];
-    return {
-      path: d.path.trim(),
-      access: d.access,
-      mode: d.access === 'read' ? 'direct' as const : d.mode,
-      ...(sparse.length ? { sparse } : {}),
-    };
-  });
-
-const sameDir = (a: string, b: string) => a.trim().replace(/[\\/]+$/, '').toLowerCase() === b.trim().replace(/[\\/]+$/, '').toLowerCase();
+const sameDir = sameDirPath;
 
 export function DirListEditor({
   dirs, onChange, quickDirs = [], ownerDirs, allowRef = true, allowMode = true, placeholder = 'D:\\code\\project', hint, nodeId, allowFor, listId = 'ac-recent-dirs',
@@ -112,7 +97,7 @@ export function DirListEditor({
     const next = [...dirs.filter(d => d.path.trim())];
     for (const od of ownerDirs) {
       if (next.some(x => sameDir(x.path, od.path))) continue;
-      next.push({ path: od.path, mode: od.mode ?? 'direct', access: od.access ?? 'write', sparse: (od.sparse ?? []).join(', ') });
+      next.push({ path: od.path, mode: od.mode ?? 'direct', access: od.access ?? 'write', branch: od.branch ?? '', sparse: (od.sparse ?? []).join(', ') });
     }
     onChange(next);
   };
@@ -155,8 +140,12 @@ export function DirListEditor({
             </div>
           )}
           {allowMode && d.access === 'write' && d.mode === 'branch' && (
-            <input className="sparse-in" value={d.sparse} placeholder="只检出这些子目录（选填，大仓库省空间）：例如 Assets/Scripts, Config"
-              aria-label="只检出子目录" onChange={e => setDir(i, { sparse: e.target.value })} />
+            <div className="dir-branch-row">
+              <input className="sparse-in" value={d.branch ?? ''} placeholder="分支名（留空用本群默认分支）"
+                aria-label="分支名" onChange={e => setDir(i, { branch: e.target.value })} />
+              <input className="sparse-in" value={d.sparse} placeholder="只检出子目录（选填，逗号分隔）：如 Assets/Scripts"
+                aria-label="只检出子目录" onChange={e => setDir(i, { sparse: e.target.value })} />
+            </div>
           )}
         </div>
       ))}
@@ -224,11 +213,6 @@ export function FolderModal({ folder, onClose }: { folder?: GroupFolder; onClose
 
 // Shared guardrail fields (ceiling, diff sharing, per-group budget cap),
 // used as a collapsible override on join and directly inside MemberSettingsModal.
-export interface GuardrailDraft {
-  ceiling: PermissionTier | null;
-  shareDiff: boolean;
-  budget: string;
-}
 
 const GUARD_TIERS: PermissionTier[] = ['readonly', 'default', 'full', 'bypass'];
 const REMOTE_GUARD_TIERS: PermissionTier[] = ['readonly', 'default', 'full'];
@@ -529,13 +513,18 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
   );
 }
 
-// ---- unified MembersModal: Role Library / Models (with recent dirs & guardrails) + Colleagues ----
+// ---- Plan A Split-Workbench MembersModal ----
+// Left pane: light tabs (AI 角色 / 裸模型 / 同事) + live search.
+// Right pane: independent per-AI accordion cards (each pins its own nodeId,
+// dirs, model/effort, and optional guardrail overrides) + colleague pill strip.
+
+const DIR_MODE_SHORT: Record<DirMode, string> = { direct: '直接', worktree: 'worktree', branch: '分支' };
 
 export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string; onClose: () => void; onLibrary?: () => void }) {
-  const g = useStore(s => s.groups.find(x => x.id === groupId))!;
+  const g = useStore(s => s.groups.find(x => x.id === groupId));
   const me = useStore(s => s.me)!;
   const isOwner = me.role === 'owner';
-  const canManage = canManageGroup(g, me);
+  const canManage = g ? canManageGroup(g, me) : false;
   const users = useStore(s => s.users);
   const hubRecentDirs = useStore(s => s.recentDirs);
   const nodes = useStore(s => s.nodes);
@@ -545,19 +534,19 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   const [hereNodeId, setHereNodeId] = useState<string | null>(null);
   const [targetNodeId, setTargetNodeId] = useState<string | null>(null);
   const [nodeInitDone, setNodeInitDone] = useState(false);
-  const [nodeRecentDirs, setNodeRecentDirs] = useState<RecentDir[]>([]);
+  const [defsByNode, setDefsByNode] = useState<Record<string, AgentDefInfo[]>>({});
+  const [recentByNode, setRecentByNode] = useState<Record<string, RecentDir[]>>({});
 
+  const [leftTab, setLeftTab] = useState<'roles' | 'models' | 'users'>('roles');
+  const [narrowTab, setNarrowTab] = useState<'pick' | 'cart'>('pick');
+  const [search, setSearch] = useState('');
+  const [items, setItems] = useState<PendingAgentDraft[]>([]);
+  const [activeUid, setActiveUid] = useState<string | null>(null);
   const [selUsers, setSelUsers] = useState<string[]>([]);
-  const [agents, setAgents] = useState<Record<string, string>>({}); // model id → effort
-  const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
-  const [pickedDefs, setPickedDefs] = useState<string[]>([]);
-  const [defModels, setDefModels] = useState<Record<string, string>>({});
-  const [defNames, setDefNames] = useState<Record<string, string>>({});
-  const [dirs, setDirs] = useState<DirDraft[]>([]);
-  const [guard, setGuard] = useState<GuardrailDraft>({ ceiling: null, shareDiff: true, budget: '0' });
-  const [guardDirty, setGuardDirty] = useState(false);
+  const [localError, setLocalError] = useState('');
+  const uidSeq = useRef(1);
 
-  // Discover this computer's paired node & all online nodes once on open.
+  // Discover paired computer nodes once on open.
   useEffect(() => {
     void actions.loadUsers();
     void actions.loadRecentDirs();
@@ -572,38 +561,28 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
       const list = await actions.loadNodes().catch(() => [] as NodeInfo[]);
       const onlineHere = hereId && list.some(n => n.id === hereId && n.online) ? hereId : null;
       const firstOnline = list.find(n => n.online)?.id ?? null;
-      // Hub owner defaults to Hub local (unless accessing their own Hub from a remote paired desktop);
-      // regular members always run on their own paired online node.
+      // Hub owner defaults to Hub local unless running from a remote paired desktop;
+      // regular members always run on their paired online node.
       const picked = isOwner ? (onlineHere ?? null) : (onlineHere ?? firstOnline);
-      const pickedNode = picked ? list.find(n => n.id === picked) : undefined;
       setTargetNodeId(picked);
-      setGuardDirty(false);
-      setGuard(pickedNode
-        ? { ceiling: pickedNode.ceiling, shareDiff: pickedNode.shareDiff, budget: String(pickedNode.groupBudgetUsd) }
-        : { ceiling: null, shareDiff: true, budget: '0' });
+      if (!isOwner && !picked && canManage) setLeftTab('users');
       setNodeInitDone(true);
     })().catch(() => setNodeInitDone(true));
-  }, [isOwner, me.id]);
+  }, [isOwner, me.id, canManage]);
 
-  // Reload defs, model catalog, recent dirs, and guardrail defaults whenever target computer changes.
-  const targetNode = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+  // Lazy-load defs, catalog, and recent dirs for the currently selected computer
+  // WITHOUT clearing already-configured items in the right pane!
   useEffect(() => {
     if (!nodeInitDone) return;
-    setPickedDefs([]);
-    setAgents({});
-    setDefModels({});
-    setDefNames({});
-    setGuardDirty(false);
-    setDefs(null);
+    const key = targetNodeId ?? '';
     if (targetNodeId) {
       void actions.loadNodeCatalog(targetNodeId);
       api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(targetNodeId)}`)
-        .then(r => setNodeRecentDirs(r.dirs)).catch(() => setNodeRecentDirs([]));
-    } else {
-      setNodeRecentDirs([]);
+        .then(r => setRecentByNode(prev => ({ ...prev, [targetNodeId]: r.dirs })))
+        .catch(() => setRecentByNode(prev => ({ ...prev, [targetNodeId]: prev[targetNodeId] ?? [] })));
     }
     if (!isOwner && !targetNodeId) {
-      setDefs([]);
+      setDefsByNode(prev => ({ ...prev, '': [] }));
       return;
     }
     const params = new URLSearchParams();
@@ -611,249 +590,742 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
     if (targetNodeId) params.set('nodeId', targetNodeId);
     const q = params.toString();
     api<DefLibrary>('GET', q ? `/api/defs?${q}` : '/api/defs')
-      .then(l => setDefs(l.agents.filter(a => !a.shadowedBy)))
-      .catch(() => setDefs([]));
+      .then(l => setDefsByNode(prev => ({ ...prev, [key]: l.agents.filter(a => !a.shadowedBy) })))
+      .catch(() => setDefsByNode(prev => ({ ...prev, [key]: [] })));
   }, [nodeInitDone, targetNodeId, isOwner, groupId]);
 
-  useEffect(() => {
-    if (guardDirty) return;
-    if (targetNode) {
-      setGuard({ ceiling: targetNode.ceiling, shareDiff: targetNode.shareDiff, budget: String(targetNode.groupBudgetUsd) });
-    } else if (!targetNodeId) {
-      setGuard({ ceiling: null, shareDiff: true, budget: '0' });
-    }
-  }, [guardDirty, targetNodeId, targetNode?.ceiling, targetNode?.shareDiff, targetNode?.groupBudgetUsd]);
-
-  const inGroup = new Set(g.members.map(m => m.userId));
+  const members = g?.members ?? [];
+  const inGroup = new Set(members.map(m => m.userId));
   const candidates = users.filter(u => !inGroup.has(u.id) && !u.disabled);
-  // Every member name in this group (both human & AI share the UNIQUE(group_id, name) namespace).
-  const takenNames = new Set(g.members.map(m => m.name));
+  const activeSelUsers = canManage ? selUsers.filter(id => candidates.some(c => c.id === id)) : [];
+  const existingMemberNames = new Set(members.map(m => m.name));
+  const selectedHumanNames = new Set(
+    activeSelUsers.map(uid => candidates.find(u => u.id === uid)?.name).filter((x): x is string => !!x),
+  );
   const onlineNodes = nodes.filter(n => n.online);
-  const canAddAi = isOwner || !!targetNodeId;
+  const onlineNodeIds = new Set(onlineNodes.map(n => n.id));
+  const targetOnline = !targetNodeId || onlineNodeIds.has(targetNodeId);
 
-  const activeCatalog: Catalog & { loaded?: boolean } = targetNodeId
-    ? (nodeCatalogs[targetNodeId] ?? { models: [], runtimes: [], loaded: false })
-    : hubCatalog;
-  const sections = modelSections(activeCatalog);
-  const availCatalogModels = activeCatalog.models.filter(m => activeCatalog.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
-
-  const ownerMember = g.members.find(m => m.id === g.ownerId);
-  const ownerDirs = ownerMember && (ownerMember.nodeId ?? null) === (targetNodeId ?? null) ? (ownerMember.dirs ?? []) : [];
-  const groupDirs = g.members.flatMap(m => (m.kind === 'agent' && (m.nodeId ?? null) === (targetNodeId ?? null) ? (m.dirs ?? []).map(d => d.path) : []));
-  const recentList = targetNodeId ? nodeRecentDirs : hubRecentDirs;
-  const quickDirs = [...new Set([...groupDirs, ...recentList.map(r => r.path)])];
-  const allowForHere = targetNodeId && targetNodeId === hereNodeId ? targetNodeId : undefined;
-
-  const toggleDef = (d: AgentDefInfo) => {
-    if (pickedDefs.includes(d.id)) {
-      setPickedDefs(pickedDefs.filter(x => x !== d.id));
-    } else {
-      setPickedDefs([...pickedDefs, d.id]);
-      // If a member (human or AI) or another picked role already uses this name,
-      // auto-suggest a collision-free `<role>-<me>` display name.
-      const used = new Set([
-        ...takenNames,
-        ...pickedDefs.map(id => defNames[id]?.trim() || defs?.find(x => x.id === id)?.name || '').filter(Boolean),
-      ]);
-      if (used.has(d.name) && !defNames[d.id]) {
-        const cleanMe = me.name.replace(/[\s@]+/g, '') || '2';
-        const base = `${d.name}-${cleanMe}`.slice(0, 32);
-        let cand = base;
-        for (let i = 2; used.has(cand); i++) {
-          const suf = `-${i}`;
-          cand = `${base.slice(0, 32 - suf.length)}${suf}`;
-        }
-        setDefNames(prev => ({ ...prev, [d.id]: cand }));
-      }
+  // Keep targetNodeId synced with live computer status:
+  //   - If the targeted node goes offline, fall back immediately so <select> never drifts.
+  //   - If a regular member opened the modal while offline and their node comes online, pick it up automatically.
+  useEffect(() => {
+    if (!nodeInitDone) return;
+    if (targetNodeId && !targetOnline) {
+      setTargetNodeId(isOwner ? null : (nodes.find(n => n.online)?.id ?? null));
+    } else if (!isOwner && !targetNodeId) {
+      const firstOn = (hereNodeId && nodes.some(n => n.id === hereNodeId && n.online) ? hereNodeId : null)
+        ?? nodes.find(n => n.online)?.id
+        ?? null;
+      if (firstOn) setTargetNodeId(firstOn);
     }
+  }, [nodeInitDone, targetNodeId, targetOnline, isOwner, hereNodeId, nodes]);
+
+  const canAddAi = isOwner || !!targetNodeId;
+  const showComputerPicker = (isOwner && onlineNodes.length > 0) || (!isOwner && onlineNodes.length > 1);
+  const targetKey = targetNodeId ?? '';
+  const targetNode = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+  const currentDefs = targetKey in defsByNode ? defsByNode[targetKey]! : null;
+
+  const catalogFor = (nodeId: string | null): Catalog & { loaded?: boolean } =>
+    nodeId ? (nodeCatalogs[nodeId] ?? { models: [], runtimes: [], loaded: false }) : hubCatalog;
+  const availModelsFor = (nodeId: string | null) => {
+    const c = catalogFor(nodeId);
+    return c.models.filter(m => c.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
+  };
+  const quickDirsFor = (nodeId: string | null) => {
+    const groupDirs = members.flatMap(m => (m.kind === 'agent' && (m.nodeId ?? null) === (nodeId ?? null) ? (m.dirs ?? []).map(d => d.path) : []));
+    const recentList = nodeId ? (recentByNode[nodeId] ?? []) : hubRecentDirs;
+    return [...new Set([...groupDirs, ...recentList.map(r => r.path)])];
   };
 
-  const toggleAgent = (id: string, effort: string) => setAgents(prev => {
-    const next = { ...prev };
-    if (id in next) delete next[id]; else next[id] = effort;
-    return next;
-  });
+  const activeCatalog = catalogFor(targetNodeId);
+  const sections = modelSections(activeCatalog);
+  const q = search.trim().toLowerCase();
+  const filteredDefs = (currentDefs ?? []).filter(d => !q || d.name.toLowerCase().includes(q) || d.description.toLowerCase().includes(q) || (d.model ?? '').toLowerCase().includes(q));
+  const filteredSections = sections
+    .map(s => ({ ...s, models: s.models.filter(m => !q || m.id.toLowerCase().includes(q) || m.client.toLowerCase().includes(q) || (m.provider ?? '').toLowerCase().includes(q) || (m.note ?? '').toLowerCase().includes(q)) }))
+    .filter(s => !q || s.models.length > 0);
 
-  const aiCount = canAddAi ? Object.keys(agents).length + pickedDefs.length : 0;
+  const ownerMember = g ? members.find(m => m.id === g.ownerId) : undefined;
+  const nodeNameOf = (nodeId: string | null) => (nodeId ? (nodes.find(n => n.id === nodeId)?.name ?? '远程电脑') : '本机 Hub');
+  const showComputerBadges = new Set(items.map(x => x.nodeId ?? '')).size > 1
+    || items.some(x => (x.nodeId ?? null) !== (targetNodeId ?? null));
+  const activeAvailModels = availModelsFor(targetNodeId);
+
+  const addRole = (d: AgentDefInfo) => {
+    if (!canAddAi || !usableDef(d)) return;
+    const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+    const uid = `ag-${uidSeq.current++}`;
+    setItems(prev => {
+      const taken = new Set([...existingMemberNames, ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
+      const draft: PendingAgentDraft = {
+        uid,
+        kind: 'role',
+        sourceId: d.id,
+        nodeId: targetNodeId,
+        name: suggestMemberName(d.name, me.name, taken),
+        baseName: d.name,
+        avatar: d.avatar,
+        access: d.access,
+        defModel: d.model ?? '',
+        defEffort: d.effort ?? '',
+        modelId: '',
+        effort: '',
+        dirs: [],
+        guard: defaultGuardrailForNode(node),
+        guardDirty: false,
+        showGuard: false,
+        showManualDir: false,
+        manualPath: '',
+      };
+      return [...prev, draft];
+    });
+    setActiveUid(uid);
+    setLocalError('');
+  };
+
+  const addModel = (m: AgentModel) => {
+    if (!canAddAi) return;
+    const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+    const uid = `ag-${uidSeq.current++}`;
+    setItems(prev => {
+      const taken = new Set([...existingMemberNames, ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
+      const draft: PendingAgentDraft = {
+        uid,
+        kind: 'model',
+        sourceId: m.id,
+        nodeId: targetNodeId,
+        name: suggestMemberName(m.id, me.name, taken),
+        baseName: m.id,
+        avatar: '',
+        access: 'write',
+        defModel: m.id,
+        defEffort: '',
+        modelId: m.id,
+        effort: m.defaultEffort ?? '',
+        dirs: [],
+        guard: defaultGuardrailForNode(node),
+        guardDirty: false,
+        showGuard: false,
+        showManualDir: false,
+        manualPath: '',
+      };
+      return [...prev, draft];
+    });
+    setActiveUid(uid);
+    setLocalError('');
+  };
+
+  const patchItem = (uid: string, patch: Partial<PendingAgentDraft>) => {
+    setLocalError('');
+    setItems(prev => prev.map(x => (x.uid === uid ? { ...x, ...patch } : x)));
+  };
+
+  const removeItem = (uid: string) => {
+    setLocalError('');
+    setItems(prev => {
+      const next = prev.filter(x => x.uid !== uid);
+      if (activeUid === uid) setActiveUid(next[0]?.uid ?? null);
+      return next;
+    });
+  };
+
+  const toggleDir = (it: PendingAgentDraft, path: string) => {
+    const exists = it.dirs.some(d => sameDir(d.path, path));
+    const nextDirs = exists
+      ? it.dirs.filter(d => !sameDir(d.path, path))
+      : [...it.dirs, { path, access: (it.access === 'read' ? 'read' : 'write') as DirAccess, mode: 'direct' as DirMode, branch: '', sparse: '' }];
+    patchItem(it.uid, { dirs: nextDirs });
+  };
+
+  const addManualDir = (it: PendingAgentDraft) => {
+    const p = it.manualPath.trim();
+    if (!p) return;
+    if (it.dirs.some(d => sameDir(d.path, p))) return patchItem(it.uid, { manualPath: '' });
+    patchItem(it.uid, {
+      dirs: [...it.dirs, { path: p, access: it.access === 'read' ? 'read' : 'write', mode: 'direct', branch: '', sparse: '' }],
+      manualPath: '',
+    });
+  };
+
+  const browseDir = async (it: PendingAgentDraft) => {
+    if (!desktop) return;
+    const allowFor = it.nodeId && it.nodeId === hereNodeId ? it.nodeId : undefined;
+    if (it.nodeId && !allowFor) return;
+    const p = await desktop.pickFolder(undefined, allowFor);
+    if (!p) return;
+    setLocalError('');
+    setItems(prev => prev.map(x => {
+      if (x.uid !== it.uid || x.dirs.some(d => sameDir(d.path, p))) return x;
+      return {
+        ...x,
+        dirs: [...x.dirs, { path: p, access: x.access === 'read' ? 'read' : 'write', mode: 'direct', branch: '', sparse: '' }],
+      };
+    }));
+  };
+
+  const inheritOwnerDirs = (it: PendingAgentDraft) => {
+    if (!ownerMember?.dirs?.length) return;
+    const incoming = copyDirsForRole(toDirDrafts(ownerMember.dirs), it.access);
+    const merged = [...it.dirs];
+    for (const d of incoming) {
+      if (!merged.some(x => sameDir(x.path, d.path))) merged.push(d);
+    }
+    patchItem(it.uid, { dirs: merged });
+  };
+
+  const expandedItem = items.find(x => x.uid === activeUid);
+  const sameMachinePeers = expandedItem
+    ? items.filter(x => x.uid !== expandedItem.uid && (x.nodeId ?? null) === (expandedItem.nodeId ?? null))
+    : [];
+  const canCopyToPeers = !!(expandedItem && expandedItem.dirs.some(d => d.path.trim()) && sameMachinePeers.length);
+
+  const copyActiveDirsToPeers = () => {
+    if (!expandedItem) return;
+    const srcDirs = expandedItem.dirs.filter(d => d.path.trim());
+    if (!srcDirs.length) return;
+    setItems(prev => prev.map(x => (
+      x.uid !== expandedItem.uid && (x.nodeId ?? null) === (expandedItem.nodeId ?? null)
+        ? { ...x, dirs: copyDirsForRole(srcDirs, x.access) }
+        : x
+    )));
+  };
+
+  const errorsByUid = new Map<string, string[]>();
+  for (const it of items) {
+    errorsByUid.set(it.uid, validatePendingAgent(it, {
+      existingMemberNames,
+      selectedHumanNames,
+      allItems: items,
+      onlineNodeIds,
+      nodeNameOf: id => nodeNameOf(id),
+    }));
+  }
+  const errorCount = [...errorsByUid.values()].filter(e => e.length > 0).length;
 
   const { busy, error, run } = useSubmit(async () => {
-    const serializedDirs = serializeDirDrafts(dirs);
-    const guardBudget = Math.max(0, Number(guard.budget) || 0);
-    // Only send guardrails when explicitly modified so the server cleanly inherits computer defaults.
-    const guardPatch = guardDirty ? { ceiling: guard.ceiling, shareDiff: guard.shareDiff, groupBudgetUsd: guardBudget } : {};
-    await api('POST', `/api/groups/${groupId}/members`, {
-      userIds: canManage ? selUsers : [],
-      agents: canAddAi ? [
-        ...pickedDefs.map(def => {
-          const customName = defNames[def]?.trim();
-          return {
-            def,
-            ...(customName ? { name: customName } : {}),
-            ...(targetNodeId ? { nodeId: targetNodeId } : {}),
-            ...(defModels[def] ? { modelId: defModels[def] } : {}),
-            ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
-            ...guardPatch,
-          };
-        }),
-        ...Object.entries(agents).map(([id, effort]) => ({
-          id,
-          ...(targetNodeId ? { nodeId: targetNodeId } : {}),
-          ...(effort ? { effort } : {}),
-          ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
-          ...guardPatch,
-        })),
-      ] : [],
-    });
-    if (serializedDirs.length && !targetNodeId) void actions.loadRecentDirs();
+    const firstBad = items.find(x => (errorsByUid.get(x.uid)?.length ?? 0) > 0);
+    if (firstBad) {
+      const msg = errorsByUid.get(firstBad.uid)![0]!;
+      setActiveUid(firstBad.uid);
+      setNarrowTab('cart');
+      setLocalError(`请先修正「${firstBad.name.trim() || firstBad.baseName}」：${msg}`);
+      requestAnimationFrame(() => document.getElementById(`wb-card-${firstBad.uid}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+      return;
+    }
+    setLocalError('');
+    const payload = buildMembersPayload(items, activeSelUsers);
+    await api('POST', `/api/groups/${groupId}/members`, payload);
+    if (items.some(it => !it.nodeId && it.dirs.some(d => d.path.trim()))) void actions.loadRecentDirs();
     onClose();
   });
 
-  const count = (canManage ? selUsers.length : 0) + aiCount;
-  const showComputerPicker = (isOwner && onlineNodes.length > 0) || (!isOwner && onlineNodes.length > 1);
+  if (!g) return null;
+
+  const count = activeSelUsers.length + items.length;
+  const roleCountOf = (id: string) => items.filter(x => x.kind === 'role' && x.sourceId === id).length;
+  const modelCountOf = (id: string) => items.filter(x => x.kind === 'model' && (x.modelId || x.sourceId) === id).length;
+
+  const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Enter' || !canAddAi) return;
+    e.preventDefault();
+    if (leftTab === 'roles') {
+      const hit = filteredDefs.find(usableDef);
+      if (hit) addRole(hit);
+    } else if (leftTab === 'models') {
+      const hit = filteredSections.find(s => s.available && s.models.length > 0)?.models[0];
+      if (hit) addModel(hit);
+    }
+  };
 
   return (
-    <Modal title={canManage ? '添加成员' : '拉 AI 进群'} size="md"
-      sub={`「${g.name}」· 直接选角色或本机模型拉入群聊，按需绑定目录`} onClose={onClose}>
+    <Modal title={canManage ? '添加成员' : '拉 AI 进群'} size="workbench"
+      sub={`「${g.name}」· 左侧挑选角色、模型或同事，右侧为每位 AI 独立绑定目录与安全防护`} onClose={onClose}>
 
+      {/* Computer selector bar: auto-hidden when only 1 computer is available */}
       {showComputerPicker && (
-        <div className="field">
-          <label className="field-label">
-            <span>在哪台电脑上运行</span>
-            <button type="button" className="link-btn" onClick={() => actions.openModal('computers')}>管理我的电脑…</button>
-          </label>
-          <select value={targetNodeId ?? ''} onChange={e => setTargetNodeId(e.target.value || null)}>
-            {isOwner && <option value="">本机（Hub 服务器）</option>}
-            {onlineNodes.map(n => <option key={n.id} value={n.id}>{n.name}{n.id === hereNodeId ? '（这台电脑）' : ''}</option>)}
-          </select>
-        </div>
-      )}
-
-      {!canAddAi && nodeInitDone && (
-        <div className="warn-box">
-          你的电脑当前未连接。连上本机节点后，即可把你的 AI 角色和本机模型拉进任意群聊，代码和 CLI 额度都留在自己电脑上。
-          <div><button type="button" className="btn primary sm" onClick={() => actions.openModal('computers')}>打开「我的电脑」连接本机 →</button></div>
-        </div>
-      )}
-
-      {canAddAi && <>
-        <div className="provider">
-          AI 角色库（内置与自定义）
-          {onLibrary && <button type="button" className="link-btn" onClick={onLibrary}>管理 AI 角色库…</button>}
-        </div>
-        {defs === null ? <div className="muted small">读取中…</div> : (
-          <div className="agent-grid">
-            {defs.map(d => {
-              const usable = usableDef(d);
-              const on = pickedDefs.includes(d.id);
-              const taken = takenNames.has(d.name);
-              return (
-                <div key={d.id} className={`agent-card ${on ? 'on' : ''} ${usable ? '' : 'off'}`}
-                  title={usable ? (taken ? `${d.description}\n群里已有同名成员，选中后可改个显示名` : d.description) : d.problems.join('；')}
-                  onClick={() => usable && toggleDef(d)}>
-                  <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
-                  <div>
-                    <b>{d.name}{taken && <span className="tag">已有同名</span>}</b>
-                    <small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? ' · 只读' : ''}` : `不可用：${d.problems[0]}`}</small>
-                  </div>
-                  <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
-                </div>
-              );
-            })}
-            {!defs.length && <div className="muted small">没有可用角色。</div>}
+        <div className="wb-comp-bar">
+          <div className="wb-comp-left">
+            <span className="muted small">接下来拉入的 AI 运行在</span>
+            <select value={targetNodeId ?? ''} onChange={e => setTargetNodeId(e.target.value || null)}>
+              {isOwner && <option value="">本机（Hub 服务器）</option>}
+              {onlineNodes.map(n => <option key={n.id} value={n.id}>{n.name}{n.id === hereNodeId ? '（这台电脑）' : ''}</option>)}
+            </select>
+            <span className="wb-comp-pill">
+              {targetNode
+                ? `默认：${PERMISSION_TIERS[targetNode.ceiling].label} · ${targetNode.shareDiff ? '传 diff' : '不传 diff'} · ${targetNode.groupBudgetUsd > 0 ? `$${targetNode.groupBudgetUsd}` : '不限额'}`
+                : '本机 Hub · 默认随群权限'}
+            </span>
           </div>
-        )}
-        {pickedDefs.length > 0 && (
-          <div className="field member-model-picks">
-            <label className="field-label">
-              <span>已选角色的显示名与模型</span>
-              <span className="opt">可自定义群内名称（防多人同角色重名），或当场切换模型</span>
-            </label>
-            {pickedDefs.map(defId => {
-              const d = defs?.find(x => x.id === defId);
-              if (!d) return null;
+          <div className="wb-comp-right">
+            <span className="muted small">切换电脑不清空右栏</span>
+            <button type="button" className="link-btn" onClick={() => actions.openModal('computers')}>管理我的电脑…</button>
+          </div>
+        </div>
+      )}
+
+      {/* Narrow-viewport dual-tab switcher (only shown <= 760px via CSS) */}
+      <div className="wb-narrow-tabs">
+        <button type="button" className={narrowTab === 'pick' ? 'on' : ''} onClick={() => setNarrowTab('pick')}>
+          1. 挑选成员
+        </button>
+        <button type="button" className={narrowTab === 'cart' ? 'on' : ''} onClick={() => setNarrowTab('cart')}>
+          2. 待加入清单 ({count}){errorCount > 0 && <span className="wb-tab-err">⚠</span>}
+        </button>
+      </div>
+
+      {/* Main Dual-Pane Workbench */}
+      <div className={`wb-body ${narrowTab === 'cart' ? 'show-cart' : 'show-pick'}`}>
+        {/* Left Pane: Picker Shelf */}
+        <section className="wb-left">
+          <div className="wb-left-top">
+            <div className={`wb-tabs ${canManage ? 'cols-3' : 'cols-2'}`}>
+              <button type="button" className={leftTab === 'roles' ? 'on' : ''} onClick={() => setLeftTab('roles')}>
+                AI 角色{canAddAi && currentDefs ? ` (${currentDefs.length})` : ''}
+              </button>
+              <button type="button" className={leftTab === 'models' ? 'on' : ''} onClick={() => setLeftTab('models')}>
+                裸模型{canAddAi && activeAvailModels.length ? ` (${activeAvailModels.length})` : ''}
+              </button>
+              {canManage && (
+                <button type="button" className={leftTab === 'users' ? 'on' : ''} onClick={() => setLeftTab('users')}>
+                  同事 ({candidates.length})
+                </button>
+              )}
+            </div>
+            {leftTab !== 'users' && canAddAi && (
+              <div className="wb-search-row">
+                <div className="wb-search-box">
+                  <input value={search} placeholder={`搜索${leftTab === 'roles' ? '角色' : '模型'}…（回车快速加入首位）`}
+                    onChange={e => setSearch(e.target.value)} onKeyDown={onSearchKeyDown} />
+                  {search && <button type="button" className="icon-btn wb-search-clr" aria-label="清空" onClick={() => setSearch('')}><Icon name="x" /></button>}
+                </div>
+                {leftTab === 'roles' && onLibrary && (
+                  <button type="button" className="link-btn" onClick={onLibrary}>管理角色库…</button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="wb-scroll">
+            {leftTab !== 'users' && !canAddAi && nodeInitDone && (
+              <div className="warn-box">
+                你的电脑当前未连接。连上本机节点后，即可把你的 AI 角色和本机模型拉进任意群聊，代码和 CLI 额度都留在自己电脑上。
+                <div><button type="button" className="btn primary sm" onClick={() => actions.openModal('computers')}>打开「我的电脑」连接本机 →</button></div>
+              </div>
+            )}
+
+            {leftTab === 'roles' && canAddAi && (
+              currentDefs === null ? <div className="muted small wb-empty-pad">读取角色库…</div> : (
+                <div className="wb-pick-list">
+                  {filteredDefs.map(d => {
+                    const usable = usableDef(d);
+                    const cnt = roleCountOf(d.id);
+                    const taken = existingMemberNames.has(d.name);
+                    return (
+                      <div key={d.id} className={`wb-pick-item ${cnt ? 'picked' : ''} ${usable ? '' : 'off'}`}
+                        title={usable ? (taken ? `${d.description}\n群里已有同名成员，加入后自动建议新名字` : d.description) : d.problems.join('；')}>
+                        <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
+                        <div className="wb-pick-info">
+                          <div className="wb-pick-title">
+                            <b>{d.name}</b>
+                            {d.access === 'read' && <span className="tag">只读</span>}
+                            {taken && <span className="tag warn">已有同名</span>}
+                            <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
+                          </div>
+                          <small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.description ? ' · ' + d.description : ''}` : `不可用：${d.problems[0]}`}</small>
+                        </div>
+                        <button type="button" className={`btn sm ${cnt ? 'wb-added-btn' : 'ghost'}`} disabled={!usable} onClick={() => addRole(d)}>
+                          {cnt ? `＋再加 (${cnt})` : '＋加入'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {!filteredDefs.length && <div className="muted small wb-empty-pad">{search ? `没有匹配「${search}」的角色。` : '没有可用角色。'}</div>}
+                </div>
+              )
+            )}
+
+            {leftTab === 'models' && canAddAi && (
+              <div className="wb-pick-list">
+                {filteredSections.map(s => (
+                  <Fragment key={s.runtime}>
+                    <div className="wb-sec-h">{s.label}{!s.available && <span className="muted"> · {s.reason ?? '不可用'}</span>}</div>
+                    {s.available && s.models.map(m => {
+                      const cnt = modelCountOf(m.id);
+                      const taken = existingMemberNames.has(m.id);
+                      return (
+                        <div key={m.id} className={`wb-pick-item ${cnt ? 'picked' : ''}`}
+                          title={[m.model ? `模型：${m.model}` : '由运行时自动选择模型', m.tags?.strengths.length ? `擅长：${m.tags.strengths.join('、')}` : ''].filter(Boolean).join('\n')}>
+                          <Avatar m={{ name: m.id }} size="sm" />
+                          <div className="wb-pick-info">
+                            <div className="wb-pick-title">
+                              <b>{m.id}</b>
+                              {taken && <span className="tag warn">已有同名</span>}
+                            </div>
+                            <small>{[m.provider, m.note].filter(Boolean).join(' · ') || m.client}</small>
+                            <TagChips t={m.tags} />
+                          </div>
+                          <button type="button" className={`btn sm ${cnt ? 'wb-added-btn' : 'ghost'}`} onClick={() => addModel(m)}>
+                            {cnt ? `＋再加 (${cnt})` : '＋加入'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </Fragment>
+                ))}
+                {(!targetNodeId ? !hubCatalog.loaded : !(targetNodeId in nodeCatalogs)) && (
+                  <div className="muted small wb-empty-pad">正在检测{targetNode ? `「${targetNode.name}」` : '本机'}的模型列表……</div>
+                )}
+                {filteredSections.length === 0 && (targetNodeId ? targetNodeId in nodeCatalogs : hubCatalog.loaded) && (
+                  <div className="muted small wb-empty-pad">{search ? `没有匹配「${search}」的模型。` : '这台电脑暂无可用模型。'}</div>
+                )}
+              </div>
+            )}
+
+            {leftTab === 'users' && canManage && (
+              <div className="wb-pick-list">
+                {candidates.map(u => {
+                  const on = selUsers.includes(u.id);
+                  return (
+                    <div key={u.id} className={`wb-pick-item click ${on ? 'picked' : ''}`}
+                      onClick={() => setSelUsers(on ? selUsers.filter(x => x !== u.id) : [...selUsers, u.id])}>
+                      <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.online} />
+                      <div className="wb-pick-info">
+                        <div className="wb-pick-title"><b>{u.name}</b></div>
+                        <small>{u.online ? '在线' : '离线'}</small>
+                      </div>
+                      <span className={`wb-pick-check ${on ? 'on' : ''}`}>{on ? '✓ 已选' : '＋邀请'}</span>
+                    </div>
+                  );
+                })}
+                {!candidates.length && <div className="muted small wb-empty-pad">没有可邀请的同事。先在左侧「团队」里生成邀请链接。</div>}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Right Pane: Independent Per-AI Configuration Cart */}
+        <section className="wb-right">
+          <div className="wb-right-top">
+            <span className="wb-right-title">
+              待加入清单
+              <small className="muted">
+                {items.length ? ` · ${items.length} 位 AI（点击切换展开）` : activeSelUsers.length ? ` · ${activeSelUsers.length} 位同事` : ' · 每位 AI 独立绑目录与防护'}
+              </small>
+            </span>
+            {canCopyToPeers && (
+              <button type="button" className="link-btn" onClick={copyActiveDirsToPeers}
+                title={`把「${expandedItem!.name}」的目录复制到同电脑其余 ${sameMachinePeers.length} 位 AI`}>
+                复制到同机其余 AI ({sameMachinePeers.length})
+              </button>
+            )}
+          </div>
+
+          <div className="wb-scroll wb-right-list">
+            {/* Colleague pill strip */}
+            {activeSelUsers.length > 0 && (
+              <div className="wb-users-card">
+                <div className="wb-users-head">
+                  <b>邀请同事加入群聊（{activeSelUsers.length}）</b>
+                  <span className="muted small">进群后可在各自电脑拉自己的 AI</span>
+                </div>
+                <div className="wb-user-pills">
+                  {activeSelUsers.map(uid => {
+                    const u = candidates.find(x => x.id === uid);
+                    if (!u) return null;
+                    return (
+                      <span key={uid} className="wb-user-pill">
+                        {u.name}
+                        <button type="button" aria-label={`移除 ${u.name}`} onClick={() => setSelUsers(selUsers.filter(x => x !== uid))}>✕</button>
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Empty placeholder ONLY when 0 AIs AND 0 colleagues */}
+            {items.length === 0 && activeSelUsers.length === 0 && (
+              <div className="wb-empty-cart">
+                <b>从左侧挑选角色、模型或同事</b>
+                <p>点「＋加入」后会立刻在这里展开配置卡，点一下常用目录即可完成绑定。</p>
+                <div className="wb-empty-hints">
+                  <span>
+                    {canAddAi
+                      ? `当前电脑：${nodeNameOf(targetNodeId)} · ${targetNode
+                        ? `默认 ${PERMISSION_TIERS[targetNode.ceiling].label} / ${targetNode.shareDiff ? '传 diff' : '不传 diff'} / ${targetNode.groupBudgetUsd > 0 ? `$${targetNode.groupBudgetUsd}` : '不限额'}`
+                        : '随群权限'}`
+                      : '电脑未连接 · 连接后即可拉入自己的 AI'}
+                  </span>
+                  {canAddAi && ownerMember && (ownerMember.nodeId ?? null) === (targetNodeId ?? null) && (ownerMember.dirs?.length ?? 0) > 0 && (
+                    <span>群主目录：{ownerMember.dirs!.map(d => repoName(d.path)).join('、')}</span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Independent Per-AI Accordion Cards */}
+            {items.map(it => {
+              const open = activeUid === it.uid;
+              const itNode = it.nodeId ? nodes.find(n => n.id === it.nodeId) : undefined;
+              const errs = errorsByUid.get(it.uid) ?? [];
+              const hasErr = errs.length > 0;
+              const itModels = availModelsFor(it.nodeId);
+              const pickedModelObj = itModels.find(m => m.id === (it.modelId || it.defModel));
+              const effGuard = it.guardDirty ? it.guard : defaultGuardrailForNode(itNode);
+              const tiers: (PermissionTier | null)[] = it.nodeId
+                ? (effGuard.ceiling === 'bypass' ? ['readonly', 'default', 'full', 'bypass'] : ['readonly', 'default', 'full'])
+                : [null, 'readonly', 'default', 'full', 'bypass'];
+              const itQuickDirs = quickDirsFor(it.nodeId);
+              const canInheritOwner = !!(ownerMember && (ownerMember.nodeId ?? null) === (it.nodeId ?? null) && (ownerMember.dirs?.length ?? 0) > 0);
+              const canBrowse = !!(desktop && (!it.nodeId || it.nodeId === hereNodeId));
+              const listId = `wb-dirs-${it.uid}`;
+              const displayModel = it.modelId || it.defModel || it.sourceId;
+
               return (
-                <div key={defId} className="member-role-row">
-                  <input value={defNames[defId] ?? ''} maxLength={32} placeholder={d.name} aria-label={`${d.name} 显示名`}
-                    onChange={e => setDefNames({ ...defNames, [defId]: e.target.value })} />
-                  {availCatalogModels.length > 0 && (
-                    <select value={defModels[defId] ?? ''} onChange={e => setDefModels({ ...defModels, [defId]: e.target.value })}>
-                      <option value="">自动推荐（{d.model ?? '按本机可用模型'}）</option>
-                      {availCatalogModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
-                    </select>
+                <div key={it.uid} id={`wb-card-${it.uid}`} className={`wb-card ${open ? 'open' : ''} ${hasErr ? 'has-err' : ''}`}>
+                  <div className="wb-card-head" onClick={() => setActiveUid(open ? null : it.uid)}>
+                    <Avatar m={{ name: it.name || it.baseName, def: it.avatar ? { avatar: it.avatar } : null }} size="sm" />
+                    <div className="wb-card-meta">
+                      <div className="wb-card-top">
+                        <b>{it.name.trim() || '（未命名）'}</b>
+                        <span className="wb-card-model">{displayModel}</span>
+                        {showComputerBadges && <span className="tag">{nodeNameOf(it.nodeId)}</span>}
+                        {hasErr && <span className="tag err">⚠ {errs[0]}</span>}
+                      </div>
+                      {!open && (
+                        <div className="wb-card-sum">
+                          <span>
+                            {it.dirs.length
+                              ? it.dirs.map(d => `${repoName(d.path)}(${d.access === 'read' ? '只读' : DIR_MODE_SHORT[d.mode]})`).join(' · ')
+                              : '未绑目录'}
+                          </span>
+                          <span className="sep">|</span>
+                          <span className={it.guardDirty ? 'accent' : ''}>{formatGuardSummary(it, itNode)}</span>
+                        </div>
+                      )}
+                    </div>
+                    <span className="wb-caret">{open ? '▾' : '▸'}</span>
+                    <button type="button" className="icon-btn wb-card-rm" aria-label="移除" title="移出清单"
+                      onClick={e => { e.stopPropagation(); removeItem(it.uid); }}><Icon name="x" /></button>
+                  </div>
+
+                  {open && (
+                    <div className="wb-card-body">
+                      {/* Name + Model (+ Effort if supported) */}
+                      <div className="wb-grid-2">
+                        <label className="wb-field">
+                          <span>群内显示名</span>
+                          <input value={it.name} maxLength={32} placeholder={it.baseName}
+                            className={errs.some(e => !e.startsWith('电脑「')) ? 'err-in' : ''}
+                            onChange={e => patchItem(it.uid, { name: e.target.value })} />
+                        </label>
+                        <label className="wb-field">
+                          <span>使用模型{it.nodeId ? `（${nodeNameOf(it.nodeId)}）` : ''}</span>
+                          <div className="wb-model-row">
+                            <select value={it.modelId} onChange={e => {
+                              const nextMid = e.target.value;
+                              const nextM = itModels.find(m => m.id === (nextMid || it.defModel));
+                              const preferredEffort = it.effort || it.defEffort;
+                              const nextEff = nextM?.efforts.length
+                                ? (preferredEffort && nextM.efforts.includes(preferredEffort) ? preferredEffort : nextM.defaultEffort)
+                                : '';
+                              patchItem(it.uid, { modelId: nextMid, effort: it.kind === 'model' ? nextEff : (nextMid ? nextEff : '') });
+                            }}>
+                              {it.kind === 'role' && <option value="">自动推荐（{it.defModel || '按电脑可用模型'}）</option>}
+                              {it.modelId && !itModels.some(m => m.id === it.modelId) && (
+                                <option value={it.modelId}>{it.modelId}</option>
+                              )}
+                              {itModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
+                            </select>
+                            {pickedModelObj && pickedModelObj.efforts.length > 0 && (it.kind === 'model' || it.modelId) && (
+                              <select className="wb-eff-sel" aria-label="思考力度"
+                                value={it.effort || pickedModelObj.defaultEffort}
+                                onChange={e => patchItem(it.uid, { effort: e.target.value })}>
+                                {pickedModelObj.efforts.map(ef => <option key={ef} value={ef}>{ef}</option>)}
+                              </select>
+                            )}
+                          </div>
+                        </label>
+                      </div>
+
+                      {/* Per-AI Directories */}
+                      <div className="wb-sec">
+                        <div className="wb-sec-bar">
+                          <span>工作目录与只读参考目录</span>
+                          <div className="wb-sec-acts">
+                            {canInheritOwner && (
+                              <button type="button" className="link-btn" onClick={() => inheritOwnerDirs(it)}>沿用群主目录</button>
+                            )}
+                            <button type="button" className="link-btn muted-link" onClick={() => patchItem(it.uid, { showManualDir: !it.showManualDir })}>
+                              {it.showManualDir ? '收起手动路径' : '＋手动输入 / 浏览…'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {itQuickDirs.length > 0 && (
+                          <div className="wb-dir-chips">
+                            {itQuickDirs.slice(0, 8).map(p => {
+                              const bound = it.dirs.find(d => sameDir(d.path, p));
+                              const cls = bound ? (bound.access === 'read' ? 'ref' : 'on') : '';
+                              return (
+                                <button key={p} type="button" className={`wb-dir-chip ${cls}`} title={p} onClick={() => toggleDir(it, p)}>
+                                  <span>{bound ? (bound.access === 'read' ? '👁' : '✓') : '＋'}</span>
+                                  <span>{repoName(p)}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {it.showManualDir && (
+                          <div className="wb-manual-dir">
+                            {itQuickDirs.length > 0 && (
+                              <datalist id={listId}>{itQuickDirs.map(p => <option key={p} value={p} />)}</datalist>
+                            )}
+                            <input list={itQuickDirs.length > 0 ? listId : undefined} value={it.manualPath}
+                              placeholder="输入本地目录路径，例如 D:\code\project"
+                              onChange={e => patchItem(it.uid, { manualPath: e.target.value })}
+                              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addManualDir(it); } }} />
+                            <button type="button" className="btn sm primary" disabled={!it.manualPath.trim()} onClick={() => addManualDir(it)}>添加</button>
+                            {canBrowse && (
+                              <button type="button" className="btn sm ghost" onClick={() => void browseDir(it)}>浏览…</button>
+                            )}
+                          </div>
+                        )}
+
+                        {it.dirs.length > 0 ? (
+                          <div className="wb-bound-dirs">
+                            {it.dirs.map((d, idx) => (
+                              <div key={`${d.path}-${idx}`} className="wb-bound-dir">
+                                <div className="wb-bound-top">
+                                  <span className="wb-bound-path" title={d.path}>{d.path}</span>
+                                  <div className="wb-bound-ctrls">
+                                    {it.access === 'read' ? (
+                                      <span className="tag">只读角色</span>
+                                    ) : (
+                                      <>
+                                        <button type="button" className={`wb-mini-btn ${d.access === 'read' ? 'ref' : ''}`}
+                                          onClick={() => patchItem(it.uid, {
+                                            dirs: it.dirs.map((x, j) => (j === idx ? { ...x, access: x.access === 'read' ? 'write' : 'read', mode: 'direct' } : x)),
+                                          })}>
+                                          {d.access === 'read' ? '只读参考' : '可写'}
+                                        </button>
+                                        {d.access === 'write' && (
+                                          <select aria-label="写入模式" value={d.mode}
+                                            onChange={e => patchItem(it.uid, {
+                                              dirs: it.dirs.map((x, j) => (j === idx ? { ...x, mode: e.target.value as DirMode } : x)),
+                                            })}>
+                                            <option value="direct">直接修改</option>
+                                            <option value="worktree">worktree</option>
+                                            <option value="branch">本群分支</option>
+                                          </select>
+                                        )}
+                                      </>
+                                    )}
+                                    <button type="button" className="icon-btn wb-mini-rm" aria-label="移除目录"
+                                      onClick={() => patchItem(it.uid, { dirs: it.dirs.filter((_, j) => j !== idx) })}><Icon name="x" /></button>
+                                  </div>
+                                </div>
+                                {it.access !== 'read' && d.access === 'write' && d.mode === 'branch' && (
+                                  <div className="wb-branch-row">
+                                    <input value={d.branch ?? ''} placeholder="分支名（留空用本群默认分支）"
+                                      onChange={e => patchItem(it.uid, {
+                                        dirs: it.dirs.map((x, j) => (j === idx ? { ...x, branch: e.target.value } : x)),
+                                      })} />
+                                    <input value={d.sparse} placeholder="只检出子目录（选填，逗号分隔）"
+                                      onChange={e => patchItem(it.uid, {
+                                        dirs: it.dirs.map((x, j) => (j === idx ? { ...x, sparse: e.target.value } : x)),
+                                      })} />
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="muted small">
+                            {itQuickDirs.length ? '未绑目录（点上方最近目录一键绑定，或留空仅对话）' : '未绑目录（点右上角「＋手动输入 / 浏览」添加，或留空仅对话）'}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Per-AI Guardrails */}
+                      <div className="wb-guard">
+                        <div className="wb-guard-bar">
+                          <span className={it.guardDirty ? 'accent' : 'muted'}>{formatGuardSummary(it, itNode)}</span>
+                          <div className="wb-sec-acts">
+                            {it.guardDirty && (
+                              <button type="button" className="link-btn muted-link"
+                                onClick={() => patchItem(it.uid, { guard: defaultGuardrailForNode(itNode), guardDirty: false })}>恢复默认</button>
+                            )}
+                            <button type="button" className="link-btn" onClick={() => patchItem(it.uid, { showGuard: !it.showGuard })}>
+                              {it.showGuard ? '收起' : '单独覆盖'}
+                            </button>
+                          </div>
+                        </div>
+                        {it.showGuard && (
+                          <div className="wb-guard-body">
+                            <div className="wb-guard-row">
+                              <span className="muted small">权限上限</span>
+                              <div className="seg sm">
+                                {tiers.map(t => (
+                                  <button key={t ?? 'null'} type="button" className={effGuard.ceiling === t ? 'on' : ''}
+                                    onClick={() => patchItem(it.uid, { guard: { ...effGuard, ceiling: t }, guardDirty: true })}>
+                                    {t ? PERMISSION_TIERS[t].label : '随群'}
+                                  </button>
+                                ))}
+                              </div>
+                              {it.nodeId && (
+                                <button type="button" className="link-btn" onClick={() => actions.openModal('computers')}>修改电脑默认…</button>
+                              )}
+                            </div>
+                            <div className="wb-guard-row">
+                              <label className="node-check">
+                                <input type="checkbox" checked={effGuard.shareDiff}
+                                  onChange={e => patchItem(it.uid, { guard: { ...effGuard, shareDiff: e.target.checked }, guardDirty: true })} />
+                                <span>合并后把 diff 发到群里</span>
+                              </label>
+                              <label className="node-budget">
+                                <span className="muted small">单 AI 上限 $</span>
+                                <input type="number" min={0} max={10000} step={1} value={effGuard.budget}
+                                  onChange={e => patchItem(it.uid, { guard: { ...effGuard, budget: e.target.value }, guardDirty: true })} />
+                              </label>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {hasErr && (
+                        <div className="error wb-card-err">{errs.join('；')}</div>
+                      )}
+                    </div>
                   )}
                 </div>
               );
             })}
           </div>
-        )}
+        </section>
+      </div>
 
-        {sections.map(s => {
-          const free = s.models.filter(m => !takenNames.has(m.id));
-          return (
-            <Fragment key={s.runtime}>
-              <div className="provider">直接拉模型 · {s.label}{!s.available && <span className="muted"> · {s.reason ?? '不可用'}</span>}</div>
-              {s.available && (
-                <div className="agent-grid">
-                  {free.map(m => (
-                    <div key={m.id} className={`agent-card ${m.id in agents ? 'on' : ''}`} onClick={() => toggleAgent(m.id, m.defaultEffort)}
-                      title={[m.model ? `模型：${m.model}` : '由 Kiro 自动选择模型', m.tags?.strengths.length ? `擅长：${m.tags.strengths.join('、')}` : ''].filter(Boolean).join('\n')}>
-                      <Avatar m={{ name: m.id }} size="sm" /><div><b>{m.id}</b><small>{[m.provider, m.note].filter(Boolean).join(' · ')}</small><TagChips t={m.tags} /></div>
-                      {m.id in agents && m.efforts.length > 0 && (
-                        <select className="eff" value={agents[m.id]} onClick={e => e.stopPropagation()}
-                          onChange={e => setAgents({ ...agents, [m.id]: e.target.value })}>
-                          {m.efforts.map(e => <option key={e}>{e}</option>)}
-                        </select>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {s.available && !free.length && <div className="muted small">这一类的模型都已在群里。</div>}
-            </Fragment>
-          );
-        })}
-        {(!targetNodeId ? !hubCatalog.loaded : !(targetNodeId in nodeCatalogs)) && (
-          <div className="muted small field-gap">正在检测{targetNode ? `「${targetNode.name}」` : '本机'}的 Claude Code、Codex、Kiro、Antigravity……</div>
-        )}
-
-        {aiCount > 0 && (
-          <>
-            <div className="field member-dir-box">
-              <label className="field-label">
-                <span>为所选 AI 绑定目录</span>
-                <span className="opt">选填 · 点下方最近目录一键填入，加入后也可随时修改</span>
-              </label>
-              <DirListEditor dirs={dirs} onChange={setDirs} quickDirs={quickDirs} ownerDirs={ownerDirs}
-                nodeId={targetNodeId} allowFor={allowForHere}
-                hint="默认「直接修改」：多个 AI/群聊可同时工作，不互斥锁死；需要隔离时选 worktree 或本群分支。" />
-            </div>
-            <GuardrailsEditor
-              value={guard}
-              onChange={next => { setGuard(next); setGuardDirty(true); }}
-              allowUnsetCeiling={!targetNodeId}
-              isRemoteNode={!!targetNodeId}
-              onNodeDefaults={targetNodeId ? () => actions.openModal('computers') : undefined}
-            />
-          </>
-        )}
-      </>}
-
-      {canManage && <>
-        <div className="provider">邀请同事</div>
-        <div className="agent-grid">
-          {candidates.map(u => (
-            <div key={u.id} className={`agent-card ${selUsers.includes(u.id) ? 'on' : ''}`}
-              onClick={() => setSelUsers(selUsers.includes(u.id) ? selUsers.filter(x => x !== u.id) : [...selUsers, u.id])}>
-              <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.online} /><div><b>{u.name}</b><small>{u.online ? '在线' : '离线'}</small></div>
-            </div>
-          ))}
+      {(localError || error) && <div className="error wb-foot-err">{localError || error}</div>}
+      <div className="wb-foot">
+        <div className="wb-foot-info">
+          <span>
+            已选 <b>{items.length}</b> 位 AI{activeSelUsers.length > 0 ? <>、<b>{activeSelUsers.length}</b> 位同事</> : null}
+          </span>
+          {errorCount > 0 && <span className="tag err">{errorCount} 项需修正</span>}
         </div>
-        {!candidates.length && <div className="muted small">没有可添加的同事。先在左侧「团队」里生成邀请链接。</div>}
-      </>}
-
-      {error && <div className="error">{error}</div>}
-      <div className="modal-foot"><button type="button" className="btn ghost" onClick={onClose}>取消</button>
-        <button type="button" className="btn primary" disabled={busy || !count} onClick={run}>添加{count ? ` ${count} 位` : ''}</button></div>
+        <div className="wb-foot-acts">
+          {narrowTab === 'pick' && count > 0 && (
+            <button type="button" className="btn ghost wb-narrow-next" onClick={() => setNarrowTab('cart')}>去配置 ({count}) →</button>
+          )}
+          <button type="button" className="btn ghost" onClick={onClose}>取消</button>
+          <button type="button" className="btn primary" disabled={busy || !count} onClick={run}>
+            {busy ? '添加中…' : `添加${count ? ` ${count} 位` : ''}`}
+          </button>
+        </div>
+      </div>
     </Modal>
   );
 }

@@ -82,7 +82,7 @@ export interface RunnerOptions {
   ensureNodeModels?: (nodeId: string) => Promise<Catalog | undefined>;
   nodeDefs?: (nodeId: string) => NodeDefsSnapshot | undefined; // role definitions stored on that node's disk
   refreshNodeDefs?: (nodeId: string) => Promise<NodeDefsSnapshot | undefined>;
-  triage?: () => Triage | null;                               // listening in: who decides (null = the owner itself)
+  triage?: (owner: Member) => Triage | null;                  // listening in: who decides (null = the owner itself)
   worktreeRoot?: string;                                      // AI members' git worktrees; default <dataDir>/wt
   protectedPaths?: string[];                                  // AgentChat's own data: file tools may not touch it
   host?: AgentHost;                                           // where turns run; default this computer (LocalHost)

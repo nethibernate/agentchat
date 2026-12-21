@@ -1,6 +1,7 @@
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { ACTIVITY_EVERY_MS, epochMs, GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type CompactRequest, type CompactResult, type TurnRequest } from './adapter.ts';
+import { findCli } from './cli-bin.ts';
 import { agentEnv, secretNames } from './env.ts';
 import { costOf, priceFor } from './model-meta.ts';
 import { EventQueue, RpcError, StdioRpc } from './rpc.ts';
@@ -64,7 +65,9 @@ export class CodexAdapter implements AgentAdapter {
 
   // Compact a member's thread now (Codex's own compaction, run as a turn).
   async compact(req: CompactRequest): Promise<CompactResult> {
-    const rpc = new StdioRpc(this.opts.command ?? 'codex', this.opts.args ?? ['app-server'], { cwd: req.cwd, env: agentEnv('codex') });
+    const env = agentEnv('codex');
+    const cmd = this.opts.command ?? findCli('codex', { env }) ?? 'codex';
+    const rpc = new StdioRpc(cmd, this.opts.args ?? ['app-server'], { cwd: req.cwd, env });
     let window = 0, used = 0;
     let done!: (ok: boolean) => void;
     const finished = new Promise<boolean>(r => (done = r));
@@ -119,7 +122,9 @@ class CodexTurn {
   constructor(private req: TurnRequest, private out: EventQueue<AgentEvent>, opts: CodexOptions) {
     this.writable = req.editsAllowed ? req.writableDirs : [];
     this.cwd = this.writable.find(d => req.cwds.includes(d)) ?? req.cwds[0]!;
-    this.rpc = new StdioRpc(opts.command ?? 'codex', opts.args ?? ['app-server'], { cwd: this.cwd, env: agentEnv('codex') });
+    const env = agentEnv('codex');
+    const cmd = opts.command ?? findCli('codex', { env }) ?? 'codex';
+    this.rpc = new StdioRpc(cmd, opts.args ?? ['app-server'], { cwd: this.cwd, env });
     this.rpc.onNotification((m, p) => this.onNotification(m, p));
     this.rpc.onRequest((m, p) => this.onRequest(m, p));
     req.signal.addEventListener('abort', this.onAbort);

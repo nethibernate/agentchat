@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { homedir, hostname } from 'node:os';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import type { PermissionTier } from '@agentchat/shared';
@@ -10,6 +10,7 @@ import { ModelCatalog } from '../agents/catalog.ts';
 import { ClaudeCodeAdapter } from '../agents/claude-code.ts';
 import { CodexAdapter } from '../agents/codex.ts';
 import { GroupToolServer } from '../agents/mcp-http.ts';
+import { buildLocalTriage, FileModelPrefs, nodeHomeDir, type ModelPrefsStore } from '../agents/node-config.ts';
 import { NodeAgent } from './client.ts';
 import { Peer, type Wire } from './peer.ts';
 import { attachHeartbeat } from '../ws-heartbeat.ts';
@@ -57,20 +58,33 @@ export interface NodeLink {
   hub: string;                 // http(s) origin
   token: string;
   dataDir: string;             // this node's skills, sessions and worktrees
+  defsDir?: string;            // defaults to ~/.agentchat
   allowedDirs: () => string[]; // read each turn
   ceiling?: () => PermissionTier; // local permission cap enforced on this computer
   heartbeatMs?: number;
+  // Shared per-machine instances when running inside desktop daemon mode.
+  catalog?: ModelCatalog;
+  prefs?: ModelPrefsStore;
+  mcp?: GroupToolServer;
   onState?: (s: NodeState) => void;
 }
 
 // Connects and keeps reconnecting until stop() or the Hub refuses it for good.
 export async function connectNode(link: NodeLink): Promise<{ stop(): void }> {
-  const catalog = new ModelCatalog({ detect: true, apiConfigFile: join(link.dataDir, 'api-models.json') });
+  const defsDir = link.defsDir ?? nodeHomeDir();
+  const prefs = link.prefs ?? new FileModelPrefs(defsDir);
+  const catalog = link.catalog ?? new ModelCatalog({
+    detect: true,
+    apiConfigFiles: [join(defsDir, 'api-models.json'), join(link.dataDir, 'api-models.json')],
+    overrides: () => prefs.getTagOverrides(),
+  });
+  const adapters = nodeAdapters(link.dataDir, catalog);
   const agent = new NodeAgent({
-    adapters: nodeAdapters(link.dataDir, catalog), catalog, dataDir: link.dataDir, worktreeRoot: join(link.dataDir, 'wt'),
-    defsDir: process.env.AGENTCHAT_HOME ?? join(homedir(), '.agentchat'),
-    mcp: await localMcp(),
+    adapters, catalog, dataDir: link.dataDir, worktreeRoot: join(link.dataDir, 'wt'),
+    defsDir,
+    mcp: link.mcp ?? await localMcp(),
     allowedDirs: link.allowedDirs, ceiling: link.ceiling,
+    triage: () => buildLocalTriage(catalog, adapters, prefs.getListenModel()),
   });
   const report = link.onState ?? (() => {});
   let wait = 1000;
@@ -110,6 +124,7 @@ export async function connectNode(link: NodeLink): Promise<{ stop(): void }> {
     stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
+      agent.dispose();
       ws?.close();
     },
   };

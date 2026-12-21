@@ -91,7 +91,10 @@ const fieldsOfDef = (d: AgentDefInfo): AgentDefFields => ({
 export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: () => void }) {
   const me = useStore(s => s.me);
   const nodes = useStore(s => s.nodes);
+  const catalog = useStore(s => s.catalog);
+  const nodeCatalogs = useStore(s => s.nodeCatalogs);
   const [nodeId, setNodeId] = useState<string | undefined>(undefined);
+  const [isRemoteDesktop, setIsRemoteDesktop] = useState(false);
   const [nodeReady, setNodeReady] = useState(!desktop);
   const [lib, setLib] = useState<DefLibrary | null>(null);
   const [edit, setEdit] = useState<EditTarget | null>(null);
@@ -109,10 +112,14 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
       return;
     }
     let live = true;
-    desktop.node.status().then(st => {
+    Promise.all([
+      desktop.node.status().catch(() => null),
+      desktop.serverInfo?.().catch(() => null) ?? Promise.resolve(null),
+    ]).then(([st, info]) => {
       if (!live) return;
       const mine = st?.paired && st.nodeId && (!st.userId || st.userId === me?.id);
       setNodeId(mine ? st.nodeId : undefined);
+      setIsRemoteDesktop(info ? !info.isLocal : st !== null);
       setNodeReady(true);
     }).catch(() => { if (live) setNodeReady(true); });
     return () => { live = false; };
@@ -127,13 +134,23 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
     }
   }, [me?.role, nodeId, onlineNodes]);
 
-  const load = async () => setLib(await api<DefLibrary>('GET', `/api/defs?${qs({ groupId, nodeId })}`));
   useEffect(() => {
     if (!nodeReady) return;
-    void load().catch(e => setError((e as Error).message));
     void actions.loadCatalog();
     if (nodeId) void actions.loadNodeCatalog(nodeId);
-  }, [groupId, nodeId, nodeReady]);
+  }, [nodeId, nodeReady]);
+
+  // Re-fetch /api/defs whenever the target computer's catalog finishes probing
+  // (e.g. slow Antigravity detection) so role availability updates live.
+  const catCheckedAt = nodeId ? nodeCatalogs[nodeId]?.checkedAt : catalog.checkedAt;
+  useEffect(() => {
+    if (!nodeReady) return;
+    let live = true;
+    api<DefLibrary>('GET', `/api/defs?${qs({ groupId, nodeId })}`)
+      .then(l => { if (live) setLib(l); })
+      .catch(e => { if (live) setError((e as Error).message); });
+    return () => { live = false; };
+  }, [groupId, nodeId, nodeReady, catCheckedAt]);
   const act = async (fn: () => Promise<void>) => { setError(''); try { await fn(); } catch (e) { setError((e as Error).message); } };
 
   const remove = (d: AgentDefInfo, label?: string) => act(async () => {
@@ -154,24 +171,31 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
 
   if (edit) return <DefEditor groupId={groupId} nodeId={nodeId} lib={lib} target={edit} onClose={() => setEdit(null)} onSaved={l => { setLib(l); setEdit(null); }} />;
 
-  const builtins = (lib?.agents ?? []).filter(a => a.scope === 'builtin');
+  // On a remote Hub in desktop mode, personal role writes/imports must go to
+  // this computer's paired online node — never silently fall back to remote Hub disk.
+  const remoteUnpaired = isRemoteDesktop && !nodeId;
+  const remoteWriteBlocked = remoteUnpaired || (isRemoteDesktop && !!lib?.nodeOffline);
+  const writableLocations = remoteWriteBlocked ? [] : (lib?.locations ?? []);
+  const effectiveLib = lib && remoteWriteBlocked ? { ...lib, locations: [] } : lib;
+
+  const builtins = (effectiveLib?.agents ?? []).filter(a => a.scope === 'builtin');
   const builtinIds = new Set(builtins.map(b => b.id));
-  const personalLoc = (lib?.locations ?? []).find(l => l.scope === 'personal') ?? null;
-  const globalLoc = (lib?.locations ?? []).find(l => l.scope === 'global') ?? null;
-  const personalById = new Map((lib?.agents ?? []).filter(a => a.scope === 'personal').map(a => [a.id, a]));
-  const globalById = new Map((lib?.agents ?? []).filter(a => a.scope === 'global').map(a => [a.id, a]));
+  const personalLoc = writableLocations.find(l => l.scope === 'personal') ?? null;
+  const globalLoc = writableLocations.find(l => l.scope === 'global') ?? null;
+  const personalById = new Map((effectiveLib?.agents ?? []).filter(a => a.scope === 'personal').map(a => [a.id, a]));
+  const globalById = new Map((effectiveLib?.agents ?? []).filter(a => a.scope === 'global').map(a => [a.id, a]));
   // Local Hub owner's ~/.agentchat (`global`) is the same directory used when
   // this computer connects to another Hub as a node, so saving built-in edits
   // there keeps customizations unified across local & remote-node modes.
-  const builtinSaveLoc = !nodeId && me?.role === 'owner' ? (globalLoc ?? personalLoc) : personalLoc;
+  const builtinSaveLoc = remoteWriteBlocked ? null : (!nodeId && me?.role === 'owner' ? (globalLoc ?? personalLoc) : personalLoc);
   const overrideForBuiltin = (id: string): AgentDefInfo | undefined =>
-    personalById.get(id) ?? (!nodeId ? globalById.get(id) : undefined);
+    remoteWriteBlocked ? undefined : (personalById.get(id) ?? (!nodeId ? globalById.get(id) : undefined));
 
   // Hide overrides of built-in roles from the personal / local-global sections
   // because they are merged directly into the Built-in section with "恢复默认".
-  const groups = (lib?.locations ?? []).map(l => ({
+  const groups = writableLocations.map(l => ({
     loc: l,
-    defs: (lib?.agents ?? []).filter(a =>
+    defs: (effectiveLib?.agents ?? []).filter(a =>
       a.scope === l.scope
       && (l.scope !== 'project' || a.dir === l.dir)
       && !(l.scope === 'personal' && builtinIds.has(a.id))
@@ -224,10 +248,10 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
             <button className="btn ghost sm" title="删除个人自定义副本，恢复出厂默认"
               onClick={() => remove(builtinOverride, `恢复「${d.name}」为出厂默认？你在本机保存的自定义修改会被删除。`)}>恢复默认</button>
           )}
-          {(lib?.locations.length ?? 0) > (loc ? 1 : 0) && (
-            <select className="btn ghost sm" value="" onChange={e => { const l = lib!.locations[Number(e.target.value)]; if (l) void copy(shown, l); }}>
+          {writableLocations.length > (loc ? 1 : 0) && (
+            <select className="btn ghost sm" value="" onChange={e => { const l = writableLocations[Number(e.target.value)]; if (l) void copy(shown, l); }}>
               <option value="">复制到…</option>
-              {lib!.locations.map((l, i) => (loc && locKey(l) === locKey(loc) ? null : <option key={locKey(l)} value={i}>{locLabel(l)}</option>))}
+              {writableLocations.map((l, i) => (loc && locKey(l) === locKey(loc) ? null : <option key={locKey(l)} value={i}>{locLabel(l)}</option>))}
             </select>
           )}
           <a className="btn ghost sm" href={`/api/defs/export?${qs({ groupId, nodeId, scope: exportScope, ids: shown.id })}`} download>导出</a>
@@ -240,10 +264,10 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
   return (
     <Modal title="AI 成员库" sub="每个 AI 成员是一个 Markdown 定义文件：头像、说明、能力档位/模型、指令和技能。修改只保存在你自己的节点或目录，不影响他人。" onClose={onClose} wide>
       <div className="lib-bar">
-        <button className="btn primary sm" disabled={!lib?.locations.length} onClick={() => setPanel(panel === 'new' ? null : 'new')}>＋ 新建</button>
-        <button className="btn ghost sm" disabled={!lib?.locations.length} onClick={() => setPanel(panel === 'import' ? null : 'import')}>导入</button>
-        {me?.role === 'owner' && !nodeId && (
-          <button className="btn ghost sm" onClick={() => setPanel(panel === 'claude' ? null : 'claude')}>从 Claude Code 导入</button>
+        <button className="btn primary sm" disabled={!writableLocations.length} onClick={() => setPanel(panel === 'new' ? null : 'new')}>＋ 新建</button>
+        <button className="btn ghost sm" disabled={!writableLocations.length} onClick={() => setPanel(panel === 'import' ? null : 'import')}>导入</button>
+        {(!!desktop?.local || (me?.role === 'owner' && !nodeId)) && (
+          <button className="btn ghost sm" disabled={!writableLocations.length} onClick={() => setPanel(panel === 'claude' ? null : 'claude')}>从 Claude Code 导入</button>
         )}
         <a className="btn ghost sm" href={`/api/defs/export?${qs({ groupId, nodeId })}`} download>导出全部</a>
         {showNodePicker && (
@@ -253,14 +277,19 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
           </select>
         )}
       </div>
+      {remoteUnpaired && (
+        <div className="warn-box">
+          当前连接到远程服务器且尚未配对这台电脑。请先在「我的电脑」连上本机节点，再新建、编辑或导入个人角色（你的角色文件只存在自己电脑上，不会上传到远程服务器）。
+        </div>
+      )}
       {lib?.nodeOffline && (
         <div className="warn-box">
           你的电脑「{lib.nodeOffline.nodeName}」当前不在线。连上桌面客户端后即可查看和编辑存在你本机硬盘的角色，当前仅展示内置默认角色。
         </div>
       )}
-      {panel === 'new' && lib && <NewPanel lib={lib} onPick={t => { setPanel(null); setEdit(t); }} />}
-      {panel === 'import' && lib && <ImportPanel lib={lib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
-      {panel === 'claude' && lib && <ClaudePanel lib={lib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
+      {panel === 'new' && effectiveLib && writableLocations.length > 0 && <NewPanel lib={effectiveLib} onPick={t => { setPanel(null); setEdit(t); }} />}
+      {panel === 'import' && effectiveLib && writableLocations.length > 0 && <ImportPanel lib={effectiveLib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
+      {panel === 'claude' && effectiveLib && writableLocations.length > 0 && <ClaudePanel lib={effectiveLib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
       {error && <div className="error">{error}</div>}
       {!lib ? <div className="muted small">读取中…</div> : groups.map(({ loc, defs }) => (
         <section key={locKey(loc)} className="lib-sec">
@@ -353,16 +382,24 @@ function ImportPanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: stri
 
 function ClaudePanel({ lib, groupId, onDone }: { lib: DefLibrary; groupId?: string; onDone: (l: DefLibrary) => void }) {
   const [list, setList] = useState<{ source: string; id: string; content: string; notes: string[]; def: AgentDefInfo }[] | null>(null);
+  const [scanErr, setScanErr] = useState('');
   const [sel, setSel] = useState<string[]>([]);
   const [loc, setLoc] = useState(Math.max(0, lib.locations.findIndex(l => l.scope === 'personal')));
-  useEffect(() => { api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?${qs({ groupId })}`).then(r => setList(r.candidates)).catch(() => setList([])); }, [groupId]);
+  useEffect(() => {
+    setScanErr('');
+    const req = desktop?.local
+      ? desktop.local.claudeSubagents()
+      : api<{ candidates: NonNullable<typeof list> }>('GET', `/api/defs/claude?${qs({ groupId })}`);
+    req.then(r => setList(r.candidates)).catch(e => { setScanErr((e as Error).message); setList([]); });
+  }, [groupId]);
   const go = useSubmit(async () => {
     const files = (list ?? []).filter(c => sel.includes(c.source)).map(c => ({ name: `${c.id}.md`, data: btoa(unescape(encodeURIComponent(c.content))) }));
     onDone((await api<{ library: DefLibrary }>('POST', '/api/defs/import', { to: whereOf(lib.locations[loc]!), groupId, files })).library);
   });
   return (
     <div className="lib-panel">
-      {!list ? <div className="muted small">查找本机的 Claude Code subagent（~/.claude/agents 和各工作目录的 .claude/agents）…</div>
+      {scanErr ? <div className="error">{scanErr}</div>
+        : !list ? <div className="muted small">查找本机的 Claude Code subagent（~/.claude/agents 和各工作目录的 .claude/agents）…</div>
         : !list.length ? <div className="muted small">没有找到 Claude Code subagent 文件。</div> : (
           <>
             {list.map(c => (

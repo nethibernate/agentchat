@@ -25,12 +25,22 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
 
   app.get('/api/nodes', async req => ({ nodes: store.listNodes(requireUser(req).id) }));
 
-  // What one of my computers can run, asked of it. Detected there and not kept
-  // here: the models belong to the computer that runs them.
+  // What one of my computers can run. Returns Hub's live pushed cache right away
+  // when available (avoiding an 8s wait on every `nodes.changed` refresh), and
+  // queries the node directly when empty or `?refresh=1`.
   app.get('/api/nodes/:id/models', async req => {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    return modelsOnNode(nodes, store, user.id, id);
+    const q = z.object({ refresh: z.string().optional() }).parse(req.query);
+    const refresh = q.refresh === '1' || q.refresh === 'true';
+    store.getNode(user.id, id);
+    if (!refresh) {
+      const cached = nodes.models(id);
+      if (cached && (cached.checkedAt || cached.runtimes.some(r => r.available))) return cached;
+    }
+    const cat = await modelsOnNode(nodes, store, user.id, id, refresh);
+    nodes.setModels(id, cat);
+    return nodes.models(id) ?? cat;
   });
 
   // A code for one computer, valid 10 minutes, shown once.
@@ -119,14 +129,14 @@ export function registerNodeRoutes(app: FastifyInstance, ctx: {
 
 // The models one of this person's computers can run. Asked of the computer
 // itself each time (like its folders); the Hub keeps no copy.
-export async function modelsOnNode(nodes: NodeRegistry, store: Store, userId: string, nodeId: string): Promise<Catalog> {
+export async function modelsOnNode(nodes: NodeRegistry, store: Store, userId: string, nodeId: string, refresh = false): Promise<Catalog> {
   const node = store.getNode(userId, nodeId);
   const c = nodes.get(nodeId);
   if (!c) throw new HttpError(409, `「${node.name}」现在不在线。在那台电脑上启动 AgentChat 后再试`);
   try {
     return await new Promise<Catalog>((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('20 秒内没有回答')), 20_000);
-      c.peer.request<Catalog>('models.list').then(
+      c.peer.request<Catalog>('models.list', refresh ? { refresh: true } : {}).then(
         v => { clearTimeout(t); resolve(v); },
         e => { clearTimeout(t); reject(e); },
       );

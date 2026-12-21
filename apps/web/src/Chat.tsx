@@ -107,7 +107,7 @@ function MoveFolderModal({ g, onClose }: { g: Group; onClose: () => void }) {
     onClose();
   });
   return (
-    <Modal title="移动到分组" onClose={onClose} sub={`给「${g.name}」选择左侧分组（仅用于整理群聊，不影响 AI 绑定的目录）。`}>
+    <Modal title="移动到分组" onClose={onClose} sub={`给「${g.name}」选择你的左侧分组（仅对你自己生效，不影响群里其他人，也不影响 AI 绑定的目录）。`}>
       <div className="field">
         <label>所属分组</label>
         <select value={folderId} onChange={e => setFolderId(e.target.value)}>

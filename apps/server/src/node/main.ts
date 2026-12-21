@@ -2,8 +2,11 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { PermissionTier } from '@agentchat/shared';
+import { ModelCatalog } from '../agents/catalog.ts';
+import { createLocalOps } from '../agents/local-ops.ts';
+import { FileModelPrefs, nodeHomeDir } from '../agents/node-config.ts';
 import { TIER_ORDER } from '../agents/permissions.ts';
-import { connectNode } from './connect.ts';
+import { connectNode, localMcp, nodeAdapters } from './connect.ts';
 
 // agentchat-node: this computer runs its owner's AIs for a Hub.
 //
@@ -81,7 +84,109 @@ function status() {
   console.log(`Hub：${c.hub}\n名字：${c.name}\n本机权限上限：${c.ceiling ?? 'full（默认）'}\n允许的目录：${c.allowedDirs.length ? `\n  ${c.allowedDirs.join('\n  ')}` : '（没有）'}`);
 }
 
-const parent = (process as unknown as { parentPort?: { postMessage(m: unknown): void } }).parentPort;
+type ParentPort = {
+  postMessage(m: unknown): void;
+  on(event: 'message', cb: (e: { data: unknown }) => void): void;
+};
+const parent = (process as unknown as { parentPort?: ParentPort }).parentPort;
+
+function loadAt(file: string): NodeConfig | null {
+  if (!existsSync(file)) return null;
+  try { return JSON.parse(readFileSync(file, 'utf8')) as NodeConfig; } catch { return null; }
+}
+
+// Electron desktop daemon mode: ONE shared ModelCatalog, ONE local preferences
+// store (~/.agentchat), direct local tool/model/subagent IPC (zero Hub round-trip),
+// and multiplexed WebSocket node links to 0..N remote Hubs.
+async function runDaemon() {
+  const defsDir = nodeHomeDir();
+  const prefs = new FileModelPrefs(defsDir);
+  const catalog = new ModelCatalog({
+    detect: true,
+    apiConfigFiles: [join(defsDir, 'api-models.json')],
+    overrides: () => prefs.getTagOverrides(),
+  });
+  catalog.onChange(() => parent?.postMessage({ type: 'local.modelsChanged' }));
+  const mcp = await localMcp();
+  const links = new Map<string, { homeDir: string; stop(): void }>();
+  const hubSeq = new Map<string, number>();
+  const sharedAdapters = nodeAdapters(defsDir, catalog);
+  const localOps = createLocalOps({
+    catalog,
+    adapters: sharedAdapters,
+    prefs,
+    dataDir: defsDir,
+    // Scope project `.claude/agents` scans strictly to the calling Hub's allowedDirs
+    // so one Hub can never see another Hub's project folders.
+    extraClaudeDirs: origin => {
+      if (!origin) return [];
+      const link = links.get(origin);
+      return link ? (loadAt(join(link.homeDir, 'node.json'))?.allowedDirs ?? []) : [];
+    },
+  });
+
+  const stopHub = (origin: string) => {
+    hubSeq.set(origin, (hubSeq.get(origin) ?? 0) + 1);
+    links.get(origin)?.stop();
+    links.delete(origin);
+  };
+
+  const startHub = async (origin: string, homeDir: string) => {
+    const seq = (hubSeq.get(origin) ?? 0) + 1;
+    hubSeq.set(origin, seq);
+    links.get(origin)?.stop();
+    links.delete(origin);
+    const cfgFile = join(homeDir, 'node.json');
+    const first = loadAt(cfgFile);
+    if (!first) return;
+    const handle = await connectNode({
+      hub: first.hub,
+      token: first.token,
+      dataDir: homeDir,
+      defsDir,
+      catalog,
+      prefs,
+      mcp,
+      allowedDirs: () => loadAt(cfgFile)?.allowedDirs ?? [],
+      ceiling: () => loadAt(cfgFile)?.ceiling ?? 'full',
+      onState: s => {
+        if (hubSeq.get(origin) !== seq) return;
+        parent?.postMessage({ type: 'node', origin, state: s });
+        if (s.state === 'refused') {
+          links.get(origin)?.stop();
+          links.delete(origin);
+        }
+      },
+    });
+    if (hubSeq.get(origin) !== seq) {
+      handle.stop();
+      return;
+    }
+    links.set(origin, { homeDir, stop: handle.stop });
+  };
+
+  parent?.on('message', async ({ data }) => {
+    const m = data as { type?: string; id?: string; origin?: string; homeDir?: string; op?: string; payload?: Record<string, unknown> } | null;
+    if (!m || typeof m !== 'object') return;
+    if (m.type === 'hub.start' && m.origin && m.homeDir) {
+      await startHub(m.origin, m.homeDir).catch(err => {
+        parent.postMessage({ type: 'node', origin: m.origin, state: { state: 'offline', error: String((err as Error).message) } });
+      });
+    } else if (m.type === 'hub.stop' && m.origin) {
+      stopHub(m.origin);
+    } else if (m.type === 'local' && m.id && m.op) {
+      try {
+        const result = await localOps.dispatch(m.op, m.payload ?? {});
+        parent.postMessage({ type: 'local.res', id: m.id, ok: true, result });
+      } catch (e) {
+        parent.postMessage({ type: 'local.res', id: m.id, ok: false, error: String((e as Error)?.message ?? e) });
+      }
+    }
+  });
+  parent?.postMessage({ type: 'daemon.ready' });
+  // Keep alive while Electron owns this utilityProcess.
+  setInterval(() => {}, 60_000);
+}
 
 async function run() {
   const first = need();
@@ -107,5 +212,6 @@ else if (cmd === 'allow') allow(args[0], true);
 else if (cmd === 'disallow') allow(args[0], false);
 else if (cmd === 'ceiling') setCeiling(args[0]);
 else if (cmd === 'status') status();
+else if (cmd === 'daemon') await runDaemon();
 else if (!cmd || cmd === 'run') await run();
-else fail(`不认识的命令：${cmd}。可用：pair、allow、disallow、ceiling、status、run`);
+else fail(`不认识的命令：${cmd}。可用：pair、allow、disallow、ceiling、status、run、daemon`);

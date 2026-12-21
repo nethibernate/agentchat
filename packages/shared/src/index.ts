@@ -745,6 +745,25 @@ export interface EnvStatus {
   tools: ToolCheck[];
 }
 
+export interface ListenModelState {
+  value: string;
+  effective: string | null;
+  options: { id: string; client: string; tags?: ModelTags }[];
+}
+
+export interface LocalModelsResult {
+  catalog: Catalog;
+  listen: ListenModelState;
+}
+
+export interface ClaudeSubagentCandidate {
+  source: string;
+  id: string;
+  content: string;
+  notes: string[];
+  def: AgentDefInfo;
+}
+
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 // Capability fallback order when matching a role's tier against available models.

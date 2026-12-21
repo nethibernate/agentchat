@@ -588,19 +588,20 @@ test('remote owner spawned helpers inherit ceiling and shareDiff=false; Hub-loca
     assert.equal(createRes?.ok, false, 'Hub-local non-owner def owner cannot create_member');
     assert.equal(inviteRes?.ok, false, 'Hub-local non-owner def owner cannot invite_member');
 
-    // 3. Only Hub owner can assign folders; moving a shared group broadcasts folder.upserted to members.
-    const folder = (await h.owner.req('POST', '/api/folders', { name: '共享分组' })).data.folder;
-    assert.equal((await bob.client.req('POST', '/api/groups', { name: 'bob-folder', folderId: folder.id })).status, 403);
-    assert.equal((await carol.client.req('PATCH', `/api/groups/${g2.id}`, { folderId: folder.id })).status, 403);
-    const bobSock = await bob.client.socket();
-    try {
-      const moved = await h.owner.req('PATCH', `/api/groups/${g.id}`, { folderId: folder.id });
-      assert.equal(moved.status, 200);
-      const ev = await bobSock.waitFor(e => e.type === 'folder.upserted' && e.folder.id === folder.id);
-      assert.equal(ev.folder.name, '共享分组');
-    } finally {
-      bobSock.ws.close();
-    }
+    // 3. Folders are independent per user: members cannot reference another user's folder,
+    //    and moving a shared group into owner's folder does not affect other members' sidebars.
+    const folder = (await h.owner.req('POST', '/api/folders', { name: '创建者分组' })).data.folder;
+    assert.equal((await bob.client.req('POST', '/api/groups', { name: 'bob-folder', folderId: folder.id })).status, 404);
+    assert.equal((await carol.client.req('PATCH', `/api/groups/${g2.id}`, { folderId: folder.id })).status, 404);
+    const moved = await h.owner.req('PATCH', `/api/groups/${g.id}`, { folderId: folder.id });
+    assert.equal(moved.status, 200);
+    assert.equal(moved.data.group.folderId, folder.id);
+    assert.equal((await bob.client.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id).folderId, null);
+    const bobOwn = (await bob.client.req('POST', '/api/folders', { name: 'Bob个人分组' })).data.folder;
+    const bobMoved = await bob.client.req('PATCH', `/api/groups/${g.id}`, { folderId: bobOwn.id });
+    assert.equal(bobMoved.status, 200);
+    assert.equal(bobMoved.data.group.folderId, bobOwn.id);
+    assert.equal((await h.owner.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id).folderId, folder.id);
   } finally {
     ws.close();
   }

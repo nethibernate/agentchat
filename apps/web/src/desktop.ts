@@ -1,5 +1,6 @@
 // What the desktop app (apps/desktop) adds to the page through its preload
 // script. In a plain browser `desktop` is undefined and the page works as before.
+import type { ClaudeSubagentCandidate, EnvStatus, ListenModelState, LocalModelsResult } from '@agentchat/shared';
 
 export interface DesktopNodeStatus {
   paired: boolean;
@@ -44,6 +45,15 @@ export interface DesktopBridge {
     pair(code: string, userId?: string): Promise<DesktopNodeStatus>;
     unpair(): Promise<DesktopNodeStatus>;
     disallow(dir: string): Promise<DesktopNodeStatus>;
+  };
+  // Direct local-machine capabilities (never routed through a remote Hub).
+  local?: {
+    checkEnv(refresh?: boolean, immediate?: boolean): Promise<EnvStatus>;
+    models(refresh?: boolean, immediate?: boolean): Promise<LocalModelsResult>;
+    setModelTags(id: string, body: Record<string, unknown>): Promise<LocalModelsResult>;
+    setListenModel(value: string): Promise<ListenModelState>;
+    claudeSubagents(): Promise<{ candidates: ClaudeSubagentCandidate[] }>;
+    onModelsChanged?(cb: () => void): () => void;
   };
 }
 

@@ -12,6 +12,7 @@ import type { GroupToolServer } from '../agents/mcp-http.ts';
 import { clampTier } from '../agents/permissions.ts';
 import type { SavedWorktree, WorktreeRecords, WorktreeSave } from '../agents/workspace.ts';
 import { insideAny } from '../agents/commands.ts';
+import type { Triage, TriageInput } from '../agents/triage.ts';
 import { checkDir } from '../store.ts';
 import { NODE_PROTOCOL, Peer } from './peer.ts';
 import type { ToolSpec } from './remote-host.ts';
@@ -35,7 +36,8 @@ export interface NodeOptions {
   // access is always denied regardless of tier.
   ceiling?: () => PermissionTier;
   mcp?: GroupToolServer;       // group tools for ACP agents, served on this computer
-  catalog?: ModelCatalog;      // tests pass one with fake detection
+  catalog?: ModelCatalog;      // tests pass one with fake detection; daemon shares one across Hubs
+  triage?: () => Triage | null; // runs listening-in triage locally when this node hosts a group's owner
 }
 
 // Worktree records for the members this node runs: a copy sent with each
@@ -94,20 +96,53 @@ const diffQuerySchema = z.object({
   path: z.string().min(1).max(4096),
   maxChars: z.number().int().min(1).max(1_000_000),
 });
+const triageInputSchema = z.object({
+  groupName: z.string().max(200),
+  ownerName: z.string().max(100),
+  people: z.array(z.string().max(100)).max(100),
+  agents: z.array(z.object({ name: z.string().max(100), about: z.string().max(300) })).max(50),
+  tasks: z.array(z.string().max(300)).max(100),
+  earlier: z.array(z.object({ sender: z.string().max(100), ai: z.boolean(), body: z.string().max(2000) })).max(30),
+  fresh: z.array(z.object({ sender: z.string().max(100), body: z.string().max(4000) })).min(1).max(100),
+});
 
 export class NodeAgent {
   private host: LocalHost;
   private records: NodeRecords;
   private turns = new Map<string, Live>();
   private compacts = new Map<string, AbortController>();
+  private triages = new Map<string, AbortController>();
   private peer: Peer | null = null;
   private models: ModelCatalog | null = null;
+  private unsubCatalog: (() => void) | null = null;
   private defsDir: string;
 
   constructor(private opts: NodeOptions) {
     this.defsDir = resolve(opts.defsDir ?? join(opts.dataDir, 'defs'));
     this.records = new NodeRecords(save => this.peer?.notify('worktree.save', { save }));
     this.host = new LocalHost(this.records, opts.adapters, opts.dataDir, { worktreeRoot: opts.worktreeRoot, mcp: opts.mcp, restrictOutside: true });
+    if (opts.catalog) this.bindCatalog(opts.catalog);
+  }
+
+  private bindCatalog(c: ModelCatalog): ModelCatalog {
+    if (this.models === c) return c;
+    this.unsubCatalog?.();
+    this.models = c;
+    this.unsubCatalog = c.onChange(snap => {
+      this.peer?.notify('models.updated', snap);
+    });
+    return c;
+  }
+
+  private ensureCatalog(): ModelCatalog {
+    return this.models ?? this.bindCatalog(
+      this.opts.catalog ?? new ModelCatalog({ detect: true, apiConfigFile: join(this.opts.dataDir, 'api-models.json') }),
+    );
+  }
+
+  dispose(): void {
+    this.unsubCatalog?.();
+    this.unsubCatalog = null;
   }
 
   kinds(): string[] {
@@ -129,12 +164,23 @@ export class NodeAgent {
         if (!l.running) releaseOnce(l);
       }
       for (const a of this.compacts.values()) a.abort();
+      for (const a of this.triages.values()) a.abort();
       this.turns.clear();
       this.compacts.clear();
+      this.triages.clear();
       if (this.peer === peer) this.peer = null;
     });
     this.serve(peer);
-    return peer.request('hello', { protocol: NODE_PROTOCOL, kinds: this.kinds(), compactKinds: this.compactKinds(), name });
+    const hello = await peer.request<{ nodeId: string; name: string; user: string }>('hello', { protocol: NODE_PROTOCOL, kinds: this.kinds(), compactKinds: this.compactKinds(), name });
+    if (this.models) {
+      const snap = this.models.snapshot();
+      // Only push immediately when real detection has finished or a runtime is already available;
+      // pushing pre-probe placeholder snapshots would short-circuit Hub's ensureModels().
+      if (snap.checkedAt || snap.runtimes.some(r => r.available)) {
+        peer.notify('models.updated', snap);
+      }
+    }
+    return hello;
   }
 
   // A folder must be one the owner allowed on this computer (or inside one).
@@ -289,14 +335,37 @@ export class NodeAgent {
     peer
       // The models this computer can run. Detected here, asked by the Hub only
       // when someone picks a model for a role — the Hub does not keep the list.
-      .handle('models.list', async () => {
-        const c = (this.models ??= this.opts.catalog ?? new ModelCatalog({ detect: true, apiConfigFile: join(this.opts.dataDir, 'api-models.json') }));
-        // Detection can take a while; answer with what is known after 8 s rather than hang.
+      // Slow runtimes (e.g. Antigravity) also push live updates via `models.updated`.
+      .handle('models.list', async (p?: { refresh?: unknown }) => {
+        const c = this.ensureCatalog();
+        const refresh = !!p?.refresh;
+        // Detection can take a while; answer with what is known rather than hang,
+        // and let `models.updated` push the rest as slower probes complete.
         await new Promise<void>(resolve => {
-          const t = setTimeout(resolve, 8000);
-          void c.refreshIfStale().finally(() => { clearTimeout(t); resolve(); });
+          const t = setTimeout(resolve, refresh ? 15_000 : 8_000);
+          t.unref?.();
+          const job = refresh ? c.refresh().catch(() => {}) : c.refreshIfStale();
+          void job.finally(() => { clearTimeout(t); resolve(); });
         });
         return c.snapshot();
+      })
+      // Listening triage for a group whose owner AI runs on this node: runs with
+      // this computer's own triage model preference and CLI/API login.
+      .handle('triage.run', async (p: { triageId?: unknown; input?: unknown }) => {
+        const triageId = typeof p?.triageId === 'string' && p.triageId.length <= 128 ? p.triageId : '';
+        const input = triageInputSchema.parse(p?.input) as TriageInput;
+        const fn = this.opts.triage?.() ?? null;
+        if (!fn) return { join: true, reason: '', costUsd: 0 };
+        const abort = new AbortController();
+        if (triageId) this.triages.set(triageId, abort);
+        try {
+          return await fn(input, abort.signal);
+        } finally {
+          if (triageId && this.triages.get(triageId) === abort) this.triages.delete(triageId);
+        }
+      })
+      .handle('triage.abort', (p: { triageId?: unknown }) => {
+        if (typeof p?.triageId === 'string') this.triages.get(p.triageId)?.abort();
       })
       // The folders of a new "my AI" are checked where they are: on this computer.
       .handle('dirs.check', (p: { paths: string[] }) => (p.paths ?? []).map(x => {

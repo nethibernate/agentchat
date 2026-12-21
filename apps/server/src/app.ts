@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
 import { safeBranch, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -16,8 +16,9 @@ import { Hub } from './hub.ts';
 import type { AgentAdapter } from './agents/adapter.ts';
 import { ClaudeCodeAdapter } from './agents/claude-code.ts';
 import { AgentRunner } from './agents/runner.ts';
-import { ModelCatalog, runtimeKind } from './agents/catalog.ts';
-import { checkLocalEnv } from './agents/env-check.ts';
+import { ModelCatalog } from './agents/catalog.ts';
+import { createLocalOps, tagEditSchema } from './agents/local-ops.ts';
+import { applyTagEdit, buildLocalTriage, FileModelPrefs, listenModelStateOf, nodeHomeDir, triageModelsFor, type ModelPrefsStore } from './agents/node-config.ts';
 import { CodexAdapter } from './agents/codex.ts';
 import { AcpAdapter, ACP_AGENTS } from './agents/acp.ts';
 import { ApiAdapter } from './agents/api.ts';
@@ -25,8 +26,8 @@ import { GroupToolServer } from './agents/mcp-http.ts';
 import { LanShare } from './share.ts';
 import { Throttle } from './throttle.ts';
 import { catalogLookup, composeDef, DefinitionLibrary, ID_RULE, type LibraryOpts, type ModelLookup } from './agents/library.ts';
-import { pickAutoTriageModel, type TagOverrides } from './agents/model-meta.ts';
-import { adapterTriage, apiTriage, claudeTriage, type Triage } from './agents/triage.ts';
+import type { TagOverrides } from './agents/model-meta.ts';
+import type { Triage } from './agents/triage.ts';
 import { registerAuthRoutes } from './auth-routes.ts';
 import { registerDefRoutes } from './defs-routes.ts';
 import { registerDocRoutes } from './doc-routes.ts';
@@ -89,13 +90,30 @@ export async function buildApp(opts: AppOptions) {
   store.recoverAfterRestart();
   const hub = new Hub(db, store);
   const dataDir = opts.dataDir ?? (opts.dbFile === ':memory:' ? tmpdir() : dirname(resolve(opts.dbFile)));
-  // Your edits to model tags, kept as one JSON setting.
-  const tagOverrides = (): TagOverrides => {
-    try { return JSON.parse(auth.getSetting('model_tags') ?? '{}') as TagOverrides; } catch { return {}; }
-  };
+  // Per-machine local preferences (~/.agentchat/model-tags.json & listen-model.json)
+  // shared across local Hub and remote-Hub node daemon. Isolated in SQLite for
+  // `:memory:` tests unless an explicit globalDefsDir is provided.
+  const useFilePrefs = opts.dbFile !== ':memory:' || !!opts.globalDefsDir;
+  const prefsDir = opts.globalDefsDir ?? nodeHomeDir();
+  const prefs: ModelPrefsStore = useFilePrefs
+    ? new FileModelPrefs(prefsDir, {
+        getTags: () => auth.getSetting('model_tags'),
+        getListen: () => auth.getSetting('listen_model'),
+      })
+    : {
+        getTagOverrides: () => { try { return JSON.parse(auth.getSetting('model_tags') ?? '{}') as TagOverrides; } catch { return {}; } },
+        setTagOverrides: next => auth.setSetting('model_tags', JSON.stringify(next)),
+        getListenModel: () => auth.getSetting('listen_model') ?? '',
+        setListenModel: value => auth.setSetting('listen_model', value),
+      };
+  const apiConfigFiles = useFilePrefs
+    ? [join(prefsDir, 'api-models.json'), join(dataDir, 'api-models.json')]
+    : [join(dataDir, 'api-models.json')];
   const catalog = new ModelCatalog({
-    detect: opts.detectRuntimes ?? !opts.adapters, apiConfigFile: join(dataDir, 'api-models.json'), extra: opts.extraModels,
-    overrides: tagOverrides,
+    detect: opts.detectRuntimes ?? !opts.adapters,
+    apiConfigFiles,
+    extra: opts.extraModels,
+    overrides: () => prefs.getTagOverrides(),
   });
   const mcp = new GroupToolServer();
   const adapters = opts.adapters ?? {
@@ -111,40 +129,33 @@ export async function buildApp(opts: AppOptions) {
     all: () => catalog.snapshot().models,
     available: m => catalog.snapshot().runtimes.find(r => r.runtime === m.runtime)?.available ?? true,
   };
-  // Listening triage: any available model across every runtime (Claude Code,
-  // Codex, Kiro, Antigravity, API). listen_model: '' = auto, 'none' = owner decides itself.
-  const triageModels = () => catalog.snapshot().models.filter(m => !!adapters[runtimeKind(m.runtime)] && models.available(m));
-  const listenModel = (): AgentModel | null => {
-    const value = auth.getSetting('listen_model') ?? '';
-    if (value === 'none') return null;
-    const options = triageModels();
-    return options.find(m => m.id === value) ?? pickAutoTriageModel(options);
-  };
-  const listenModelState = () => ({
-    value: auth.getSetting('listen_model') ?? '',
-    effective: listenModel()?.id ?? null,
-    options: triageModels().map(m => ({ id: m.id, client: m.client, tags: m.tags })),
+  const listenModelState = () => listenModelStateOf(catalog, adapters, prefs.getListenModel());
+  const localOps = createLocalOps({
+    catalog,
+    adapters,
+    prefs,
+    dataDir,
+    probe: opts.detectRuntimes ?? !opts.adapters,
+    extraClaudeDirs: () => [...new Set(store.allGroupIds().flatMap(gid => groupProjectDirs(gid)))].slice(0, 50),
   });
-  const triage = (): Triage | null => {
-    // Tests with fake runtimes never reach a real model.
-    if (opts.triage !== undefined || opts.adapters) return opts.triage ?? null;
-    const m = listenModel();
-    if (!m) return null;
-    const kind = runtimeKind(m.runtime);
-    if (kind === 'claude-code') return claudeTriage(m);
-    if (kind === 'api') {
-      const cfg = catalog.apiConfig(m.runtime);
-      return cfg ? apiTriage(cfg, m) : null;
-    }
-    const adapter = adapters[kind];
-    return adapter ? adapterTriage(adapter, m) : null;
-  };
   const protectedPaths = [
     ...(opts.dbFile === ':memory:' ? [] : ['', '-wal', '-shm', '-journal'].map(s => resolve(opts.dbFile) + s)),
     join(dataDir, 'api-sessions'),
   ];
   // AIs run on this computer, or on their owner's (a paired node).
   const nodes = new NodeRegistry(store);
+  // Listening triage runs on whichever node hosts the group's owner AI:
+  //   - owner on a remote node → forwarded via `triage.run` RPC (uses that node's model & login)
+  //   - owner on this Hub     → runs locally with this machine's listen-model preference
+  const triage = (owner: Member): Triage | null => {
+    const ownerNodeId = store.nodeOfMember(owner.id);
+    if (ownerNodeId) {
+      if (opts.triage !== undefined) return opts.triage;
+      return (input, signal) => nodes.runTriage(ownerNodeId, input, signal);
+    }
+    if (opts.triage !== undefined || opts.adapters) return opts.triage ?? null;
+    return buildLocalTriage(catalog, adapters, prefs.getListenModel());
+  };
   const localHost = new LocalHost(store, adapters, dataDir, {
     mcp, worktreeRoot: opts.worktreeRoot ?? join(homedir(), '.agentchat', 'wt'), protectedPaths,
   });
@@ -158,6 +169,10 @@ export async function buildApp(opts: AppOptions) {
   // A computer came online or went offline: groups with its AIs show it.
   nodes.onChange = nodeId => {
     for (const gid of store.groupsOfNode(nodeId)) hub.groupChanged(gid, []);
+    const n = store.nodeById(nodeId);
+    if (n) hub.send(n.userId, { type: 'nodes.changed' });
+  };
+  nodes.onModelsChange = nodeId => {
     const n = store.nodeById(nodeId);
     if (n) hub.send(n.userId, { type: 'nodes.changed' });
   };
@@ -256,12 +271,6 @@ export async function buildApp(opts: AppOptions) {
     if (!isGroupAdmin(groupId, user)) throw new HttpError(403, '只有群创建者或管理员可以执行此操作');
     return m;
   };
-  const visibleFolders = (user: User) => {
-    const all = store.listFolders();
-    if (user.role === 'owner') return all;
-    const ids = new Set(store.listGroups(user.id).map(g => g.folderId).filter((id): id is string => !!id));
-    return all.filter(f => ids.has(f.id));
-  };
   // Local (non-remote-node) directories currently bound to any AI in a group.
   const groupProjectDirs = (groupId: string): string[] => {
     const out: string[] = [];
@@ -318,36 +327,31 @@ export async function buildApp(opts: AppOptions) {
   // ---- themes ----
   registerThemeRoutes(app, { auth, themes, requireUser, requireOwner });
 
-  // ---- group folders (pure sidebar organization, no directories) ----
-  app.get('/api/folders', async req => ({ folders: visibleFolders(requireUser(req)) }));
+  // ---- per-user personal group folders (independent sidebar organization) ----
+  app.get('/api/folders', async req => ({ folders: store.listFolders(requireUser(req).id) }));
 
   app.post('/api/folders', async req => {
-    const user = requireOwner(req);
+    const user = requireUser(req);
     const { name: folderName } = z.object({ name: groupName }).parse(req.body);
-    const folder = store.createFolder(folderName);
+    const folder = store.createFolder(user.id, folderName);
     hub.send(user.id, { type: 'folder.upserted', folder });
     return { folder };
   });
 
   app.patch('/api/folders/:id', async req => {
-    requireOwner(req);
+    const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
     const patch = z.object({ name: groupName.optional(), sortOrder: z.number().int().min(0).max(10_000).optional() }).parse(req.body);
-    const folder = store.updateFolder(id, patch);
-    for (const u of auth.listUsers()) {
-      if (visibleFolders(u).some(f => f.id === id)) hub.send(u.id, { type: 'folder.upserted', folder });
-    }
+    const folder = store.updateFolder(user.id, id, patch);
+    hub.send(user.id, { type: 'folder.upserted', folder });
     return { folder };
   });
 
   app.delete('/api/folders/:id', async req => {
-    requireOwner(req);
+    const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    const affected = store.allGroupIds().filter(gid => store.getGroup(gid, '').folderId === id);
-    const viewers = auth.listUsers().filter(u => visibleFolders(u).some(f => f.id === id));
-    store.deleteFolder(id);
-    for (const u of viewers) hub.send(u.id, { type: 'folder.deleted', folderId: id });
-    for (const gid of affected) hub.groupChanged(gid, []);
+    store.deleteFolder(user.id, id);
+    hub.send(user.id, { type: 'folder.deleted', folderId: id });
     return { ok: true };
   });
 
@@ -601,8 +605,7 @@ export async function buildApp(opts: AppOptions) {
       requirement: z.string().max(DOC_LIMITS.body).default(''),
     }).parse(req.body);
     if (body.folderId) {
-      if (user.role !== 'owner') throw new HttpError(403, '只有创建者可以把群放到分组里');
-      store.getFolder(body.folderId);
+      store.getFolder(user.id, body.folderId);
     }
     if (body.permission === 'bypass' && user.role !== 'owner') {
       throw new HttpError(403, '只有创建者可以开启「全部放行」');
@@ -691,7 +694,7 @@ export async function buildApp(opts: AppOptions) {
       phase: z.number().int().min(0).max(COLLAB_PHASES.length).optional(),
     }).parse(req.body);
     const adminOnly = ['budgetUsd', 'turnBudgetUsd', 'permission', 'listen', 'collabFlow', 'featureBranch'] as const;
-    const hubOwnerOnly = ['ownerId', 'ownerInvite', 'ownerCreate', 'folderId'] as const;
+    const hubOwnerOnly = ['ownerId', 'ownerInvite', 'ownerCreate'] as const;
     if (hubOwnerOnly.some(k => body[k] !== undefined) && user.role !== 'owner') {
       throw new HttpError(403, '只有创建者可以修改此项群设置');
     }
@@ -708,15 +711,10 @@ export async function buildApp(opts: AppOptions) {
       throw new HttpError(400, `分支名不对：${body.featureBranch}`);
     }
     const msgs = [];
+    const sharedChanged = Object.keys(body).some(k => k !== 'folderId' && body[k as keyof typeof body] !== undefined);
     if (body.name !== undefined) msgs.push(store.renameGroup(id, body.name, actor));
     if (body.folderId !== undefined) {
-      store.setGroupFolder(id, body.folderId);
-      const folder = body.folderId ? store.getFolder(body.folderId) : null;
-      if (folder) {
-        for (const m of store.members(id)) {
-          if (m.kind === 'human' && m.userId) hub.send(m.userId, { type: 'folder.upserted', folder });
-        }
-      }
+      store.setGroupFolder(user.id, id, body.folderId);
     }
     if (body.collabFlow !== undefined && body.collabFlow !== store.getGroup(id, user.id).collabFlow) {
       msgs.push(store.setCollabFlow(id, body.collabFlow, actor));
@@ -737,7 +735,8 @@ export async function buildApp(opts: AppOptions) {
       hub.groupChanged(id, msgs.splice(0));
       runner.permissionChanged(id, body.permission, user.name);
     }
-    hub.groupChanged(id, msgs);
+    if (sharedChanged) hub.groupChanged(id, msgs);
+    else if (body.folderId !== undefined) hub.send(user.id, { type: 'group.upserted', group: store.getGroup(id, user.id) });
     return { group: store.getGroup(id, user.id) };
   });
 
@@ -795,9 +794,6 @@ export async function buildApp(opts: AppOptions) {
     const msgs = [...store.addHumans(id, users, actor), ...store.addAgents(id, picks, actor)];
     const memberIds = store.members(id).filter(m => !before.has(m.id) && m.kind === 'agent').map(m => m.id);
     const group = store.getGroup(id, user.id);
-    // New human members should see the folder this group sits in.
-    const folder = group.folderId ? store.getFolder(group.folderId) : null;
-    if (folder) for (const u of users) hub.send(u.id, { type: 'folder.upserted', folder });
     hub.groupChanged(id, msgs);
     return { group, memberIds };
   });
@@ -946,13 +942,13 @@ export async function buildApp(opts: AppOptions) {
     return catalog.snapshot();
   });
 
-  // Local machine tool & AI runtime diagnostics (creator only: exposes local paths and triggers probes).
+  // Local machine tool & AI runtime diagnostics (creator only via HTTP; desktop
+  // clients on any node inspect their own computer directly over Electron IPC).
   app.get('/api/env', async req => {
     requireOwner(req);
     const q = z.object({ refresh: z.string().optional() }).parse(req.query);
     const refresh = q.refresh === '1' || q.refresh === 'true';
-    const probe = opts.detectRuntimes ?? !opts.adapters;
-    return checkLocalEnv(catalog, dataDir, { refresh, probe });
+    return localOps.checkEnv(refresh);
   });
 
   // Change a model's tags, or whether the owner may create members on it (creator).
@@ -960,20 +956,9 @@ export async function buildApp(opts: AppOptions) {
     requireOwner(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
     if (!catalog.get(id)) throw new HttpError(404, '没有这个模型');
-    const body = z.object({
-      capability: z.enum(['top', 'strong', 'standard', 'light']).optional(),
-      cost: z.enum(['high', 'medium', 'low', 'very-low', 'subscription']).optional(),
-      speed: z.enum(['fast', 'medium', 'slow']).optional(),
-      context: z.string().max(20).optional(),
-      strengths: z.array(z.string().trim().min(1).max(20)).max(12).optional(),
-      note: z.string().max(200).optional(),
-      ownerUse: z.boolean().optional(),
-      reset: z.boolean().optional(),   // back to the defaults
-    }).parse(req.body);
-    const all = tagOverrides();
-    const { reset, ...edit } = body;
-    if (reset) delete all[id]; else all[id] = { ...all[id], ...edit };
-    auth.setSetting('model_tags', JSON.stringify(all));
+    const body = tagEditSchema.parse(req.body);
+    applyTagEdit(prefs, id, body);
+    catalog.notifyChanged();
     return catalog.snapshot();
   });
 
@@ -992,8 +977,8 @@ export async function buildApp(opts: AppOptions) {
   app.put('/api/listen-model', async req => {
     requireOwner(req);
     const { value } = z.object({ value: z.string().max(80) }).parse(req.body);
-    if (value && value !== 'none' && !triageModels().some(m => m.id === value)) throw new HttpError(400, '这个模型不能用来做旁听判断');
-    auth.setSetting('listen_model', value);
+    if (value && value !== 'none' && !triageModelsFor(catalog, adapters).some(m => m.id === value)) throw new HttpError(400, '这个模型不能用来做旁听判断');
+    prefs.setListenModel(value);
     return listenModelState();
   });
 
@@ -1198,5 +1183,5 @@ export async function buildApp(opts: AppOptions) {
     socket.on('close', () => auth.touch(user.id));
   });
 
-  return { app, db, runner, catalog, share, nodes, serverId };
+  return { app, db, runner, catalog, share, nodes, serverId, localOps };
 }

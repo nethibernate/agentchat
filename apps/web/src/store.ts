@@ -109,7 +109,7 @@ export const actions = {
     if (!me) {
       pendingOpenGroup = null;
       set({
-        me: null, myTheme: null, drafts: {}, folders: [], recentDirs: [], groups: [], users: [], nodes: [],
+        me: null, myTheme: null, drafts: {}, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {},
         messages: {}, hasMore: {}, loadingOlder: {}, notifications: [], unreadNotes: 0,
         activeFolder: ALL_FOLDERS, activeGroup: null, side: null, inbox: false, tabs: [],
       });
@@ -315,11 +315,16 @@ export const actions = {
     return nodes;
   },
 
+  setNodeCatalog(id: string, c: Catalog | null) {
+    set({ nodeCatalogs: { ...state.nodeCatalogs, [id]: c } });
+  },
+
   // The models on one of my computers. Asked of that computer (the Hub only relays);
   // null when it is offline or does not answer.
-  async loadNodeCatalog(id: string) {
-    const c = await api<Catalog>('GET', `/api/nodes/${id}/models`).catch(() => null);
+  async loadNodeCatalog(id: string, refresh = false) {
+    const c = await api<Catalog>('GET', refresh ? `/api/nodes/${id}/models?refresh=1` : `/api/nodes/${id}/models`).catch(() => null);
     set({ nodeCatalogs: { ...state.nodeCatalogs, [id]: c } });
+    return c;
   },
 
   selectFolder(id: string) {
@@ -399,7 +404,14 @@ export const actions = {
     } else if (e.type === 'users.changed') {
       actions.loadUsers().catch(() => {});
     } else if (e.type === 'nodes.changed') {
-      actions.loadNodes().catch(() => {});
+      actions.loadNodes().then(list => {
+        // Refresh cached catalogs for online nodes when the node pushes live model updates (e.g. Antigravity).
+        for (const n of list) {
+          if (n.online && Object.prototype.hasOwnProperty.call(state.nodeCatalogs, n.id)) {
+            void actions.loadNodeCatalog(n.id);
+          }
+        }
+      }).catch(() => {});
     }
   },
 

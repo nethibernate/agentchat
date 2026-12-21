@@ -6,9 +6,11 @@ import { readJson, writeJson } from './config.ts';
 import { paths } from './paths.ts';
 import { resourceEnv } from './server.ts';
 
-// This computer as a node for each Hub it joined: AIs that colleagues see in
-// the group run here, on this person's folders. Same code and same node.json
-// as `npm run node`, one utility process and one folder per Hub.
+// This computer as a peer node: ONE shared local daemon utility process owns
+// this machine's single ModelCatalog, local tool diagnostics, local model tags,
+// and multiplexed WebSocket connections to 0..N remote Hubs.
+// Started lazily when at least one remote Hub is paired OR when the UI asks
+// for local diagnostics/models while viewing a remote Hub.
 
 interface NodeFile { hub: string; token: string; nodeId: string; name: string; userId?: string; allowedDirs: string[]; ceiling?: string }
 export type NodeState =
@@ -28,51 +30,160 @@ const home = (origin: string) => join(paths.data(), 'nodes', slug(origin));
 const file = (origin: string) => join(home(origin), 'node.json');
 const read = (origin: string) => readJson<NodeFile | null>(file(origin), null);
 
-const refused = new Map<string, NodeState>();   // why a node stopped for good
-const running = new Map<string, { proc: UtilityProcess; state: NodeState }>();
-let changed: () => void = () => {};
-export const onNodesChanged = (fn: () => void) => { changed = fn; };
+interface PendingCall {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
 
-function start(origin: string) {
-  if (running.has(origin) || !read(origin)) return;
-  const proc = utilityProcess.fork(paths.nodeScript, ['run'], {
-    serviceName: `AgentChat node ${slug(origin)}`,
-    stdio: 'pipe',
-    env: { ...process.env, ...resourceEnv(), AGENTCHAT_NODE_HOME: home(origin) },
-  });
-  const entry = { proc, state: { state: 'connecting' } as NodeState };
-  running.set(origin, entry);
-  proc.stdout?.on('data', (b: Buffer) => process.stdout.write(`[node ${slug(origin)}] ${b}`));
-  proc.stderr?.on('data', (b: Buffer) => process.stderr.write(`[node ${slug(origin)}] ${b}`));
-  proc.on('message', (m: { type?: string; state?: NodeState }) => {
-    if (m?.type === 'node' && m.state) { entry.state = m.state; changed(); }
-  });
-  proc.on('exit', () => {
-    if (running.get(origin) !== entry) return;
-    running.delete(origin);
-    // Refused for good (removed on the Hub, or another version): stay stopped
-    // and say why. Anything else: start again shortly.
-    if (entry.state.state !== 'refused') setTimeout(() => start(origin), 5000);
-    else refused.set(origin, entry.state);
-    changed();
+const wanted = new Set<string>();
+const states = new Map<string, NodeState>();
+const refused = new Map<string, NodeState>();
+const pending = new Map<string, PendingCall>();
+let callSeq = 0;
+let daemon: UtilityProcess | null = null;
+let daemonReady = false;
+let readyWaiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
+let respawnTimer: ReturnType<typeof setTimeout> | null = null;
+let stopping = false;
+let changed: () => void = () => {};
+let localModelsChanged: () => void = () => {};
+export const onNodesChanged = (fn: () => void) => { changed = fn; };
+export const onDaemonModelsChanged = (fn: () => void) => { localModelsChanged = fn; };
+
+function flushWaiters(err?: Error) {
+  const list = readyWaiters;
+  readyWaiters = [];
+  for (const w of list) {
+    if (err) w.reject(err); else w.resolve();
+  }
+}
+
+function sendHubStart(origin: string) {
+  if (!daemon || !daemonReady || !read(origin)) return;
+  states.set(origin, { state: 'connecting' });
+  daemon.postMessage({ type: 'hub.start', origin, homeDir: home(origin) });
+}
+
+function ensureDaemon(): Promise<void> {
+  if (daemon && daemonReady) return Promise.resolve();
+  if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
+  if (!daemon) {
+    stopping = false;
+    daemonReady = false;
+    const proc = utilityProcess.fork(paths.nodeScript, ['daemon'], {
+      serviceName: 'AgentChat node daemon',
+      stdio: 'pipe',
+      env: { ...process.env, ...resourceEnv() },
+    });
+    daemon = proc;
+    proc.stdout?.on('data', (b: Buffer) => process.stdout.write(`[node] ${b}`));
+    proc.stderr?.on('data', (b: Buffer) => process.stderr.write(`[node] ${b}`));
+    proc.on('message', (raw: unknown) => {
+      if (daemon !== proc) return;
+      const m = raw as { type?: string; origin?: string; state?: NodeState; id?: string; ok?: boolean; result?: unknown; error?: string } | null;
+      if (!m || typeof m !== 'object') return;
+      if (m.type === 'daemon.ready') {
+        daemonReady = true;
+        flushWaiters();
+        for (const o of wanted) sendHubStart(o);
+        changed();
+      } else if (m.type === 'node' && m.origin && m.state) {
+        states.set(m.origin, m.state);
+        if (m.state.state === 'refused') {
+          refused.set(m.origin, m.state);
+          wanted.delete(m.origin);
+        }
+        changed();
+      } else if (m.type === 'local.modelsChanged') {
+        localModelsChanged();
+      } else if (m.type === 'local.res' && m.id) {
+        const p = pending.get(m.id);
+        if (!p) return;
+        pending.delete(m.id);
+        clearTimeout(p.timer);
+        if (m.ok) p.resolve(m.result);
+        else p.reject(new Error(m.error || '本机操作失败'));
+      }
+    });
+    proc.on('exit', code => {
+      if (daemon !== proc) return;
+      daemon = null;
+      daemonReady = false;
+      const err = new Error(`本机节点服务已退出（退出码 ${code}）`);
+      flushWaiters(err);
+      for (const p of pending.values()) { clearTimeout(p.timer); p.reject(err); }
+      pending.clear();
+      for (const o of wanted) states.set(o, { state: 'offline' });
+      changed();
+      if (!stopping && wanted.size > 0) {
+        respawnTimer = setTimeout(() => { respawnTimer = null; if (!stopping && wanted.size > 0) void ensureDaemon().catch(() => {}); }, 3000);
+      }
+    });
+  }
+  return new Promise<void>((resolve, reject) => {
+    if (daemon && daemonReady) { resolve(); return; }
+    readyWaiters.push({ resolve, reject });
   });
 }
 
+function start(origin: string) {
+  if (wanted.has(origin) || !read(origin)) return;
+  wanted.add(origin);
+  refused.delete(origin);
+  if (daemon && daemonReady) {
+    sendHubStart(origin);
+  } else {
+    states.set(origin, { state: 'connecting' });
+    void ensureDaemon().catch(() => {});
+  }
+}
+
 function stop(origin: string) {
-  const r = running.get(origin);
-  running.delete(origin);
-  r?.proc.kill();
+  wanted.delete(origin);
+  states.delete(origin);
+  if (daemon && daemonReady) daemon.postMessage({ type: 'hub.stop', origin });
 }
 
 export const nodes = {
   startAll(origins: string[]) { for (const o of origins) start(o); },
-  stopAll() { for (const o of [...running.keys()]) stop(o); },
+
+  stopAll() {
+    stopping = true;
+    if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
+    wanted.clear();
+    states.clear();
+    const proc = daemon;
+    daemon = null;
+    daemonReady = false;
+    flushWaiters(new Error('应用正在退出'));
+    for (const p of pending.values()) { clearTimeout(p.timer); p.reject(new Error('应用正在退出')); }
+    pending.clear();
+    proc?.kill();
+  },
+
+  isRunning: () => !!daemon,
+
+  // Direct local capability RPC into this computer's node daemon (zero Hub round-trip).
+  async localCall<T = unknown>(op: string, payload: Record<string, unknown> = {}, timeoutMs = 35_000): Promise<T> {
+    await ensureDaemon();
+    if (!daemon) throw new Error('本机节点服务未就绪');
+    const id = String(++callSeq);
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error('本机检测超时，请稍后重试'));
+      }, timeoutMs);
+      pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      daemon!.postMessage({ type: 'local', id, op, payload });
+    });
+  },
 
   status(origin: string): NodeStatus {
     const f = read(origin);
     const suggestedName = `${userInfo().username} 的 ${hostname()}`.trim().slice(0, 60) || '我的电脑';
     if (!f) return { paired: false, suggestedName };
-    const s = running.get(origin)?.state ?? refused.get(origin) ?? { state: 'offline' as const };
+    const s = states.get(origin) ?? refused.get(origin) ?? { state: 'offline' as const };
     return {
       paired: true, suggestedName, nodeId: f.nodeId, name: f.name, userId: f.userId, allowedDirs: f.allowedDirs,
       state: s.state, refusedWhy: s.state === 'refused' ? s.why : undefined, error: 'error' in s ? s.error : undefined,
@@ -130,5 +241,5 @@ export const nodes = {
     changed();
   },
 
-  online: (origin: string) => running.get(origin)?.state.state === 'online',
+  online: (origin: string) => states.get(origin)?.state === 'online',
 };

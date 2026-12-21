@@ -1,3 +1,4 @@
+import type { Member } from '@agentchat/shared';
 import type { Store } from '../store.ts';
 import type { Triage, TriageInput } from './triage.ts';
 
@@ -6,7 +7,7 @@ import type { Triage, TriageInput } from './triage.ts';
 
 export interface ListenDeps {
   store: Store;
-  triage: () => Triage | null;
+  triage: (owner: Member) => Triage | null;
   timings: () => { debounceMs: number; timeoutMs: number };
   overBudget: (g: { budgetUsd: number; spentUsd: number }) => boolean;
   wakeListening: (ownerId: string, reason: string) => void;
@@ -64,7 +65,10 @@ export class ListenScheduler {
     if (seen()) return;                              // woken for something else since: it read them
     const group = store.getGroup(gid, '');
     if (!group.listen || this.deps.overBudget(group)) return;
-    const triage = this.deps.triage();
+    // Also stop triaging when the owner AI itself has exhausted its per-group cap.
+    const ownerCap = owner.groupBudgetUsd ?? 0;
+    if (ownerCap > 0 && store.memberSpent(owner.id) >= ownerCap) return;
+    const triage = this.deps.triage(owner);
     if (!triage) { this.deps.wakeListening(owner.id, ''); return; }
 
     const name = (id: string | null) => byId.get(id ?? '')?.name ?? '（已离开的成员）';

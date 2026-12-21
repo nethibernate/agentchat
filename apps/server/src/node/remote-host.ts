@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { BranchOp, BranchOpResult, Catalog, GroupBranch, Member, Runtime, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
+import type { AgentModel, BranchOp, BranchOpResult, Capability, Catalog, CostLevel, GroupBranch, Member, ModelTags, Runtime, RuntimeInfo, Speed, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
 import { runtimeKind } from '../agents/catalog.ts';
 import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, SkillBundle, SkillFile, TurnDirInfo } from '../agents/host.ts';
 import { packSkill, sanitizeSkillFiles, type NodeDefsSnapshot } from '../agents/library.ts';
+import { defaultTags } from '../agents/model-meta.ts';
+import type { TriageInput, TriageResult } from '../agents/triage.ts';
 import type { TreeOutcome, WorktreeSave } from '../agents/workspace.ts';
 import { HttpError, type Store } from '../store.ts';
 import { Peer, PeerError } from './peer.ts';
@@ -40,11 +42,82 @@ export interface ToolSpec { name: string; description: string; schema: unknown }
 export const toolSpecs = (tools: GroupTool[]): ToolSpec[] =>
   tools.map(t => ({ name: t.name, description: t.description, schema: z.toJSONSchema(z.object(t.shape)) }));
 
+const VALID_CAP = new Set<Capability>(['top', 'strong', 'standard', 'light']);
+const VALID_COST = new Set<CostLevel>(['high', 'medium', 'low', 'very-low', 'subscription']);
+const VALID_SPEED = new Set<Speed>(['fast', 'medium', 'slow']);
+
+// Defensive bounds & schema normalization on a remote node's reported catalog
+// snapshot so malformed or partial payloads can never crash owner prompts/turns.
+export function sanitizeCatalog(raw: unknown): Catalog | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<Catalog>;
+  if (!Array.isArray(r.models) || !Array.isArray(r.runtimes)) return null;
+  const models: AgentModel[] = [];
+  for (const item of r.models.slice(0, 500)) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Partial<AgentModel>;
+    if (typeof m.id !== 'string' || !m.id.trim() || typeof m.runtime !== 'string' || !m.runtime.trim()) continue;
+    const efforts = Array.isArray(m.efforts)
+      ? m.efforts.filter((e): e is string => typeof e === 'string').slice(0, 20)
+      : [];
+    const defaultEffort = typeof m.defaultEffort === 'string' ? m.defaultEffort.slice(0, 40) : '';
+    const base: AgentModel = {
+      id: m.id.slice(0, 120),
+      model: typeof m.model === 'string' ? m.model.slice(0, 160) : m.id.slice(0, 160),
+      runtime: m.runtime.slice(0, 80) as Runtime,
+      provider: typeof m.provider === 'string' ? m.provider.slice(0, 80) : '',
+      client: typeof m.client === 'string' ? m.client.slice(0, 120) : '',
+      efforts,
+      defaultEffort,
+      ...(typeof m.note === 'string' && m.note ? { note: m.note.slice(0, 200) } : {}),
+      ...(m.price && typeof m.price === 'object'
+        && [m.price.inputPerM, m.price.cachedPerM, m.price.outputPerM].every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+        ? { price: { inputPerM: m.price.inputPerM, cachedPerM: m.price.cachedPerM, outputPerM: m.price.outputPerM, ...(m.price.offPeak === 'deepseek' ? { offPeak: 'deepseek' as const } : {}) } }
+        : {}),
+      ownerUse: typeof m.ownerUse === 'boolean' ? m.ownerUse : true,
+    };
+    const defT = defaultTags(base);
+    const rt = m.tags && typeof m.tags === 'object' ? m.tags as Partial<ModelTags> : undefined;
+    base.tags = {
+      capability: rt?.capability && VALID_CAP.has(rt.capability) ? rt.capability : defT.capability,
+      cost: rt?.cost && VALID_COST.has(rt.cost) ? rt.cost : defT.cost,
+      speed: rt?.speed && VALID_SPEED.has(rt.speed) ? rt.speed : defT.speed,
+      context: typeof rt?.context === 'string' ? rt.context.slice(0, 20) : defT.context,
+      strengths: Array.isArray(rt?.strengths)
+        ? rt.strengths.filter((s): s is string => typeof s === 'string' && !!s.trim()).map(s => s.trim().slice(0, 20)).slice(0, 12)
+        : defT.strengths,
+      note: typeof rt?.note === 'string' ? rt.note.slice(0, 200) : defT.note,
+    };
+    models.push(base);
+  }
+  const runtimes: RuntimeInfo[] = [];
+  for (const item of r.runtimes.slice(0, 50)) {
+    if (!item || typeof item !== 'object') continue;
+    const rt = item as Partial<RuntimeInfo>;
+    if (typeof rt.runtime !== 'string' || typeof rt.label !== 'string') continue;
+    runtimes.push({
+      runtime: rt.runtime.slice(0, 80) as Runtime,
+      label: rt.label.slice(0, 120),
+      available: !!rt.available,
+      ...(typeof rt.reason === 'string' ? { reason: rt.reason.slice(0, 300) } : {}),
+      ...(typeof rt.version === 'string' ? { version: rt.version.slice(0, 60) } : {}),
+      ...(typeof rt.detail === 'string' ? { detail: rt.detail.slice(0, 200) } : {}),
+    });
+  }
+  return {
+    models,
+    runtimes,
+    ...(typeof r.checkedAt === 'number' && Number.isFinite(r.checkedAt) ? { checkedAt: r.checkedAt } : {}),
+  };
+}
+
 export class NodeRegistry {
   private conns = new Map<string, NodeConn>();
   private turns = new Map<string, RemoteTurn>();
   // Someone's computer came online or went offline: the groups showing it update.
   onChange: (nodeId: string) => void = () => {};
+  // A connected node's detected models or tags changed (notify its owner without churning groups).
+  onModelsChange?: (nodeId: string) => void;
 
   constructor(private store: Store) {
     store.nodeOnline = id => this.conns.has(id);
@@ -69,22 +142,60 @@ export class NodeRegistry {
   models(nodeId: string): Catalog | undefined {
     return this.conns.get(nodeId)?.models;
   }
-  setModels(nodeId: string, models: Catalog): void {
+  setModels(nodeId: string, models: Catalog, notify = false): void {
     const c = this.conns.get(nodeId);
-    if (c) c.models = models;
+    const clean = sanitizeCatalog(models);
+    if (!c || !clean) return;
+    // Never let an older snapshot overwrite a fresher live push.
+    if (c.models?.checkedAt && clean.checkedAt && clean.checkedAt < c.models.checkedAt) return;
+    c.models = clean;
+    if (notify) (this.onModelsChange ?? this.onChange)(nodeId);
   }
   async ensureModels(nodeId: string): Promise<Catalog | undefined> {
     const c = this.conns.get(nodeId);
     if (!c) return undefined;
-    if (c.models?.models.length) return c.models;
+    // Only short-circuit when the cached snapshot has at least one available
+    // runtime; unavailable placeholder models (e.g. DeepSeek without key) must
+    // not block waiting for slow CLI probes like Antigravity.
+    if (c.models?.runtimes.some(r => r.available)) return c.models;
     try {
       const data = await this.rpc<Catalog>(c, 'models.list', {}, 15_000);
-      if (data && Array.isArray(data.models) && Array.isArray(data.runtimes)) {
-        c.models = data;
+      const clean = sanitizeCatalog(data);
+      if (clean) {
+        this.setModels(nodeId, clean);
         return c.models;
       }
     } catch { /* keep cached */ }
     return c.models;
+  }
+
+  // Forward listening-in triage to the node hosting a group's owner AI so
+  // triage runs on that node's own configured model and login.
+  async runTriage(nodeId: string, input: TriageInput, signal: AbortSignal): Promise<TriageResult> {
+    const c = this.conns.get(nodeId);
+    if (!c) return { join: false, reason: '群主电脑不在线', costUsd: 0 };
+    if (signal.aborted) throw new Error('已取消');
+    const triageId = randomUUID();
+    const onAbort = () => c.peer.notify('triage.abort', { triageId });
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const r = await c.peer.request<Partial<TriageResult> | null>('triage.run', { triageId, input });
+      if (!r || typeof r !== 'object') return { join: true, reason: '', costUsd: 0 };
+      const costUsd = typeof r.costUsd === 'number' && Number.isFinite(r.costUsd) && r.costUsd >= 0 && r.costUsd < 1000 ? r.costUsd : 0;
+      return {
+        join: r.join !== false,
+        reason: typeof r.reason === 'string' ? r.reason.slice(0, 200) : '',
+        costUsd,
+      };
+    } catch (e) {
+      // Mid-flight node disconnect: do not fall back to waking the offline owner on un-@ human chat.
+      if (!this.conns.has(nodeId) || (e instanceof PeerError && /连接已断开/.test(e.message))) {
+        return { join: false, reason: '群主电脑不在线', costUsd: 0 };
+      }
+      throw e;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   // Personal role definitions stored on that node's local disk (never persisted on Hub).
@@ -177,7 +288,7 @@ export class NodeRegistry {
     this.store.touchNode(c.nodeId);
     this.serve(c);
     // Ask what it can run and what personal roles live on it soon after hello.
-    void c.peer.request<Catalog>('models.list').then(m => this.setModels(c.nodeId, m)).catch(() => {});
+    void c.peer.request<Catalog>('models.list').then(m => this.setModels(c.nodeId, m, true)).catch(() => {});
     void this.refreshDefs(c.nodeId).catch(() => {});
     c.peer.onClose(() => {
       if (this.conns.get(c.nodeId) !== c) return;
@@ -251,6 +362,9 @@ export class NodeRegistry {
         if (!tool) throw new Error(`没有这个工具：${p.name}`);
         const input = z.object(tool.shape).parse(p.input ?? {});
         return tool.run(input);
+      })
+      .handle('models.updated', (p: Catalog) => {
+        this.setModels(c.nodeId, p, true);
       })
       .handle('worktree.save', (p: { save: WorktreeSave }) => {
         const w = p.save;

@@ -3,7 +3,7 @@ import { join as joinPath, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, session, shell, Tray, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { hubUrl, settings } from './config.ts';
-import { nodes, onNodesChanged } from './nodes.ts';
+import { nodes, onDaemonModelsChanged, onNodesChanged } from './nodes.ts';
 import { paths } from './paths.ts';
 import { startServer, type LocalServer } from './server.ts';
 import { badgeImage } from './badge.ts';
@@ -69,6 +69,12 @@ const allSpaces = (): SpaceTarget[] => [
 ];
 const localDbExists = () => existsSync(joinPath(paths.data(), 'agentchat.db'));
 
+function notifyLocalModelsChanged() {
+  if (!win || win.isDestroyed()) return;
+  const u = win.webContents.getURL();
+  if (!isLauncherUrl(u) && ours(originOf(u))) win.webContents.send('local-models-changed');
+}
+
 // Start the local server on demand (lazy): users who only connect to a remote
 // Hub never spawn an unused local server process.
 function ensureLocal(): Promise<LocalServer> {
@@ -81,7 +87,7 @@ function ensureLocal(): Promise<LocalServer> {
     dialog.showErrorBox('AgentChat', `本机服务意外退出（退出码 ${code}）。`);
     if (win && activeSpace === null) showLauncher({ error: `本机服务意外退出（退出码 ${code}）` });
     refreshTray();
-  }).then(srv => {
+  }, notifyLocalModelsChanged).then(srv => {
     local = srv;
     localStarting = null;
     refreshTray();
@@ -440,6 +446,53 @@ ipcMain.handle('node', async (e, a: { op: string; code?: string; dir?: string; u
   throw new Error(`unknown op ${a.op}`);
 });
 
+// Direct local node operations (tools diagnostics, models/tags, listening triage
+// model, Claude Code subagents): ALWAYS executed on this computer via IPC, never
+// bounced through a remote Hub.
+const LOCAL_OPS = new Set(['env', 'models', 'setModelTags', 'setListenModel', 'claudeSubagents']);
+ipcMain.handle('local', async (e, a: { op: string; refresh?: boolean; immediate?: boolean; id?: string; body?: unknown; value?: string }) => {
+  const from = senderOrigin(e);
+  if (!ours(from)) throw new Error('不允许访问本机能力');
+  if (!a || !LOCAL_OPS.has(a.op)) throw new Error(`未知的本机操作：${String(a?.op ?? '')}`);
+  const payload: Record<string, unknown> = {
+    origin: from,
+    ...(a.refresh !== undefined ? { refresh: !!a.refresh } : {}),
+    ...(a.immediate !== undefined ? { immediate: !!a.immediate } : {}),
+    ...(a.id !== undefined ? { id: String(a.id) } : {}),
+    ...(a.body !== undefined ? { body: a.body } : {}),
+    ...(a.value !== undefined ? { value: String(a.value) } : {}),
+  };
+  const onLocalServer = !!local && from === local.origin;
+  // Remote Hub web pages must never silently read local ~/.claude/agents files:
+  // require this Hub to be paired as a local node AND ask native user confirmation.
+  if (a.op === 'claudeSubagents' && !onLocalServer) {
+    const st = nodes.status(from);
+    if (!st.paired) throw new Error('请先在「我的电脑」配对本机节点后再导入本机 Claude Code 子代理');
+    const hostLabel = (() => { try { return new URL(from).host; } catch { return from; } })();
+    const parent = BrowserWindow.fromWebContents(e.sender) ?? win ?? undefined;
+    const opts = {
+      type: 'question' as const,
+      buttons: ['允许本次读取', '取消'],
+      defaultId: 0,
+      cancelId: 1,
+      title: '读取本机 Claude Code 子代理',
+      message: `允许当前服务器（${hostLabel}）扫描本机 ~/.claude/agents 用于导入？`,
+      detail: '仅用于列出你本机的子代理定义供你挑选，导入后的文件仍保存在你自己的电脑节点上。',
+    };
+    const r = await (parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts));
+    if (r.response !== 0) throw new Error('已取消读取本机 Claude Code 子代理');
+  }
+  const res = onLocalServer
+    ? await local!.localCall(a.op, payload)
+    : await nodes.localCall(a.op, payload);
+  // Keep both local processes synced when model tags are edited on this machine.
+  if (a.op === 'setModelTags') {
+    if (onLocalServer && nodes.isRunning()) void nodes.localCall('reloadPrefs').catch(() => {});
+    else if (!onLocalServer && local) void local.localCall('reloadPrefs').catch(() => {});
+  }
+  return res;
+});
+
 // The in-window launcher page only: it may connect, switch servers, and drop one from the list.
 const fromLauncher = (e: IpcMainInvokeEvent) => e.sender === win?.webContents && isLauncherUrl(e.senderFrame?.url ?? '');
 
@@ -478,6 +531,7 @@ if (first) app.whenReady().then(() => {
   tray = new Tray(nativeImage.createFromPath(paths.icon).resize({ width: 16, height: 16 }));
   tray.on('click', show);
   onNodesChanged(refreshTray);
+  onDaemonModelsChanged(notifyLocalModelsChanged);
   refreshTray();
   nodes.startAll(settings.get().spaces.map(s => s.origin));
   monitor = new SpaceMonitor({

@@ -116,7 +116,6 @@ export function LiveChips({ g, messages }: { g: Group; messages: Message[] | und
 // Add member, delete group, … for the creator.
 export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode }) {
   const me = useStore(s => s.me)!;
-  const isOwner = me.role === 'owner';
   const canManage = canManageGroup(g, me);
   const searching = useStore(s => s.side?.kind === 'search');
   const [open, setOpen] = useState(false);
@@ -139,7 +138,7 @@ export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode 
           <div className="menu">
             <button onClick={() => { setOpen(false); actions.openModal('permissions'); }}><Icon name="shield" />群权限与操作记录</button>
             {canManage && <button onClick={() => { setOpen(false); actions.openModal('budget'); }}><Icon name="coins" />预算</button>}
-            {isOwner && <button onClick={() => { setOpen(false); actions.openModal('move-folder'); }}><Icon name="folder" />移动到分组…</button>}
+            <button onClick={() => { setOpen(false); actions.openModal('move-folder'); }}><Icon name="folder" />移动到分组…</button>
             {canManage && <button onClick={toggleCollabFlow}><Icon name="flag" />{g.collabFlow ? '关闭四阶段流程' : '开启四阶段流程'}</button>}
             {canManage && <button className="danger" onClick={() => { setOpen(false); deleteGroup(g); }}><Icon name="trash" />删除群聊</button>}
           </div>

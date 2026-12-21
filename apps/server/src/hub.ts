@@ -53,7 +53,7 @@ export class Hub {
       const base = this.store.getGroupBase(groupId);
       for (const uid of onlineUids) {
         for (const m of chat) this.send(uid, { type: 'message.created', message: m });
-        this.send(uid, { type: 'group.upserted', group: { ...base, unread: this.store.unreadFor(groupId, uid) } });
+        this.send(uid, { type: 'group.upserted', group: { ...base, folderId: this.store.folderFor(groupId, uid), unread: this.store.unreadFor(groupId, uid) } });
       }
     }
     for (const m of messages) this.notify(m);

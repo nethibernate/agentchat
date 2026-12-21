@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import type { EnvStatus, ToolCheck } from '@agentchat/shared';
 import type { ModelCatalog } from './catalog.ts';
 import { probeClaude } from './claude-bin.ts';
+import { findCli, type CliName } from './cli-bin.ts';
 import { agentEnv, type EnvKind } from './env.ts';
 import { larkCli } from './lark.ts';
 
@@ -44,12 +45,12 @@ async function checkLark(): Promise<ToolCheck> {
 export async function checkLocalEnv(
   catalog: ModelCatalog,
   dataDir: string,
-  opts: { refresh?: boolean; probe?: boolean } = {},
+  opts: { refresh?: boolean; probe?: boolean; immediate?: boolean } = {},
 ): Promise<EnvStatus> {
   const doProbe = opts.probe !== false;
   if (opts.refresh && doProbe) {
     await Promise.race([catalog.refresh(), new Promise(r => setTimeout(r, 15_000))]);
-  } else {
+  } else if (!opts.immediate) {
     await Promise.race([catalog.ready, new Promise(r => setTimeout(r, 8_000))]);
   }
 
@@ -98,21 +99,25 @@ export async function checkLocalEnv(
   }
 
   // 2. Codex / Kiro / Antigravity
-  const cliRuntimes: { rt: 'codex' | 'acp:kiro' | 'acp:antigravity'; label: string }[] = [
-    { rt: 'codex', label: 'Codex CLI' },
-    { rt: 'acp:kiro', label: 'Kiro CLI' },
-    { rt: 'acp:antigravity', label: 'Antigravity CLI' },
+  const cliRuntimes: { rt: 'codex' | 'acp:kiro' | 'acp:antigravity'; label: string; cli: CliName; envKind: EnvKind }[] = [
+    { rt: 'codex', label: 'Codex CLI', cli: 'codex', envKind: 'codex' },
+    { rt: 'acp:kiro', label: 'Kiro CLI', cli: 'kiro-cli', envKind: 'acp' },
+    { rt: 'acp:antigravity', label: 'Antigravity CLI', cli: 'agy', envKind: 'acp' },
   ];
-  for (const { rt, label } of cliRuntimes) {
+  for (const { rt, label, cli, envKind } of cliRuntimes) {
     const info = byRuntime.get(rt);
     const n = countModels(rt);
+    const binPath = doProbe ? (findCli(cli, { env: agentEnv(envKind) }) ?? undefined) : undefined;
     if (!info) {
-      agents.push({ id: rt, label, installed: false, ok: false, optional: true, detail: doProbe ? '正在检测…' : '未启用探测' });
+      agents.push({
+        id: rt, label, installed: !!binPath, ok: false, path: binPath, optional: true,
+        detail: doProbe ? (binPath ? '已找到程序，正在探测可用模型…（冷启动可能需要 10–30 秒，稍后点「重新检测」）' : '正在检测…') : '未启用探测',
+      });
       continue;
     }
     const missing = !info.available && /没有安装/.test(info.reason ?? '');
     agents.push({
-      id: rt, label: info.label, installed: !missing, ok: info.available, version: info.version, models: n, optional: true,
+      id: rt, label: info.label, installed: !missing || !!binPath, ok: info.available, version: info.version, path: binPath, models: n, optional: true,
       detail: info.available ? [info.detail, n ? `${n} 个模型` : ''].filter(Boolean).join(' · ') || '可用' : (info.reason ?? '不可用'),
     });
   }

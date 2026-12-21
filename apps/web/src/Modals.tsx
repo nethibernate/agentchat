@@ -194,7 +194,7 @@ export function FolderModal({ folder, onClose }: { folder?: GroupFolder; onClose
     onClose();
   });
   return (
-    <Modal title={folder ? '分组设置' : '新建分组'} sub="分组只用于整理左侧群聊列表，不绑定代码目录；每个 AI 在群内独立绑定目录。" onClose={onClose}>
+    <Modal title={folder ? '分组设置' : '新建分组'} sub="分组只用于整理你自己的左侧群聊列表，不影响群里其他人，也不绑定代码目录。" onClose={onClose}>
       <div className="field">
         <label>分组名称</label>
         <input value={name} maxLength={60} placeholder="例如：核心功能、日常排查、跨端联调" autoFocus
@@ -293,14 +293,17 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
   const [ownerDirs, setOwnerDirs] = useState<DirDraft[]>([]);
   const [localNodeId, setLocalNodeId] = useState<string | null>(null);
   const [localNodeHere, setLocalNodeHere] = useState(false);
+  const [nodeInitDone, setNodeInitDone] = useState(false);
   const [nodeRecentDirs, setNodeRecentDirs] = useState<RecentDir[]>([]);
   const [guard, setGuard] = useState<GuardrailDraft>({ ceiling: null, shareDiff: true, budget: '0' });
   const [guardDirty, setGuardDirty] = useState(false);
+  const ownerTouched = useRef(false);
   const nodes = useStore(s => s.nodes);
 
   useEffect(() => {
     void actions.loadRecentDirs();
     if (isHubOwner) void actions.loadCatalog();
+    let live = true;
     (async () => {
       const list = await actions.loadNodes().catch(() => [] as NodeInfo[]);
       let chosen: NodeInfo | undefined;
@@ -316,6 +319,7 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
       if (!chosen && !isHubOwner) {
         chosen = list.find(x => x.online);
       }
+      if (!live) return;
       const nodeId = chosen?.id ?? null;
       setLocalNodeId(nodeId);
       setLocalNodeHere(isHere);
@@ -326,17 +330,34 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
       if (nodeId) {
         void actions.loadNodeCatalog(nodeId);
         api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(nodeId)}`)
-          .then(r => setNodeRecentDirs(r.dirs)).catch(() => {});
+          .then(r => { if (live) setNodeRecentDirs(r.dirs); }).catch(() => {});
       }
-      const l = await api<DefLibrary>('GET', nodeId ? `/api/defs?nodeId=${encodeURIComponent(nodeId)}` : '/api/defs');
-      const live = l.agents.filter(a => !a.shadowedBy);
-      const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
-      live.sort((a, b) => rank(a) - rank(b));
-      setDefs(live);
-      const captain = live.find(a => a.id === CAPTAIN_DEF);
-      setOwner(isHubOwner && captain && usableDef(captain) ? captain.id : null);
-    })().catch(() => setDefs([]));
+      setNodeInitDone(true);
+    })().catch(() => { if (live) setNodeInitDone(true); });
+    return () => { live = false; };
   }, [isHubOwner, me.id]);
+
+  // Re-fetch role definitions whenever the resolved catalog updates (e.g. slow
+  // Antigravity probe finishing live), without clobbering a manual owner choice.
+  const ownerCatCheckedAt = localNodeId ? nodeCatalogs[localNodeId]?.checkedAt : (isHubOwner ? catalog.checkedAt : undefined);
+  useEffect(() => {
+    if (!nodeInitDone) return;
+    let live = true;
+    api<DefLibrary>('GET', localNodeId ? `/api/defs?nodeId=${encodeURIComponent(localNodeId)}` : '/api/defs')
+      .then(l => {
+        if (!live) return;
+        const rows = l.agents.filter(a => !a.shadowedBy);
+        const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
+        rows.sort((a, b) => rank(a) - rank(b));
+        setDefs(rows);
+        if (!ownerTouched.current) {
+          const captain = rows.find(a => a.id === CAPTAIN_DEF);
+          setOwner((isHubOwner || !!localNodeId) && captain && usableDef(captain) ? captain.id : null);
+        }
+      })
+      .catch(() => { if (live) setDefs([]); });
+    return () => { live = false; };
+  }, [nodeInitDone, localNodeId, ownerCatCheckedAt, isHubOwner]);
 
   // Keep guardrails synced with node defaults until the user edits them.
   const localNode = localNodeId ? nodes.find(n => n.id === localNodeId) : undefined;
@@ -356,7 +377,7 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
     const ownerBudget = Math.max(0, Number(guard.budget) || 0);
     const { group } = await api<{ group: Group }>('POST', '/api/groups', {
       name: name.trim(),
-      folderId: isHubOwner ? (folderId || null) : null,
+      folderId: folderId || null,
       permission,
       collabFlow,
       starterDocs: starter,
@@ -388,7 +409,7 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
     const usable = usableDef(d);
     return (
       <div key={d.file} className={`agent-card ${owner === d.id ? 'on' : ''} ${usable ? '' : 'off'} ${wide ? 'wide' : ''}`}
-        title={usable ? d.description : d.problems.join('；')} onClick={() => { if (usable) { setOwner(d.id); setOwnerModelId(''); } }}>
+        title={usable ? d.description : d.problems.join('；')} onClick={() => { if (usable) { ownerTouched.current = true; setOwner(d.id); setOwnerModelId(''); } }}>
         <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size={wide ? undefined : 'sm'} />
         <div>
           <b>{d.name}{d.id === CAPTAIN_DEF && d.scope === 'builtin' && <span className="tag owner">推荐</span>}</b>
@@ -410,7 +431,7 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
           <input value={name} autoFocus placeholder="例如：订单导出功能" maxLength={60}
             onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && name.trim() && defs && run()} />
         </div>
-        {isHubOwner && folders.length > 0 && (
+        {folders.length > 0 && (
           <div className="field folder-pick">
             <label className="field-label"><span>分组</span><span className="opt">选填</span></label>
             <select value={folderId} onChange={e => setFolderId(e.target.value)}>
@@ -427,7 +448,7 @@ export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: s
           <div className="agent-grid owner-pick">
             {captain && card(captain, true)}
             {others.map(d => card(d))}
-            <div className={`agent-card ${owner === null ? 'on' : ''}`} onClick={() => setOwner(null)}>
+            <div className={`agent-card ${owner === null ? 'on' : ''}`} onClick={() => { ownerTouched.current = true; setOwner(null); }}>
               <div><b>暂不设群主</b><small>单 AI 时自动回复；多个 AI 时按 @ 触发</small></div>
             </div>
           </div>
@@ -570,17 +591,22 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
     })().catch(() => setNodeInitDone(true));
   }, [isOwner, me.id, canManage]);
 
-  // Lazy-load defs, catalog, and recent dirs for the currently selected computer
+  // Lazy-load catalog & recent dirs for the currently selected computer
   // WITHOUT clearing already-configured items in the right pane!
+  useEffect(() => {
+    if (!nodeInitDone || !targetNodeId) return;
+    void actions.loadNodeCatalog(targetNodeId);
+    api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(targetNodeId)}`)
+      .then(r => setRecentByNode(prev => ({ ...prev, [targetNodeId]: r.dirs })))
+      .catch(() => setRecentByNode(prev => ({ ...prev, [targetNodeId]: prev[targetNodeId] ?? [] })));
+  }, [nodeInitDone, targetNodeId]);
+
+  // Re-fetch role definitions when switching computers OR when a node's live
+  // model catalog updates (e.g. slow Antigravity probe finishing).
+  const activeCatCheckedAt = targetNodeId ? nodeCatalogs[targetNodeId]?.checkedAt : (isOwner ? hubCatalog.checkedAt : undefined);
   useEffect(() => {
     if (!nodeInitDone) return;
     const key = targetNodeId ?? '';
-    if (targetNodeId) {
-      void actions.loadNodeCatalog(targetNodeId);
-      api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(targetNodeId)}`)
-        .then(r => setRecentByNode(prev => ({ ...prev, [targetNodeId]: r.dirs })))
-        .catch(() => setRecentByNode(prev => ({ ...prev, [targetNodeId]: prev[targetNodeId] ?? [] })));
-    }
     if (!isOwner && !targetNodeId) {
       setDefsByNode(prev => ({ ...prev, '': [] }));
       return;
@@ -589,10 +615,12 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
     if (isOwner && !targetNodeId) params.set('groupId', groupId);
     if (targetNodeId) params.set('nodeId', targetNodeId);
     const q = params.toString();
+    let live = true;
     api<DefLibrary>('GET', q ? `/api/defs?${q}` : '/api/defs')
-      .then(l => setDefsByNode(prev => ({ ...prev, [key]: l.agents.filter(a => !a.shadowedBy) })))
-      .catch(() => setDefsByNode(prev => ({ ...prev, [key]: [] })));
-  }, [nodeInitDone, targetNodeId, isOwner, groupId]);
+      .then(l => { if (live) setDefsByNode(prev => ({ ...prev, [key]: l.agents.filter(a => !a.shadowedBy) })); })
+      .catch(() => { if (live) setDefsByNode(prev => ({ ...prev, [key]: [] })); });
+    return () => { live = false; };
+  }, [nodeInitDone, targetNodeId, isOwner, groupId, activeCatCheckedAt]);
 
   const members = g?.members ?? [];
   const inGroup = new Set(members.map(m => m.userId));

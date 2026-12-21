@@ -59,17 +59,22 @@ test('invite → member joins → group chat over WebSocket with mentions and un
   assert.equal((await bob.req('POST', `/api/invites/${code}/redeem`, { name: '策划-小王', password: 'password123' })).status, 200);
   assert.equal((await srv.client().req('POST', `/api/invites/${code}/redeem`, { name: 'x', password: 'password123' })).status, 410);
 
-  // A member cannot invite, create folders, or read a group they are not in.
+  // A member cannot invite or read a group they are not in, and has their own independent folders.
   assert.equal((await bob.req('POST', '/api/invites')).status, 403);
-  assert.equal((await bob.req('POST', '/api/folders', { name: 'w' })).status, 403);
   assert.equal((await bob.req('GET', `/api/groups/${g.id}/messages`)).status, 403);
   assert.deepEqual((await bob.req('GET', '/api/folders')).data.folders, []);
+  const bobFolder = await bob.req('POST', '/api/folders', { name: '小王的分组' });
+  assert.equal(bobFolder.status, 200);
+  assert.equal((await owner.req('GET', '/api/folders')).data.folders.some((f: any) => f.id === bobFolder.data.folder.id), false);
 
   const bobSock = await bob.socket();
   const bobId = (await bob.req('GET', '/api/me')).data.user.id;
   await owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobId] });
-  await bobSock.waitFor(e => e.type === 'folder.upserted' && e.folder.id === folderId);
+  await bobSock.waitFor(e => e.type === 'group.upserted' && e.group.id === g.id);
+  // Owner's folder stays private to owner; bob only sees his own folder and ungrouped g.
   assert.equal((await bob.req('GET', '/api/folders')).data.folders.length, 1);
+  const bobG = (await bob.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id);
+  assert.equal(bobG.folderId, null);
 
   const aliceSock = await owner.socket();
   const sent = await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@alice 规则是 60 秒内重连' });

@@ -544,6 +544,28 @@ const MIGRATIONS: string[] = [
   ALTER TABLE recent_dirs_v30 RENAME TO recent_dirs;
   DROP TABLE IF EXISTS my_agents;
   `,
+  // v30 → v31: per-user independent group folders (each user organizes their
+  // own sidebar without affecting other members). Backfill legacy owner-owned
+  // folders and group assignments to the Hub owner account.
+  `
+  ALTER TABLE group_folders ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE CASCADE;
+  UPDATE group_folders SET user_id = (SELECT id FROM users WHERE role = 'owner' ORDER BY created_at LIMIT 1) WHERE user_id IS NULL;
+  CREATE INDEX IF NOT EXISTS idx_group_folders_user ON group_folders(user_id);
+
+  CREATE TABLE user_group_folders (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    folder_id TEXT NOT NULL REFERENCES group_folders(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, group_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_group_folders_folder ON user_group_folders(folder_id);
+  CREATE INDEX IF NOT EXISTS idx_user_group_folders_group ON user_group_folders(group_id);
+  INSERT OR IGNORE INTO user_group_folders (user_id, group_id, folder_id)
+    SELECT f.user_id, g.id, g.folder_id
+    FROM groups g
+    JOIN group_folders f ON f.id = g.folder_id
+    WHERE g.folder_id IS NOT NULL AND f.user_id IS NOT NULL;
+  `,
 ];
 
 export function openDb(file: string): DB {

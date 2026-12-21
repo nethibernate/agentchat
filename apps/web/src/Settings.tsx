@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ColorMode, EnvStatus, Scheme, ThemeChoice, ThemeInfo, ThemeList, ThemeManifest, ToolCheck } from '@agentchat/shared';
 import { api } from './api.ts';
+import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
 import { Modal } from './Modals.tsx';
 import { toBase64 } from './Library.tsx';
@@ -66,29 +67,62 @@ function ToolList({ items }: { items: ToolCheck[] }) {
   );
 }
 
-function LocalEnvPane() {
+function LocalEnvPane({ isOwner, myId }: { isOwner: boolean; myId: string }) {
   const [env, setEnv] = useState<EnvStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const canLocal = !!desktop?.local;
+  const canProbe = canLocal || isOwner;
   const load = async (refresh = false) => {
+    if (!canProbe) return;
     setBusy(true); setError('');
     try {
-      const r = await api<EnvStatus>('GET', refresh ? '/api/env?refresh=1' : '/api/env');
+      const r = canLocal
+        ? await desktop!.local!.checkEnv(refresh)
+        : await api<EnvStatus>('GET', refresh ? '/api/env?refresh=1' : '/api/env');
       setEnv(r);
-      if (refresh) void actions.loadCatalog(false);
+      if (refresh) {
+        if (canLocal) {
+          const info = await desktop!.serverInfo?.().catch(() => null);
+          if (info?.isLocal) void actions.loadCatalog(false);
+          else {
+            const st = await desktop!.node.status().catch(() => null);
+            if (st?.paired && st.nodeId && (!st.userId || st.userId === myId)) void actions.loadNodeCatalog(st.nodeId);
+          }
+        } else {
+          void actions.loadCatalog(false);
+        }
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   };
-  useEffect(() => { void load(false); }, []);
+  useEffect(() => {
+    void load(false);
+    if (!canLocal) return;
+    let live = true;
+    const unsub = desktop!.local!.onModelsChanged?.(() => {
+      desktop!.local!.checkEnv(false, true).then(r => { if (live) setEnv(r); }).catch(() => {});
+    });
+    return () => { live = false; unsub?.(); };
+  }, [canProbe, canLocal]);
+
+  if (!canProbe) {
+    return (
+      <div className="empty-note">
+        当前通过网页浏览器访问远程服务器，浏览器无法直接读取你电脑上的本地工具与 CLI。
+        请在 AgentChat 桌面客户端中打开，即可直接检测本机的 Claude Code、Codex、Kiro、Antigravity、Git 与飞书 CLI（完全在本地检测，不经过服务器）。
+      </div>
+    );
+  }
 
   return (
     <>
       <div className="env-head">
         <small>
-          检测当前这台电脑上已安装的 AI 运行时与基础工具，复用你本机的登录状态。
+          直接检测当前这台电脑上已安装的 AI 运行时与基础工具，复用你本机的登录状态（不经过远程服务器）。
           {env && ` 上次检测：${fmtClock(env.checkedAt)}`}
         </small>
         <button className="btn ghost sm" disabled={busy} onClick={() => void load(true)}>
@@ -124,8 +158,8 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
   const picked = useStore(s => s.myTheme);
   const def = useStore(s => s.defaultTheme);
   const isOwner = me.role === 'owner';
-  const [tab, setTab] = useState<'appearance' | 'env'>(initialTab === 'env' && isOwner ? 'env' : 'appearance');
-  useEffect(() => { setTab(initialTab === 'env' && isOwner ? 'env' : 'appearance'); }, [initialTab, isOwner]);
+  const [tab, setTab] = useState<'appearance' | 'env'>(initialTab === 'env' ? 'env' : 'appearance');
+  useEffect(() => { setTab(initialTab === 'env' ? 'env' : 'appearance'); }, [initialTab]);
   const { choice } = resolveTheme(themes, picked, def);
   const mode = useStore(s => s.colorMode);
   const system = useSystemScheme();
@@ -175,11 +209,11 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
     <Modal title="设置" sub={`${me.name} · ${isOwner ? '创建者' : '成员'}`} onClose={onClose} wide>
       <nav className="settings-tabs">
         <button className={tab === 'appearance' ? 'on' : ''} onClick={() => setTab('appearance')}><Icon name="palette" />外观</button>
-        {isOwner && <button className={tab === 'env' ? 'on' : ''} onClick={() => setTab('env')}><Icon name="terminal" />本机工具</button>}
+        <button className={tab === 'env' ? 'on' : ''} onClick={() => setTab('env')}><Icon name="terminal" />本机工具</button>
         <button onClick={() => actions.openModal('account')}><Icon name="key" />账号与密码</button>
       </nav>
 
-      {tab === 'env' ? <LocalEnvPane /> : <>
+      {tab === 'env' ? <LocalEnvPane isOwner={isOwner} myId={me.id} /> : <>
       <div className="mode-row">
         <h4>颜色模式</h4>
         <div className="seg mode-seg" role="radiogroup" aria-label="颜色模式">

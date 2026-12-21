@@ -202,35 +202,41 @@ export class Store {
     }
   }
 
-  // ---- group folders (pure sidebar organization, no directories) ----
-  listFolders(): GroupFolder[] {
-    return (this.db.prepare('SELECT id, name, sort_order, created_at FROM group_folders ORDER BY sort_order, created_at').all() as Row[])
+  // ---- per-user group folders (personal sidebar organization, independent per user) ----
+  listFolders(userId: string): GroupFolder[] {
+    return (this.db.prepare('SELECT id, name, sort_order, created_at FROM group_folders WHERE user_id = ? ORDER BY sort_order, created_at').all(userId) as Row[])
       .map(r => ({ id: String(r.id), name: String(r.name), sortOrder: Number(r.sort_order ?? 0), createdAt: Number(r.created_at) }));
   }
 
-  getFolder(id: string): GroupFolder {
-    const r = this.db.prepare('SELECT id, name, sort_order, created_at FROM group_folders WHERE id = ?').get(id) as Row | undefined;
+  getFolder(userId: string, id: string): GroupFolder {
+    const r = this.db.prepare('SELECT id, name, sort_order, created_at FROM group_folders WHERE id = ? AND user_id = ?').get(id, userId) as Row | undefined;
     if (!r) throw new HttpError(404, '分组不存在');
     return { id: String(r.id), name: String(r.name), sortOrder: Number(r.sort_order ?? 0), createdAt: Number(r.created_at) };
   }
 
-  createFolder(name: string): GroupFolder {
+  createFolder(userId: string, name: string): GroupFolder {
     const id = randomUUID();
-    const order = Number((this.db.prepare('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM group_folders').get() as Row).n);
-    this.db.prepare('INSERT INTO group_folders (id, name, sort_order, created_at) VALUES (?, ?, ?, ?)').run(id, name.trim(), order, Date.now());
-    return this.getFolder(id);
+    const order = Number((this.db.prepare('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM group_folders WHERE user_id = ?').get(userId) as Row).n);
+    this.db.prepare('INSERT INTO group_folders (id, user_id, name, sort_order, created_at) VALUES (?, ?, ?, ?, ?)').run(id, userId, name.trim(), order, Date.now());
+    return this.getFolder(userId, id);
   }
 
-  updateFolder(id: string, patch: { name?: string; sortOrder?: number }): GroupFolder {
-    const cur = this.getFolder(id);
-    this.db.prepare('UPDATE group_folders SET name = ?, sort_order = ? WHERE id = ?')
-      .run(patch.name?.trim() ?? cur.name, patch.sortOrder ?? cur.sortOrder, id);
-    return this.getFolder(id);
+  updateFolder(userId: string, id: string, patch: { name?: string; sortOrder?: number }): GroupFolder {
+    const cur = this.getFolder(userId, id);
+    this.db.prepare('UPDATE group_folders SET name = ?, sort_order = ? WHERE id = ? AND user_id = ?')
+      .run(patch.name?.trim() ?? cur.name, patch.sortOrder ?? cur.sortOrder, id, userId);
+    return this.getFolder(userId, id);
   }
 
-  deleteFolder(id: string): void {
-    this.getFolder(id);
-    this.db.prepare('DELETE FROM group_folders WHERE id = ?').run(id);
+  deleteFolder(userId: string, id: string): void {
+    this.getFolder(userId, id);
+    this.db.prepare('DELETE FROM group_folders WHERE id = ? AND user_id = ?').run(id, userId);
+  }
+
+  folderFor(groupId: string, viewerId: string): string | null {
+    if (!viewerId) return null;
+    const r = this.db.prepare('SELECT folder_id FROM user_group_folders WHERE user_id = ? AND group_id = ?').get(viewerId, groupId) as Row | undefined;
+    return r?.folder_id == null ? null : String(r.folder_id);
   }
 
   // ---- per-user, per-computer recent directories (for quick picker & project-level role scan) ----
@@ -443,7 +449,7 @@ export class Store {
     const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
     const members = this.members(id);
     return {
-      id: String(r.id), folderId: r.folder_id == null ? null : String(r.folder_id),
+      id: String(r.id), folderId: null,
       collabFlow: Number(r.collab_flow ?? 0) === 1, featureBranch: String(r.feature_branch ?? ''),
       name: String(r.name), goal: String(r.goal ?? ''), phase: Number(r.phase ?? 0), decisions: this.decisions(id),
       state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
@@ -467,9 +473,9 @@ export class Store {
       .get(groupId, Number(me.last_read_id), String(me.id)) as Row).c);
   }
 
-  // Unread count is relative to the viewing user.
+  // Unread count and personal folder assignment are relative to the viewing user.
   getGroup(id: string, viewerId: string): Group {
-    return { ...this.getGroupBase(id), unread: this.unreadFor(id, viewerId) };
+    return { ...this.getGroupBase(id), folderId: this.folderFor(id, viewerId), unread: this.unreadFor(id, viewerId) };
   }
 
   // AI members queued to run again (the runner keeps that, in memory).
@@ -841,20 +847,30 @@ export class Store {
   createGroup(input: { folderId?: string | null; name: string; permission?: PermissionTier; featureBranch?: string; collabFlow?: boolean },
     creator: { id: string; name: string }): string {
     const folderId = input.folderId ?? null;
-    if (folderId) this.getFolder(folderId);
+    if (folderId) this.getFolder(creator.id, folderId);
     const id = randomUUID();
     tx(this.db, () => {
       this.db.prepare('INSERT INTO groups (id, folder_id, name, permission, collab_flow, feature_branch, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, folderId, input.name, input.permission ?? 'default', input.collabFlow ? 1 : 0, input.featureBranch?.trim() ?? '', creator.id, Date.now());
+        .run(id, null, input.name, input.permission ?? 'default', input.collabFlow ? 1 : 0, input.featureBranch?.trim() ?? '', creator.id, Date.now());
+      if (folderId) {
+        this.db.prepare('INSERT INTO user_group_folders (user_id, group_id, folder_id) VALUES (?, ?, ?)').run(creator.id, id, folderId);
+      }
       const m = this.insertHuman(id, creator);
       this.systemMessage(id, m, `${creator.name} 创建了群聊`);
     });
     return id;
   }
 
-  setGroupFolder(groupId: string, folderId: string | null): void {
-    if (folderId) this.getFolder(folderId);
-    this.db.prepare('UPDATE groups SET folder_id = ? WHERE id = ?').run(folderId, groupId);
+  setGroupFolder(userId: string, groupId: string, folderId: string | null): void {
+    if (folderId) {
+      this.getFolder(userId, folderId);
+      this.db.prepare(
+        `INSERT INTO user_group_folders (user_id, group_id, folder_id) VALUES (?, ?, ?)
+         ON CONFLICT (user_id, group_id) DO UPDATE SET folder_id = excluded.folder_id`,
+      ).run(userId, groupId, folderId);
+    } else {
+      this.db.prepare('DELETE FROM user_group_folders WHERE user_id = ? AND group_id = ?').run(userId, groupId);
+    }
   }
 
   setCollabFlow(groupId: string, enabled: boolean, actor: Member): Message {

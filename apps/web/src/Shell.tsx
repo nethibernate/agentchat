@@ -61,14 +61,14 @@ export function Shell() {
               </button>
             );
           })}
-          {isOwner && <button className="ws-item add" title="新建分组" onClick={() => actions.openModal('folder-new')}><Icon name="plus" /></button>}
+          <button className="ws-item add" title="新建分组" onClick={() => actions.openModal('folder-new')}><Icon name="plus" /></button>
         </div>
         <div className="rail-tools">
-          <button className="rail-btn" title={isOwner ? 'AI 成员库：内置与自定义角色（指令、模型、effort、技能）' : 'AI 角色：你自己的角色（指令、模型、effort），只有你能用和修改'} onClick={() => actions.openModal('library')}><Icon name="bot" /><span>{isOwner ? 'AI 成员' : 'AI 角色'}</span></button>
+          <button className="rail-btn" title="AI 成员库：内置与自定义角色（指令、模型、effort、技能）" onClick={() => actions.openModal('library')}><Icon name="bot" /><span>AI 成员</span></button>
           <button className="rail-btn" title="我的电脑：配对本机节点、管理放行目录与默认安全防护" onClick={() => actions.openModal('computers')}><Icon name="monitor" /><span>我的电脑</span></button>
-          {isOwner && <button className="rail-btn" title="模型标签：能力、价格、速度，群主可用哪些模型，旁听判断用哪个模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>}
+          <button className="rail-btn" title="模型标签：当前电脑的可用模型、标签、群主可用范围与旁听判断模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>
           {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
-          <button className="rail-btn" title={isOwner ? '设置：外观主题、本机工具、账号' : '设置：外观主题、账号'} onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
+          <button className="rail-btn" title="设置：外观主题、本机工具、账号" onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
           {desktop?.openConnect && <ServerButton />}
           <MeButton />
         </div>
@@ -82,11 +82,11 @@ export function Shell() {
               <span className="ws-text"><b>全部群聊</b><small>{groups.length ? `${groups.length} 个群聊` : '随时建群，按 AI 绑定目录'}</small></span>
             </div>
           ) : (
-            <button className="ws-switch" title={isOwner ? '点击编辑或删除分组' : folder.name}
-              onClick={() => isOwner && actions.openModal('folder-edit')}>
+            <button className="ws-switch" title="点击编辑或删除分组"
+              onClick={() => actions.openModal('folder-edit')}>
               <span className="ws-mark">{folder.name.slice(0, 1)}</span>
               <span className="ws-text"><b>{folder.name}</b><small>{shownGroups.length} 个群聊</small></span>
-              {isOwner && <Icon name="sliders" />}
+              <Icon name="sliders" />
             </button>
           )}
           <NotificationBell />
@@ -240,7 +240,7 @@ function MeButton() {
             ))}
           </div>
           <button onClick={() => { setOpen(false); actions.openModal('settings'); }}><Icon name="palette" />外观与主题</button>
-          {me.role === 'owner' && <button onClick={() => { setOpen(false); actions.openModal('env'); }}><Icon name="terminal" />本机工具检测</button>}
+          <button onClick={() => { setOpen(false); actions.openModal('env'); }}><Icon name="terminal" />本机工具检测</button>
           <button onClick={() => { setOpen(false); actions.openModal('account'); }}><Icon name="key" />账号与密码</button>
           {desktop?.openConnect && <button title={`现在连着 ${info?.origin ?? location.origin}`} onClick={() => { setOpen(false); desktop!.openConnect!(); }}><Icon name="monitor" />切换服务器…</button>}
           <button onClick={async () => { await api('POST', '/api/logout'); location.reload(); }}><Icon name="logout" />退出登录</button>

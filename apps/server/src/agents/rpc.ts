@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { shellSafeCommand, winNeedsShell } from './cli-bin.ts';
 
 // Minimal JSON-RPC 2.0 over a child process's stdin/stdout (one JSON message
 // per line). Used for Codex `app-server` and ACP agents (Kiro, Gemini, ...).
@@ -60,8 +61,8 @@ export class StdioRpc {
       this.opts = { ...opts, trace: (dir, msg) => appendFileSync(file, JSON.stringify({ t: Date.now(), dir, msg }) + '\n') };
     }
     // npm shims on Windows are .cmd files, which only run through a shell.
-    const useShell = process.platform === 'win32' && !/\.exe$/i.test(command);
-    this.proc = spawn(command, args, { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, shell: useShell, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const useShell = winNeedsShell(command);
+    this.proc = spawn(shellSafeCommand(command, useShell), args, { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, shell: useShell, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc.stdout!.setEncoding('utf8');
     this.proc.stdout!.on('data', (d: string) => this.onData(d));
     this.proc.stderr!.setEncoding('utf8');

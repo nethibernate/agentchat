@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { ACP_AGENTS } from './acp.ts';
 import { findClaude, listClaudeModels, probeClaude } from './claude-bin.ts';
+import { findCli, shellSafeCommand, winNeedsShell } from './cli-bin.ts';
 import { AGENT_MODELS, type AgentModel, type Catalog, type ModelPrice, type Runtime, type RuntimeInfo } from '@agentchat/shared';
 import { StdioRpc } from './rpc.ts';
 import { agentEnv, registerSecret, type EnvKind } from './env.ts';
@@ -29,6 +30,7 @@ export interface ApiModelConfig {
 export interface CatalogOptions {
   detect: boolean;              // false in tests
   apiConfigFile?: string;
+  apiConfigFiles?: string[];    // checked in order (first wins on duplicate name)
   extra?: AgentModel[];         // tests add models for other runtimes
   overrides?: () => TagOverrides; // your edits to model tags and "owner may use"
 }
@@ -69,7 +71,8 @@ export const DEEPSEEK_API: ApiModelConfig = { name: 'deepseek', baseUrl: 'https:
 // Probes run with the same environment as the runtime they look for, so they
 // find the same program (Codex: PATH without WindowsApps).
 const run = (cmd: string, args: string[], ms: number, kind: EnvKind) => new Promise<{ ok: boolean; out: string }>(res => {
-  execFile(cmd, args, { timeout: ms, windowsHide: true, shell: process.platform === 'win32', env: agentEnv(kind) as NodeJS.ProcessEnv, maxBuffer: 4 * 1024 * 1024 },
+  const useShell = winNeedsShell(cmd);
+  execFile(shellSafeCommand(cmd, useShell), args, { timeout: ms, windowsHide: true, shell: useShell, env: agentEnv(kind) as NodeJS.ProcessEnv, maxBuffer: 4 * 1024 * 1024 },
     (err, stdout, stderr) => res({ ok: !err, out: String(stdout) + String(stderr) }));
 });
 
@@ -79,6 +82,7 @@ export class ModelCatalog {
   private apiConfigs = new Map<string, ApiModelConfig>();
   private refreshSeq = 0;
   private checkedAt = 0;
+  private changeListeners = new Set<(snap: Catalog) => void>();
   private probed: {
     claude: { exe: string | null; models: AgentModel[]; info: RuntimeInfo };
     codex: { models: AgentModel[]; info: RuntimeInfo } | null;
@@ -130,6 +134,20 @@ export class ModelCatalog {
     this.loadApiConfig(checkApiKeys);
   }
 
+  // Subscribe to live catalog updates (e.g. slow CLI probes finishing or local tag edits).
+  onChange(cb: (snap: Catalog) => void): () => void {
+    this.changeListeners.add(cb);
+    return () => { this.changeListeners.delete(cb); };
+  }
+
+  notifyChanged(): void {
+    if (!this.changeListeners.size) return;
+    const snap = this.snapshot();
+    for (const cb of this.changeListeners) {
+      try { cb(snap); } catch { /* listener error does not break catalog */ }
+    }
+  }
+
   // Models carry their tags (defaults + your edits) and whether the owner may use them.
   snapshot(): Catalog {
     const o = this.opts.overrides?.() ?? {};
@@ -162,6 +180,7 @@ export class ModelCatalog {
       fn();
       this.checkedAt = Date.now();
       this.rebuild(true);
+      this.notifyChanged();
     };
     // Publish each runtime as soon as its own probe finishes so a slow CLI
     // (Kiro / Antigravity) never blocks faster runtimes like Claude or Codex.
@@ -198,39 +217,50 @@ export class ModelCatalog {
   }
 
   private loadApiConfig(checkKeys: boolean): void {
-    const file = this.opts.apiConfigFile;
-    if (!file || !existsSync(file)) return;
-    let list: ApiModelConfig[] = [];
-    try { list = JSON.parse(readFileSync(file, 'utf8')) as ApiModelConfig[]; } catch { return; }
-    for (const c of list) {
-      registerSecret(c.apiKeyEnv);
-      const runtime = `api:${c.name}` as Runtime;
-      const hasKey = !checkKeys || !!process.env[c.apiKeyEnv];
-      this.runtimes = this.runtimes.filter(r => r.runtime !== runtime).concat({
-        runtime, label: `API · ${c.provider ?? c.baseUrl}`, available: hasKey, ...(hasKey ? {} : { reason: `没有设置环境变量 ${c.apiKeyEnv}` }),
-      });
-      this.models = this.models.filter(m => m.id !== c.name);
-      if (!hasKey) continue;
-      const p = c.price;
-      const validPrice = p && [p.inputPerM, p.cachedPerM, p.outputPerM].every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
-        ? { inputPerM: p.inputPerM, cachedPerM: p.cachedPerM, outputPerM: p.outputPerM, ...(p.offPeak === 'deepseek' ? { offPeak: 'deepseek' as const } : {}) } : undefined;
-      const cw = typeof c.contextWindow === 'number' && Number.isFinite(c.contextWindow) && c.contextWindow > 0 ? Math.round(c.contextWindow) : undefined;
-      const cfg: ApiModelConfig = { ...c, ...(validPrice ? { price: validPrice } : { price: undefined }), ...(cw ? { contextWindow: cw } : { contextWindow: undefined }) };
-      this.apiConfigs.set(c.name, cfg);
-      this.models.push({
-        id: c.name, model: c.model, runtime, provider: c.provider ?? 'API', client: `API · ${c.model}`,
-        efforts: c.efforts ?? [], defaultEffort: c.efforts?.[Math.floor((c.efforts.length - 1) / 2)] ?? '',
-        ...(validPrice ? { price: validPrice } : {}),
-      });
+    const files = [
+      ...(this.opts.apiConfigFiles ?? []),
+      ...(this.opts.apiConfigFile ? [this.opts.apiConfigFile] : []),
+    ].filter((f, i, a) => f && a.indexOf(f) === i);
+    const seen = new Set<string>();
+    for (const file of files) {
+      if (!existsSync(file)) continue;
+      let list: ApiModelConfig[] = [];
+      try { list = JSON.parse(readFileSync(file, 'utf8')) as ApiModelConfig[]; } catch { continue; }
+      if (!Array.isArray(list)) continue;
+      for (const c of list) {
+        if (!c?.name || seen.has(c.name)) continue;
+        seen.add(c.name);
+        registerSecret(c.apiKeyEnv);
+        const runtime = `api:${c.name}` as Runtime;
+        const hasKey = !checkKeys || !!process.env[c.apiKeyEnv];
+        this.runtimes = this.runtimes.filter(r => r.runtime !== runtime).concat({
+          runtime, label: `API · ${c.provider ?? c.baseUrl}`, available: hasKey, ...(hasKey ? {} : { reason: `没有设置环境变量 ${c.apiKeyEnv}` }),
+        });
+        this.models = this.models.filter(m => m.id !== c.name);
+        if (!hasKey) continue;
+        const p = c.price;
+        const validPrice = p && [p.inputPerM, p.cachedPerM, p.outputPerM].every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+          ? { inputPerM: p.inputPerM, cachedPerM: p.cachedPerM, outputPerM: p.outputPerM, ...(p.offPeak === 'deepseek' ? { offPeak: 'deepseek' as const } : {}) } : undefined;
+        const cw = typeof c.contextWindow === 'number' && Number.isFinite(c.contextWindow) && c.contextWindow > 0 ? Math.round(c.contextWindow) : undefined;
+        const cfg: ApiModelConfig = { ...c, ...(validPrice ? { price: validPrice } : { price: undefined }), ...(cw ? { contextWindow: cw } : { contextWindow: undefined }) };
+        this.apiConfigs.set(c.name, cfg);
+        this.models.push({
+          id: c.name, model: c.model, runtime, provider: c.provider ?? 'API', client: `API · ${c.model}`,
+          efforts: c.efforts ?? [], defaultEffort: c.efforts?.[Math.floor((c.efforts.length - 1) / 2)] ?? '',
+          ...(validPrice ? { price: validPrice } : {}),
+        });
+      }
     }
   }
 
   private async detectCodex(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
     const info: RuntimeInfo = { runtime: 'codex', label: 'Codex CLI', available: false };
-    const ver = await run('codex', ['--version'], 15000, 'codex');
+    const env = agentEnv('codex');
+    const cmd = findCli('codex', { env }) ?? 'codex';
+    const ver = await run(cmd, ['--version'], 15000, 'codex');
     if (!ver.ok) return { models: [], info: { ...info, reason: '没有安装 Codex CLI' } };
     const version = /(\d+(?:\.\d+)+)/.exec(ver.out)?.[1];
-    const rpc = new StdioRpc('codex', ['app-server'], { env: agentEnv('codex') });
+    const rpc = new StdioRpc(cmd, ['app-server'], { env });
     try {
       await rpc.request('initialize', { clientInfo: { name: 'agentchat', title: 'AgentChat', version: '0.1' }, capabilities: { experimentalApi: true, requestAttestation: false } }, 30000);
       rpc.notify('initialized', {});
@@ -256,10 +286,12 @@ export class ModelCatalog {
   private async detectAntigravity(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
     const info: RuntimeInfo = { runtime: 'acp:antigravity', label: 'Antigravity CLI', available: false };
     const cfg = ACP_AGENTS.antigravity!;
-    const ver = await run(cfg.command, ['--version'], 15000, 'acp');
+    const env = agentEnv('acp');
+    const cmd = findCli('agy', { env }) ?? cfg.command;
+    const ver = await run(cmd, ['--version'], 15000, 'acp');
     if (!ver.ok) return { models: [], info: { ...info, reason: '没有安装 Antigravity CLI（agy）' } };
     const version = /(\d+(?:\.\d+)+)/.exec(ver.out)?.[1];
-    const rpc = new StdioRpc(cfg.command, cfg.args, { cwd: tmpdir(), env: agentEnv('acp') });
+    const rpc = new StdioRpc(cmd, cfg.args, { cwd: tmpdir(), env });
     try {
       cfg.prepare?.();
       const init = await rpc.request<{ authMethods?: unknown[] }>('initialize', {
@@ -289,10 +321,12 @@ export class ModelCatalog {
 
   private async detectKiro(): Promise<{ models: AgentModel[]; info: RuntimeInfo }> {
     const info: RuntimeInfo = { runtime: 'acp:kiro', label: 'Kiro CLI', available: false };
-    let r = await run('kiro-cli', ['chat', '--list-models'], 30000, 'acp');
+    const env = agentEnv('acp');
+    const cmd = findCli('kiro-cli', { env }) ?? 'kiro-cli';
+    let r = await run(cmd, ['chat', '--list-models'], 30000, 'acp');
     if (!r.ok && !/not recognized|ENOENT|找不到/i.test(r.out)) {
       await new Promise(res => setTimeout(res, 3000));
-      r = await run('kiro-cli', ['chat', '--list-models'], 30000, 'acp');
+      r = await run(cmd, ['chat', '--list-models'], 30000, 'acp');
     }
     if (!r.ok) return { models: [], info: { ...info, reason: /not recognized|ENOENT|找不到/i.test(r.out) ? '没有安装 Kiro CLI' : `Kiro 无法列出模型：${r.out.trim().slice(0, 120)}` } };
     const models: AgentModel[] = [];

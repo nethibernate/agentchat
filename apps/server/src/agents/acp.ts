@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type ApprovalRequest, type TurnRequest } from './adapter.ts';
+import { findCli, type CliName } from './cli-bin.ts';
 import { agentEnv } from './env.ts';
 import { textToolGuide } from './group-tools.ts';
 import { costOf, creditCostUsd, priceFor } from './model-meta.ts';
@@ -125,7 +126,11 @@ class AcpTurn {
     this.cwd = (req.editsAllowed && req.writableDirs.find(d => req.cwds.includes(d))) || req.cwds[0]!;
     const args = [...cfg.args, ...(cfg.modelFlag && req.model ? [cfg.modelFlag, req.model] : [])];
     cfg.prepare?.();
-    this.rpc = new StdioRpc(cfg.command, args, { cwd: this.cwd, env: agentEnv('acp') });
+    const env = agentEnv('acp');
+    const resolvedCmd = (cfg.command === 'agy' || cfg.command === 'kiro-cli')
+      ? (findCli(cfg.command as CliName, { env }) ?? cfg.command)
+      : cfg.command;
+    this.rpc = new StdioRpc(resolvedCmd, args, { cwd: this.cwd, env });
     this.rpc.onNotification((m, p) => this.onNotification(m, p));
     this.rpc.onRequest((m, p) => this.onRequest(m, p));
     req.signal.addEventListener('abort', this.onAbort);

@@ -18,6 +18,19 @@ contextBridge.exposeInMainWorld('agentchat', {
     unpair: () => ipcRenderer.invoke('node', { op: 'unpair' }),
     disallow: (dir: string) => ipcRenderer.invoke('node', { op: 'disallow', dir }),
   },
+  // Direct local-machine capabilities (never routed through a remote Hub).
+  local: {
+    checkEnv: (refresh = false, immediate = false) => ipcRenderer.invoke('local', { op: 'env', refresh, immediate }),
+    models: (refresh = false, immediate = false) => ipcRenderer.invoke('local', { op: 'models', refresh, immediate }),
+    setModelTags: (id: string, body: Record<string, unknown>) => ipcRenderer.invoke('local', { op: 'setModelTags', id, body }),
+    setListenModel: (value: string) => ipcRenderer.invoke('local', { op: 'setListenModel', value }),
+    claudeSubagents: () => ipcRenderer.invoke('local', { op: 'claudeSubagents' }),
+    onModelsChanged: (cb: () => void) => {
+      const fn = () => cb();
+      ipcRenderer.on('local-models-changed', fn);
+      return () => { ipcRenderer.removeListener('local-models-changed', fn); };
+    },
+  },
   // Current server identity (local vs remote Hub) for header/sidebar badge.
   serverInfo: () => ipcRenderer.invoke('server-info'),
   // Switch back to the in-window server launcher page.

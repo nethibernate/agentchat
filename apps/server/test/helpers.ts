@@ -62,7 +62,7 @@ export async function startServer(opts: ServerOptions = {}) {
   mkdirSync(join(repo, '.git'), { recursive: true });
   const plain = join(dir, 'plain');
   mkdirSync(plain, { recursive: true });
-  const { app, db, runner, share } = await buildApp({
+  const { app, db, runner, share, nodes } = await buildApp({
     dbFile: join(dir, 'test.db'), adapters: opts.adapters, extraModels: opts.extraModels, detectRuntimes: false,
     lanAddresses: opts.lanAddresses ?? (() => []), envHost: opts.envHost, globalDefsDir: join(dir, 'global-defs'), themesDir: join(dir, 'themes'),
     triage: opts.triage, worktreeRoot: opts.worktreeRoot ?? join(dir, 'wt'),
@@ -75,5 +75,5 @@ export async function startServer(opts: ServerOptions = {}) {
   await app.listen({ port: opts.port ?? 0, host: '127.0.0.1' });
   const port = (app.server.address() as AddressInfo).port;
   const base = `http://127.0.0.1:${port}`;
-  return { app, runner, share, dir, base, port, repo, plain, client: (b = base) => new Client(b) };
+  return { app, runner, share, nodes, dir, base, port, repo, plain, client: (b = base) => new Client(b) };
 }

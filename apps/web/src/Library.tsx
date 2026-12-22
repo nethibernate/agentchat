@@ -65,6 +65,10 @@ const TEMPLATES: { key: string; id: string; fields: AgentDefFields; instructions
     key: '文档', id: 'writer', fields: { name: '文档', description: '维护 README、接口文档和变更说明', models: [], tier: 'standard', effort: 'low', skills: [], access: 'write', avatar: 'cloud' },
     instructions: '你负责文档。改动合并后更新 README 和相关文档，用简洁的中文写清用法和注意事项。',
   },
+  {
+    key: 'Git专员', id: 'git', fields: { name: 'Git专员', description: '专注 Git 分支管理、规范提交、合并/变基、冲突排查与发布整理', models: [], tier: 'strong', effort: 'medium', skills: [], access: 'write', avatar: 'taro' },
+    instructions: '你专门负责 Git 操作（分支、暂存提交、merge/rebase/cherry-pick、冲突处理、tag 与变更整理），不擅自改业务逻辑。\n- 写操作前先用 git status / git branch -vv 核对当前仓库与分支状态。\n- 涉及 force push、reset --hard、clean、删未合并分支等不可逆操作前，先说明影响并 @ 人类确认。\n- 按功能原子化提交，不提交临时文件或凭据；完成后汇报仓库、分支、commit SHA 和推送状态。',
+  },
 ];
 
 export async function toBase64(f: File): Promise<string> {

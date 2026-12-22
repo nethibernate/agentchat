@@ -48,6 +48,8 @@ contextBridge.exposeInMainWorld('agentchat', {
     themes: () => ipcRenderer.invoke('local', { op: 'themes' }),
     setTheme: (theme: unknown) => ipcRenderer.invoke('local', { op: 'setTheme', theme }),
     setColorMode: (mode: string) => ipcRenderer.invoke('local', { op: 'setColorMode', mode }),
+    setFolderNav: (mode: string) => ipcRenderer.invoke('local', { op: 'setFolderNav', mode }),
+    setRailCollapsed: (collapsed: boolean) => ipcRenderer.invoke('local', { op: 'setRailCollapsed', collapsed }),
     installTheme: (body: { name: string; data: string; overwrite?: boolean; dryRun?: boolean }) => ipcRenderer.invoke('local', { op: 'installTheme', body }),
     removeTheme: (id: string) => ipcRenderer.invoke('local', { op: 'removeTheme', id }),
     larkAvailable: () => ipcRenderer.invoke('local', { op: 'larkAvailable' }),

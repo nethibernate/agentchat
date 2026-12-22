@@ -309,10 +309,34 @@ function describePeerHubTests() {
     // Alice's folder assignment is untouched!
     assert.equal((await getG(h.owner, gid)).folderId, aliceFolderId);
 
-    // Bob renames and deletes his folder → Bob's group returns to ungrouped, Alice's stays in Alice's folder.
-    const ren = await bob.req('PATCH', `/api/folders/${bobFolderId}`, { name: 'Bob-已改名' });
+    // Bob renames, updates color/icon, clears them, and deletes his folder → Bob's group returns to ungrouped, Alice's stays in Alice's folder.
+    const ren = await bob.req('PATCH', `/api/folders/${bobFolderId}`, { name: 'Bob-已改名', color: 'amber', icon: '👑' });
     assert.equal(ren.status, 200);
     assert.equal(ren.data.folder.name, 'Bob-已改名');
+    assert.equal(ren.data.folder.color, 'amber');
+    assert.equal(ren.data.folder.icon, '👑');
+
+    // Invalid color, control-char icon, or >2 grapheme icon rejected with 400; complex ZWJ/VS16 emoji allowed.
+    assert.equal((await bob.req('PATCH', `/api/folders/${bobFolderId}`, { color: 'neon' })).status, 400);
+    assert.equal((await bob.req('PATCH', `/api/folders/${bobFolderId}`, { icon: 'bad\nicon' })).status, 400);
+    assert.equal((await bob.req('PATCH', `/api/folders/${bobFolderId}`, { icon: '三个字' })).status, 400);
+    assert.equal((await bob.req('PATCH', `/api/folders/${bobFolderId}`, { icon: 'ABCD' })).status, 400);
+    const zwj = await bob.req('PATCH', `/api/folders/${bobFolderId}`, { icon: '👨‍💻' });
+    assert.equal(zwj.status, 200);
+    assert.equal(zwj.data.folder.icon, '👨‍💻');
+
+    // Explicitly clearing color/icon returns them to null without touching name.
+    const clr = await bob.req('PATCH', `/api/folders/${bobFolderId}`, { color: null, icon: '' });
+    assert.equal(clr.status, 200);
+    assert.equal(clr.data.folder.name, 'Bob-已改名');
+    assert.equal(clr.data.folder.color, null);
+    assert.equal(clr.data.folder.icon, null);
+
+    // Creating a folder directly with color and icon persists them.
+    const colored = await bob.req('POST', '/api/folders', { name: 'kingdomtd', color: 'teal', icon: '🏰' });
+    assert.equal(colored.status, 200);
+    assert.equal(colored.data.folder.color, 'teal');
+    assert.equal(colored.data.folder.icon, '🏰');
 
     assert.equal((await bob.req('DELETE', `/api/folders/${bobFolderId}`)).status, 200);
     assert.equal((await getG(bob, gid)).folderId, null);
@@ -354,8 +378,8 @@ function describePeerHubTests() {
     pre.close();
 
     const upgraded = openDb(rawFile);
-    const fRow = upgraded.prepare('SELECT user_id FROM group_folders WHERE id = ?').get('f-legacy') as { user_id: string };
-    assert.equal(fRow.user_id, 'u-owner');
+    const fRow = upgraded.prepare('SELECT user_id, color, icon FROM group_folders WHERE id = ?').get('f-legacy') as { user_id: string; color: string | null; icon: string | null };
+    assert.deepEqual({ ...fRow }, { user_id: 'u-owner', color: null, icon: null });
     const mapRow = upgraded.prepare('SELECT folder_id FROM user_group_folders WHERE user_id = ? AND group_id = ?').get('u-owner', 'g-legacy') as { folder_id: string };
     assert.equal(mapRow.folder_id, 'f-legacy');
     const gLegacy = upgraded.prepare('SELECT budget_custom, turn_budget_custom, max_rounds FROM groups WHERE id = ?').get('g-legacy') as { budget_custom: number; turn_budget_custom: number; max_rounds: number | null };
@@ -775,4 +799,38 @@ test('createLocalUiHandler serves UI & local themes strictly from disk and only 
     { url: 'http://remote-hub:8787/api/not-mod', noRedirect: true },
     { url: 'https://example.com/pic.png', noRedirect: undefined },
   ]);
+});
+
+test('localOps persists folderNav (default tree) and railCollapsed alongside theme and colorMode', async () => {
+  const dir = mkTmp('agentchat-uiprefs-');
+  const prefs = new FileModelPrefs(dir);
+  const catalog = new ModelCatalog({ detect: false });
+  const localOps = createLocalOps({ catalog, adapters: {}, prefs, dataDir: dir });
+
+  // Defaults: folderNav='tree' (Mode D), railCollapsed=false, configured=false.
+  const init = localOps.getThemes();
+  assert.equal(init.folderNav, 'tree');
+  assert.equal(init.railCollapsed, false);
+  assert.equal(init.configured, false);
+
+  // Setting colorMode and theme preserves default folderNav/railCollapsed.
+  await localOps.dispatch('setColorMode', { mode: 'dark' });
+  await localOps.dispatch('setFolderNav', { mode: 'rail' });
+  await localOps.dispatch('setRailCollapsed', { collapsed: true });
+
+  const after = localOps.getThemes();
+  assert.equal(after.colorMode, 'dark');
+  assert.equal(after.folderNav, 'rail');
+  assert.equal(after.railCollapsed, true);
+  assert.equal(after.configured, true);
+
+  // Subsequent colorMode change must NOT clobber folderNav or railCollapsed.
+  await localOps.dispatch('setColorMode', { mode: 'light' });
+  const reloaded = new FileModelPrefs(dir).getUiPrefs();
+  assert.equal(reloaded.colorMode, 'light');
+  assert.equal(reloaded.folderNav, 'rail');
+  assert.equal(reloaded.railCollapsed, true);
+
+  // Invalid folderNav rejected.
+  await assert.rejects(() => localOps.dispatch('setFolderNav', { mode: 'pills' }));
 });

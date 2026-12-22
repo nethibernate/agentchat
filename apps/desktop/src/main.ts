@@ -549,7 +549,7 @@ ipcMain.handle('node', async (e, a: { op: string; code?: string; dir?: string; u
 // executed on this computer via IPC, never bounced through a remote Hub.
 const LOCAL_OPS = new Set([
   'env', 'models', 'setModelTags', 'setListenModel', 'claudeSubagents',
-  'themes', 'setTheme', 'setColorMode', 'installTheme', 'removeTheme',
+  'themes', 'setTheme', 'setColorMode', 'setFolderNav', 'setRailCollapsed', 'installTheme', 'removeTheme',
   'larkAvailable', 'larkFetchDoc',
 ]);
 ipcMain.handle('local', async (
@@ -563,6 +563,7 @@ ipcMain.handle('local', async (
     value?: string;
     theme?: unknown;
     mode?: string;
+    collapsed?: boolean;
     url?: string;
   },
 ) => {
@@ -580,6 +581,7 @@ ipcMain.handle('local', async (
     ...(a.value !== undefined ? { value: String(a.value) } : {}),
     ...(a.theme !== undefined ? { theme: a.theme } : {}),
     ...(a.mode !== undefined ? { mode: String(a.mode) } : {}),
+    ...(a.collapsed !== undefined ? { collapsed: !!a.collapsed } : {}),
     ...(a.url !== undefined ? { url: String(a.url) } : {}),
   };
   const onLocalServer = !!local && (launcher || from === local.origin);

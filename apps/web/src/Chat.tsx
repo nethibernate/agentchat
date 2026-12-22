@@ -262,8 +262,8 @@ function MoveFolderModal({ g, onClose }: { g: Group; onClose: () => void }) {
       <div className="field">
         <label>所属分组</label>
         <select value={folderId} onChange={e => setFolderId(e.target.value)}>
-          <option value="">不分组（仅在「全部群聊」中显示）</option>
-          {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+          <option value="">不分组（归入「未分组」/ 全部群聊）</option>
+          {folders.map(f => <option key={f.id} value={f.id}>{f.icon ? `${f.icon} ${f.name}` : f.name}</option>)}
         </select>
       </div>
       {error && <div className="error">{error}</div>}

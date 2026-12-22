@@ -575,6 +575,11 @@ const MIGRATIONS: string[] = [
   UPDATE groups SET budget_custom = 1 WHERE budget_usd != 20;
   UPDATE groups SET turn_budget_custom = 1 WHERE turn_budget_usd != 5;
   `,
+  // v32 → v33: optional personal folder color tag and emoji icon.
+  `
+  ALTER TABLE group_folders ADD COLUMN color TEXT;
+  ALTER TABLE group_folders ADD COLUMN icon TEXT;
+  `,
 ];
 
 export function openDb(file: string): DB {

@@ -1,10 +1,11 @@
-import type { Group, Message } from '@agentchat/shared';
+import type { Group, GroupFolder, Message, ThemeLayout } from '@agentchat/shared';
 import { actions, useStore } from './store.ts';
 import { plainLine } from './RichText.tsx';
 import { InboxRow, itemsOf } from './Attention.tsx';
 import { Avatar, Mosaic, when } from './parts.tsx';
 import { STATE_TEXT } from './GroupHeader.tsx';
 import { Icon } from './Icon.tsx';
+import { assignFolderColors } from './folder-ui.ts';
 import { useLayout } from './theme/ThemeProvider.tsx';
 
 // The groups of the current workspace, in the shape the theme picks:
@@ -26,7 +27,7 @@ export function preview(g: Group, m: Message | null): string {
 }
 
 // What the list says under a group's name: what waits for me first, else who is working, else the last message.
-function lastLine(g: Group): string {
+export function lastLine(g: Group): string {
   const items = itemsOf(g);
   const a = items.filter(i => i.kind === 'approval').length, q = items.length - a;
   if (a) return `${a} 个请求等你批准`;
@@ -58,59 +59,51 @@ function Badge({ g }: { g: Group }) {
   return null;
 }
 
-export function GroupList({ groups }: { groups: Group[] }) {
-  const { groupList, attention } = useLayout();
-  const active = useStore(s => s.activeGroup);
-  const inbox = useStore(s => s.inbox);
-  const sorted = sortGroups(groups);
+function GroupItemRows({
+  groups, groupList, active, inbox,
+}: {
+  groups: Group[];
+  groupList: ThemeLayout['groupList'];
+  active: string | null;
+  inbox: boolean;
+}) {
   const on = (g: Group) => g.id === active && !inbox;
   const open = (g: Group) => actions.openGroup(g.id);
 
   if (groupList === 'grouped') {
-    const sections = (['need-user', 'running', 'idle', 'done'] as const).map(s => [s, sorted.filter(g => g.state === s)] as const).filter(([, l]) => l.length);
     return (
-      <ul className="group-list list-grouped">
-        {attention.includes('inbox') && <InboxRow />}
-        {sections.map(([s, list]) => (
-          <li key={s} className="g-sec-wrap">
-            <div className="g-sec">{s === 'need-user' ? '等你处理' : STATE_TEXT[s]}</div>
-            <ul>
-              {list.map(g => (
-                <li key={g.id} className={`g ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)}>
-                  <i className="g-dot" /><span className="g-name">{g.name}</span>
-                  <span className="g-time">{g.lastMessage ? when(g.lastMessage.createdAt) : ''}</span>
-                  <span className="g-last">{lastLine(g)}</span>
-                  {g.unread > 0 && <span className="badge">{g.unread}</span>}
-                </li>
-              ))}
-            </ul>
+      <>
+        {groups.map(g => (
+          <li key={g.id} className={`g ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)}>
+            <i className="g-dot" /><span className="g-name">{g.name}</span>
+            <span className="g-time">{g.lastMessage ? when(g.lastMessage.createdAt) : ''}</span>
+            <span className="g-last">{lastLine(g)}</span>
+            {g.unread > 0 && <span className="badge">{g.unread}</span>}
           </li>
         ))}
-      </ul>
+      </>
     );
   }
 
   if (groupList === 'tree') {
     const glyph = (g: Group) => g.state === 'running' ? <span className="spin" /> : g.state === 'need-user' ? (g.approvals?.length ? '●' : '?') : g.state === 'done' ? <Icon name="check" /> : '○';
     return (
-      <ul className="group-list list-tree">
-        {attention.includes('inbox') && <InboxRow />}
-        {sorted.map(g => (
+      <>
+        {groups.map(g => (
           <li key={g.id} className={`row ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)} title={lastLine(g)}>
             <span className="st">{glyph(g)}</span><span className="nm">{g.name}</span>
             {g.state === 'need-user' && itemsOf(g).length > 0 && <span className="meta">{g.approvals?.length ? `${g.approvals.length} 待批` : '等回答'}</span>}
             {g.unread > 0 && <span className="ub">{g.unread}</span>}
           </li>
         ))}
-      </ul>
+      </>
     );
   }
 
   if (groupList === 'cards') {
     return (
-      <ul className="group-list list-cards">
-        {attention.includes('inbox') && <InboxRow />}
-        {sorted.map(g => (
+      <>
+        {groups.map(g => (
           <li key={g.id} className={`gc ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)}>
             <div className="gc-top"><b>{g.name}</b><Badge g={g} />{!['need-user', 'running', 'done'].includes(g.state) && <span className="g-label">空闲</span>}{g.unread > 0 && <span className="badge">{g.unread}</span>}</div>
             <div className="gc-last">{lastLine(g)}</div>
@@ -122,14 +115,13 @@ export function GroupList({ groups }: { groups: Group[] }) {
             )}
           </li>
         ))}
-      </ul>
+      </>
     );
   }
 
   return (
-    <ul className="group-list list-conversations">
-      {attention.includes('inbox') && <InboxRow />}
-      {sorted.map(g => (
+    <>
+      {groups.map(g => (
         <li key={g.id} className={`cv ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)}>
           <Mosaic g={g} />
           <span className="cv-name"><span className="cv-n">{g.name}</span><Badge g={g} /></span>
@@ -139,6 +131,163 @@ export function GroupList({ groups }: { groups: Group[] }) {
           <Progress g={g} />
         </li>
       ))}
+    </>
+  );
+}
+
+export function GroupList({ groups }: { groups: Group[] }) {
+  const { groupList, attention } = useLayout();
+  const active = useStore(s => s.activeGroup);
+  const inbox = useStore(s => s.inbox);
+  const sorted = sortGroups(groups);
+
+  if (groupList === 'grouped') {
+    const sections = (['need-user', 'running', 'idle', 'done'] as const).map(s => [s, sorted.filter(g => g.state === s)] as const).filter(([, l]) => l.length);
+    return (
+      <ul className="group-list list-grouped">
+        {attention.includes('inbox') && <InboxRow />}
+        {sections.map(([s, list]) => (
+          <li key={s} className="g-sec-wrap">
+            <div className="g-sec">{s === 'need-user' ? '等你处理' : STATE_TEXT[s]}</div>
+            <ul><GroupItemRows groups={list} groupList="grouped" active={active} inbox={inbox} /></ul>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
+  return (
+    <ul className={`group-list list-${groupList}`}>
+      {attention.includes('inbox') && <InboxRow />}
+      <GroupItemRows groups={sorted} groupList={groupList} active={active} inbox={inbox} />
+    </ul>
+  );
+}
+
+export const UNGROUPED_KEY = '__ungrouped__';
+
+export function FolderTreeGroupList({
+  groups,
+  folders,
+  query,
+  collapsed,
+  onToggle,
+  onEditFolder,
+  onNewGroupInFolder,
+}: {
+  groups: Group[];
+  folders: GroupFolder[];
+  query: string;
+  collapsed: Record<string, boolean>;
+  onToggle: (key: string) => void;
+  onEditFolder: (folder: GroupFolder) => void;
+  onNewGroupInFolder: (folderId: string | null) => void;
+}) {
+  const { groupList, attention } = useLayout();
+  const active = useStore(s => s.activeGroup);
+  const inbox = useStore(s => s.inbox);
+  const colors = assignFolderColors(folders);
+  const q = query.trim().toLowerCase();
+  const matchGroup = (g: Group) => !q || g.name.toLowerCase().includes(q) || lastLine(g).toLowerCase().includes(q);
+  const folderIds = new Set(folders.map(f => f.id));
+
+  let visibleSections = 0;
+  const folderNodes = folders.map(f => {
+    const allIn = groups.filter(g => g.folderId === f.id);
+    const folderMatch = !!q && f.name.toLowerCase().includes(q);
+    const shown = q ? (folderMatch ? allIn : allIn.filter(matchGroup)) : allIn;
+    if (q && !folderMatch && !shown.length) return null;
+    visibleSections++;
+    const closed = !q && !!collapsed[f.id];
+    const color = colors.get(f.id) ?? 'blue';
+    const statList = q ? shown : allIn;
+    const need = statList.filter(g => g.state === 'need-user').length;
+    const unread = statList.reduce((n, g) => n + g.unread, 0);
+    const busy = statList.filter(g => g.state === 'running').length;
+    const sorted = sortGroups(shown);
+    return (
+      <li key={f.id} className="ft-sec">
+        <div className={`ft-head ${closed ? 'closed' : ''}`}>
+          <button type="button" className="ft-toggle" aria-expanded={!closed}
+            title={`${f.name}（${statList.length} 个群聊${need ? ` · ${need} 个待处理` : ''}）`}
+            onClick={() => onToggle(f.id)}>
+            <Icon name={closed ? 'right' : 'down'} className="ft-caret" />
+            {f.icon ? <span className="ft-ico">{f.icon}</span> : <i className={`ft-dot fc-${color}`} />}
+            <span className="ft-name">{f.name}</span>
+            {need > 0 && <span className="ft-attn" title={`${need} 个群等你处理`}>{need}</span>}
+            {need === 0 && unread > 0 && closed && <i className="ft-unread-dot" title={`${unread} 条未读`} />}
+            {need === 0 && busy > 0 && closed && <span className="spin ft-spin" title={`${busy} 个群处理中`} />}
+            <span className="ft-cnt">{statList.length}</span>
+          </button>
+          <span className="ft-acts">
+            <button type="button" className="ft-act" title={`在「${f.name}」新建群聊`} aria-label={`在「${f.name}」新建群聊`}
+              onClick={() => onNewGroupInFolder(f.id)}><Icon name="plus" /></button>
+            <button type="button" className="ft-act" title={`编辑或删除「${f.name}」`} aria-label={`编辑或删除「${f.name}」`}
+              onClick={() => onEditFolder(f)}><Icon name="edit" /></button>
+          </span>
+        </div>
+        {!closed && (
+          sorted.length > 0 ? (
+            <ul className="ft-children">
+              <GroupItemRows groups={sorted} groupList={groupList} active={active} inbox={inbox} />
+            </ul>
+          ) : (
+            <div className="ft-empty">
+              <span>暂无群聊</span>
+              <button type="button" className="link-btn" onClick={() => onNewGroupInFolder(f.id)}>新建</button>
+            </div>
+          )
+        )}
+      </li>
+    );
+  });
+
+  const allUngrouped = groups.filter(g => !g.folderId || !folderIds.has(g.folderId));
+  const shownUngrouped = q ? allUngrouped.filter(matchGroup) : allUngrouped;
+  let ungroupedNode = null;
+  if (shownUngrouped.length > 0) {
+    visibleSections++;
+    const closed = !q && !!collapsed[UNGROUPED_KEY];
+    const statList = q ? shownUngrouped : allUngrouped;
+    const need = statList.filter(g => g.state === 'need-user').length;
+    const unread = statList.reduce((n, g) => n + g.unread, 0);
+    const busy = statList.filter(g => g.state === 'running').length;
+    const sorted = sortGroups(shownUngrouped);
+    ungroupedNode = (
+      <li key={UNGROUPED_KEY} className="ft-sec ungrouped">
+        <div className={`ft-head ${closed ? 'closed' : ''}`}>
+          <button type="button" className="ft-toggle" aria-expanded={!closed}
+            title={`未分组（${statList.length} 个群聊）`}
+            onClick={() => onToggle(UNGROUPED_KEY)}>
+            <Icon name={closed ? 'right' : 'down'} className="ft-caret" />
+            <span className="ft-name muted">未分组</span>
+            {need > 0 && <span className="ft-attn" title={`${need} 个群等你处理`}>{need}</span>}
+            {need === 0 && unread > 0 && closed && <i className="ft-unread-dot" title={`${unread} 条未读`} />}
+            {need === 0 && busy > 0 && closed && <span className="spin ft-spin" title={`${busy} 个群处理中`} />}
+            <span className="ft-cnt">{statList.length}</span>
+          </button>
+          <span className="ft-acts">
+            <button type="button" className="ft-act" title="新建未分组群聊" aria-label="新建未分组群聊"
+              onClick={() => onNewGroupInFolder(null)}><Icon name="plus" /></button>
+          </span>
+        </div>
+        {!closed && (
+          <ul className="ft-children">
+            <GroupItemRows groups={sorted} groupList={groupList} active={active} inbox={inbox} />
+          </ul>
+        )}
+      </li>
+    );
+  }
+
+  return (
+    <ul className={`group-list list-${groupList} folder-tree`}>
+      {attention.includes('inbox') && <InboxRow />}
+      {folderNodes}
+      {ungroupedNode}
+      {q && visibleSections === 0 && (
+        <li className="ft-no-match">没有匹配「{query.trim()}」的分组或群聊</li>
+      )}
     </ul>
   );
 }

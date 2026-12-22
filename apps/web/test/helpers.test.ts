@@ -23,6 +23,7 @@ const {
   buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
   sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
 } = await import('../src/member-draft.ts');
+const { assignFolderColors, computeFolderCodes } = await import('../src/folder-ui.ts');
 
 const mkGroup = (over: Partial<Group> = {}): Group => ({
   id: 'g1', folderId: null, collabFlow: false, featureBranch: '', name: '测试群', goal: '', phase: 0,
@@ -303,4 +304,64 @@ test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, an
     ],
   });
   assert.equal('ownerIndex' in buildCreateGroupMembersPayload(createItems, [], 'missing-uid'), false);
+});
+
+test('folder-ui: disambiguated monograms and distinct auto color assignment', () => {
+  // Same-prefix English & CJK folders disambiguate cleanly.
+  const codes = computeFolderCodes([
+    { id: 'kr', name: 'kingrush' },
+    { id: 'kt', name: 'kingdomtd' },
+    { id: 'ks', name: 'king-tools' },
+    { id: 'c1', name: '核心功能' },
+    { id: 'c2', name: '核心排查' },
+  ]);
+  assert.equal(codes.get('kr'), 'Kr');
+  assert.equal(codes.get('kt'), 'Kd');
+  assert.equal(codes.get('ks'), 'KT');
+  assert.equal(codes.get('c1'), '核功');
+  assert.equal(codes.get('c2'), '核排');
+
+  // Three-way prefix collision resolves all three distinctly.
+  const three = computeFolderCodes([
+    { id: 'a', name: 'kingrush' },
+    { id: 'b', name: 'kingdomtd' },
+    { id: 'c', name: 'kingdata' },
+  ]);
+  assert.equal(new Set([three.get('a'), three.get('b'), three.get('c')]).size, 3);
+
+  // Prefix + duplicate names terminate cleanly; separators are skipped and ASCII initials stay capitalized with CJK.
+  const edge = computeFolderCodes([
+    { id: 'p1', name: 'king' },
+    { id: 'p2', name: 'kingrush' },
+    { id: 'd1', name: 'same' },
+    { id: 'd2', name: 'same' },
+    { id: 's1', name: 'v1_server' },
+    { id: 's2', name: 'v10_server' },
+    { id: 'h1', name: 'a-b' },
+    { id: 'h2', name: 'a--b' },
+    { id: 'm1', name: 'k1客户端' },
+    { id: 'm2', name: 'k1服务端' },
+  ]);
+  assert.equal(edge.get('p1'), 'Kg');
+  assert.equal(edge.get('p2'), 'Kr');
+  assert.equal(edge.get('d1'), 'Sa');
+  assert.equal(edge.get('d2'), 'Sa');
+  assert.equal(edge.get('s1'), 'Vs');
+  assert.equal(edge.get('s2'), 'V0');
+  assert.equal(edge.get('h1'), 'AB');
+  assert.equal(edge.get('h2'), 'AB');
+  assert.equal(edge.get('m1'), 'K客');
+  assert.equal(edge.get('m2'), 'K服');
+
+  // Auto colors respect explicit picks and avoid collisions across siblings.
+  const colors = assignFolderColors([
+    { id: 'kr', name: 'kingrush', color: 'rose' },
+    { id: 'kt', name: 'kingdomtd', color: null },
+    { id: 'ks', name: 'king-tools', color: undefined },
+    { id: 'c1', name: '核心功能', color: null },
+    { id: 'c2', name: '核心排查', color: null },
+    { id: 'c3', name: '日常杂项', color: null },
+  ]);
+  assert.equal(colors.get('kr'), 'rose');
+  assert.equal(new Set(colors.values()).size, 6);
 });

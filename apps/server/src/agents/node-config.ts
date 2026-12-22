@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import type { AgentModel, ColorMode, ListenModelState, ModelTags, ThemeChoice } from '@agentchat/shared';
+import type { AgentModel, ColorMode, FolderNavMode, ListenModelState, ModelTags, ThemeChoice } from '@agentchat/shared';
 import type { AgentAdapter } from './adapter.ts';
 import { runtimeKind, type ModelCatalog } from './catalog.ts';
 import { pickAutoTriageModel, type TagOverrides } from './model-meta.ts';
@@ -16,6 +16,8 @@ export const nodeHomeDir = () => resolve(process.env.AGENTCHAT_HOME ?? join(home
 export interface UiPrefs {
   theme: ThemeChoice | null;
   colorMode: ColorMode;
+  folderNav: FolderNavMode;
+  railCollapsed: boolean;
   configured: boolean;
 }
 
@@ -27,6 +29,8 @@ export interface ModelPrefsStore {
   getUiPrefs?(): UiPrefs;
   setUiTheme?(theme: ThemeChoice | null): void;
   setUiColorMode?(mode: ColorMode): void;
+  setUiFolderNav?(mode: FolderNavMode): void;
+  setUiRailCollapsed?(collapsed: boolean): void;
 }
 
 export class FileModelPrefs implements ModelPrefsStore {
@@ -86,8 +90,15 @@ export class FileModelPrefs implements ModelPrefsStore {
   getUiPrefs(): UiPrefs {
     try {
       if (existsSync(this.uiFile)) {
-        const raw = JSON.parse(readFileSync(this.uiFile, 'utf8')) as { theme?: unknown; colorMode?: unknown };
+        const raw = JSON.parse(readFileSync(this.uiFile, 'utf8')) as {
+          theme?: unknown;
+          colorMode?: unknown;
+          folderNav?: unknown;
+          railCollapsed?: unknown;
+        };
         const colorMode: ColorMode = raw?.colorMode === 'light' || raw?.colorMode === 'dark' ? raw.colorMode : 'system';
+        const folderNav: FolderNavMode = raw?.folderNav === 'rail' ? 'rail' : 'tree';
+        const railCollapsed = raw?.railCollapsed === true;
         const t = raw?.theme as { id?: unknown; options?: unknown } | null | undefined;
         const theme: ThemeChoice | null = t && typeof t === 'object' && typeof t.id === 'string'
           ? {
@@ -97,22 +108,35 @@ export class FileModelPrefs implements ModelPrefsStore {
               : {},
           }
           : null;
-        return { theme, colorMode, configured: true };
+        return { theme, colorMode, folderNav, railCollapsed, configured: true };
       }
     } catch { /* corrupt file falls back to defaults */ }
-    return { theme: null, colorMode: 'system', configured: false };
+    return { theme: null, colorMode: 'system', folderNav: 'tree', railCollapsed: false, configured: false };
+  }
+
+  private writeUiPrefs(next: Omit<UiPrefs, 'configured'>): void {
+    mkdirSync(dirname(this.uiFile), { recursive: true });
+    writeFileSync(this.uiFile, JSON.stringify(next, null, 2));
   }
 
   setUiTheme(theme: ThemeChoice | null): void {
     const cur = this.getUiPrefs();
-    mkdirSync(dirname(this.uiFile), { recursive: true });
-    writeFileSync(this.uiFile, JSON.stringify({ theme, colorMode: cur.colorMode }, null, 2));
+    this.writeUiPrefs({ theme, colorMode: cur.colorMode, folderNav: cur.folderNav, railCollapsed: cur.railCollapsed });
   }
 
   setUiColorMode(colorMode: ColorMode): void {
     const cur = this.getUiPrefs();
-    mkdirSync(dirname(this.uiFile), { recursive: true });
-    writeFileSync(this.uiFile, JSON.stringify({ theme: cur.theme, colorMode }, null, 2));
+    this.writeUiPrefs({ theme: cur.theme, colorMode, folderNav: cur.folderNav, railCollapsed: cur.railCollapsed });
+  }
+
+  setUiFolderNav(folderNav: FolderNavMode): void {
+    const cur = this.getUiPrefs();
+    this.writeUiPrefs({ theme: cur.theme, colorMode: cur.colorMode, folderNav, railCollapsed: cur.railCollapsed });
+  }
+
+  setUiRailCollapsed(railCollapsed: boolean): void {
+    const cur = this.getUiPrefs();
+    this.writeUiPrefs({ theme: cur.theme, colorMode: cur.colorMode, folderNav: cur.folderNav, railCollapsed });
   }
 }
 

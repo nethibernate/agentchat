@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, type AgentModel, type AppNotification, type Catalog, type Group, type GroupFolder, type GroupLimitDefaults, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
+import { DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, type AgentModel, type AppNotification, type Catalog, type FolderNavMode, type Group, type GroupFolder, type GroupLimitDefaults, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
 import { api } from './api.ts';
 import type { ProcessView } from './Process.tsx';
 import type { DiffView } from './Diff.tsx';
@@ -23,6 +23,7 @@ export interface Toast {
 interface State {
   me: User | null;
   folders: GroupFolder[];
+  foldersLoaded: boolean;
   recentDirs: RecentDir[];
   groups: Group[];
   users: UserInfo[];
@@ -45,6 +46,8 @@ interface State {
   defaultTheme: ThemeChoice;              // the creator's pick for everyone who has not picked
   myTheme: ThemeChoice | null;            // this person's pick (null = the default)
   colorMode: ColorMode;                   // light, dark, or follow the computer
+  folderNav: FolderNavMode;               // 'tree' (D: collapsible folders in group list, default) | 'rail' (B: expandable left rail)
+  railCollapsed: boolean;                 // rail mode only: whether the left folder rail is collapsed
   groupLimits: GroupLimitDefaults;        // server-wide defaults for group budget, turn cap, and autonomous rounds
   // Where things are on screen (shared by the layouts a theme picks)
   modal: ModalKind | null;
@@ -63,21 +66,35 @@ const FACTORY_GROUP_LIMITS: GroupLimitDefaults = {
 };
 
 let state: State = {
-  me: null, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {}, hasMore: {}, loadingOlder: {},
+  me: null, folders: [], foldersLoaded: false, recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {}, hasMore: {}, loadingOlder: {},
   activeFolder: ALL_FOLDERS, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
   catalog: { models: [], runtimes: [], loaded: false },
   drafts: {}, composerFocus: 0,
-  themes: [], defaultTheme: DEFAULT_THEME, myTheme: null, colorMode: storedMode(), groupLimits: FACTORY_GROUP_LIMITS,
+  themes: [], defaultTheme: DEFAULT_THEME, myTheme: null, colorMode: storedMode(), folderNav: storedFolderNav(), railCollapsed: storedRailCollapsed(), groupLimits: FACTORY_GROUP_LIMITS,
   modal: null, side: null, inbox: false, tabs: [], inspectorOpen: false,
 };
 // The mode is also kept in this browser, so the login screen and the first
 // paint after a reload already use it.
 const MODE_KEY = 'agentchat.colorMode';
+const FOLDER_NAV_KEY = 'agentchat.folderNav';
+const RAIL_COLLAPSED_KEY = 'agentchat.railCollapsed';
 function storedMode(): ColorMode {
   try { const v = localStorage.getItem(MODE_KEY); return v === 'light' || v === 'dark' ? v : 'system'; } catch { return 'system'; }
 }
 function rememberMode(mode: ColorMode) {
   try { localStorage.setItem(MODE_KEY, mode); } catch { /* storage off */ }
+}
+function storedFolderNav(): FolderNavMode {
+  try { const v = localStorage.getItem(FOLDER_NAV_KEY); return v === 'rail' ? 'rail' : 'tree'; } catch { return 'tree'; }
+}
+function rememberFolderNav(mode: FolderNavMode) {
+  try { localStorage.setItem(FOLDER_NAV_KEY, mode); } catch { /* storage off */ }
+}
+function storedRailCollapsed(): boolean {
+  try { return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1'; } catch { return false; }
+}
+function rememberRailCollapsed(collapsed: boolean) {
+  try { localStorage.setItem(RAIL_COLLAPSED_KEY, collapsed ? '1' : '0'); } catch { /* storage off */ }
 }
 
 const listeners = new Set<() => void>();
@@ -118,7 +135,7 @@ export const actions = {
     if (!me) {
       pendingOpenGroup = null;
       set({
-        me: null, ...(localThemes ? {} : { myTheme: null }), drafts: {}, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {},
+        me: null, ...(localThemes ? {} : { myTheme: null }), drafts: {}, folders: [], foldersLoaded: false, recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {},
         messages: {}, hasMore: {}, loadingOlder: {}, notifications: [], unreadNotes: 0,
         groupLimits: FACTORY_GROUP_LIMITS,
         activeFolder: ALL_FOLDERS, activeGroup: null, side: null, inbox: false, tabs: [],
@@ -179,14 +196,18 @@ export const actions = {
       const info = await desktop.serverInfo?.().catch(() => null);
       if (local.configured !== false) {
         localUiConfigured = true;
+        const folderNav: FolderNavMode = local.folderNav === 'rail' ? 'rail' : local.folderNav === 'tree' ? 'tree' : storedFolderNav();
+        const railCollapsed = typeof local.railCollapsed === 'boolean' ? local.railCollapsed : storedRailCollapsed();
         rememberMode(local.colorMode);
-        set({ themes: local.themes, myTheme: local.picked, colorMode: local.colorMode });
+        rememberFolderNav(folderNav);
+        rememberRailCollapsed(railCollapsed);
+        set({ themes: local.themes, myTheme: local.picked, colorMode: local.colorMode, folderNav, railCollapsed });
       } else {
         if (localUiConfigured === null) localUiConfigured = false;
         // Upgrading from an older version without ~/.agentchat/ui-prefs.json:
         // preserve existing localStorage colorMode rather than resetting it to 'system'.
         const savedMode = storedMode();
-        set({ themes: local.themes, colorMode: savedMode });
+        set({ themes: local.themes, colorMode: savedMode, folderNav: storedFolderNav(), railCollapsed: storedRailCollapsed() });
         if (!info?.isLocal && savedMode !== 'system') {
           localUiConfigured = true;
           desktop.local.setColorMode?.(savedMode).catch(() => {});
@@ -221,6 +242,32 @@ export const actions = {
     }
     if (!state.me) return;
     try { await api('PUT', '/api/me/color-mode', { mode }); } catch (e) { set({ colorMode: before }); rememberMode(before); throw e; }
+  },
+  async setFolderNav(mode: FolderNavMode) {
+    const before = state.folderNav;
+    set({ folderNav: mode });
+    rememberFolderNav(mode);
+    if (desktop?.local?.setFolderNav) {
+      localUiConfigured = true;
+      try {
+        await desktop.local.setFolderNav(mode);
+      } catch (e) {
+        set({ folderNav: before }); rememberFolderNav(before); throw e;
+      }
+    }
+  },
+  async setRailCollapsed(collapsed: boolean) {
+    const before = state.railCollapsed;
+    set({ railCollapsed: collapsed });
+    rememberRailCollapsed(collapsed);
+    if (desktop?.local?.setRailCollapsed) {
+      localUiConfigured = true;
+      try {
+        await desktop.local.setRailCollapsed(collapsed);
+      } catch (e) {
+        set({ railCollapsed: before }); rememberRailCollapsed(before); throw e;
+      }
+    }
   },
   async setMyTheme(theme: ThemeChoice | null) {
     const before = state.myTheme;
@@ -297,7 +344,7 @@ export const actions = {
     const messages = keepId && state.messages[keepId] ? { [keepId]: state.messages[keepId]! } : {};
     const hasMore = keepId && state.hasMore[keepId] !== undefined ? { [keepId]: state.hasMore[keepId]! } : {};
     set({
-      folders: f.folders, recentDirs: rd.dirs, groups: g.groups, users: u.users, activeFolder,
+      folders: f.folders, foldersLoaded: true, recentDirs: rd.dirs, groups: g.groups, users: u.users, activeFolder,
       messages, hasMore, loadingOlder: {}, notifications: n.notifications, unreadNotes: n.unread,
       ...(gl?.limits ? { groupLimits: gl.limits } : {}),
     });

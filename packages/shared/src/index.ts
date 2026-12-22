@@ -140,9 +140,16 @@ export interface ShareState {
 }
 
 // Pure grouping folder for organizing groups in the sidebar (holds no directories).
+export const FOLDER_COLORS = ['blue', 'amber', 'green', 'purple', 'rose', 'teal'] as const;
+export type FolderColor = (typeof FOLDER_COLORS)[number];
+export type FolderNavMode = 'tree' | 'rail'; // 'tree':同屏可折叠树形分组(默认) · 'rail':可展开/收起左侧栏
+export const FOLDER_NAV_MODES: FolderNavMode[] = ['tree', 'rail'];
+
 export interface GroupFolder {
   id: string;
   name: string;
+  color?: FolderColor | null; // null/undefined = auto-assigned from folder name
+  icon?: string | null;       // optional short emoji/symbol (null/undefined = smart monogram or color dot)
   sortOrder: number;
   createdAt: number;
 }
@@ -777,6 +784,8 @@ export interface LocalThemesResult {
   themes: ThemeInfo[];
   picked: ThemeChoice | null;
   colorMode: ColorMode;
+  folderNav?: FolderNavMode;
+  railCollapsed?: boolean;
   configured?: boolean;
 }
 

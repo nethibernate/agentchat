@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, type ColorMode, type EnvStatus, type Scheme, type ThemeChoice, type ThemeInfo, type ThemeList, type ThemeManifest, type ToolCheck, type UpdateStatus } from '@agentchat/shared';
+import { DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, type ColorMode, type EnvStatus, type FolderNavMode, type Scheme, type ThemeChoice, type ThemeInfo, type ThemeList, type ThemeManifest, type ToolCheck, type UpdateStatus } from '@agentchat/shared';
 import { api } from './api.ts';
 import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
@@ -16,6 +16,11 @@ const MODES: { id: ColorMode; label: string; icon: string }[] = [
   { id: 'system', label: '跟随系统', icon: 'monitor' },
   { id: 'light', label: '浅色', icon: 'sun' },
   { id: 'dark', label: '深色', icon: 'moon' },
+];
+
+const FOLDER_NAVS: { id: FolderNavMode; label: string; icon: string; desc: string }[] = [
+  { id: 'tree', label: '同屏树形分组', icon: 'folder', desc: '最左只留全局工具，群聊按分组折叠同屏展示，多项目并行一眼看完' },
+  { id: 'rail', label: '可展开左侧栏', icon: 'sidebar', desc: '最左侧展示分组列表，支持一键展开显示完整名称或收起为差异缩写色标' },
 ];
 
 const LAYOUT_WORDS: Record<string, Record<string, string>> = {
@@ -459,8 +464,10 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
   useEffect(() => { setTab(resolveTab(initialTab)); }, [initialTab, hasUpdater]);
   const { choice } = resolveTheme(themes, picked, def);
   const mode = useStore(s => s.colorMode);
+  const folderNav = useStore(s => s.folderNav);
   const system = useSystemScheme();
   const setMode = async (m: ColorMode) => { setError(''); try { await actions.setColorMode(m); } catch (e) { setError((e as Error).message); } };
+  const setFolderNav = async (m: FolderNavMode) => { setError(''); try { await actions.setFolderNav(m); } catch (e) { setError((e as Error).message); } };
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
@@ -543,6 +550,18 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
           ))}
         </div>
         <small>{mode === 'system' ? `跟着电脑的设置，现在是${system === 'dark' ? '深色' : '浅色'}` : '对所有主题都有效'}</small>
+      </div>
+
+      <div className="mode-row">
+        <h4>分组布局</h4>
+        <div className="seg mode-seg" role="radiogroup" aria-label="分组布局">
+          {FOLDER_NAVS.map(n => (
+            <button key={n.id} role="radio" aria-checked={folderNav === n.id} className={folderNav === n.id ? 'on' : ''} onClick={() => setFolderNav(n.id)}>
+              <Icon name={n.icon} />{n.label}
+            </button>
+          ))}
+        </div>
+        <small>{FOLDER_NAVS.find(n => n.id === folderNav)?.desc}</small>
       </div>
 
       <div className="theme-head">

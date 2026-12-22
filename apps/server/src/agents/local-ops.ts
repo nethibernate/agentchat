@@ -3,8 +3,8 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
 import {
-  COLOR_MODES, DOC_LIMITS,
-  type ClaudeSubagentCandidate, type ColorMode, type EnvStatus, type LarkFetchResult,
+  COLOR_MODES, DOC_LIMITS, FOLDER_NAV_MODES,
+  type ClaudeSubagentCandidate, type ColorMode, type EnvStatus, type FolderNavMode, type LarkFetchResult,
   type ListenModelState, type LocalModelsResult, type LocalThemesResult, type ThemeChoice, type ThemeInfo, type ThemeManifest,
 } from '@agentchat/shared';
 import type { AgentAdapter } from './adapter.ts';
@@ -63,6 +63,8 @@ export interface LocalOps {
   getThemes(): LocalThemesResult;
   setTheme(theme: unknown): LocalThemesResult;
   setColorMode(mode: unknown): { colorMode: ColorMode };
+  setFolderNav(mode: unknown): { folderNav: FolderNavMode };
+  setRailCollapsed(collapsed: unknown): { railCollapsed: boolean };
   installTheme(rawBody: unknown): { theme: ThemeManifest; exists: ThemeInfo['source'] | null } | { theme: ThemeInfo; themes: ThemeInfo[] };
   removeTheme(id: string): { themes: ThemeInfo[] };
   larkAvailable(): { available: boolean };
@@ -147,9 +149,16 @@ export function createLocalOps(deps: LocalOpsDeps): LocalOps {
     },
 
     getThemes: (): LocalThemesResult => {
-      const ui = prefs.getUiPrefs?.() ?? { theme: null, colorMode: 'system' as ColorMode, configured: false };
+      const ui = prefs.getUiPrefs?.() ?? { theme: null, colorMode: 'system' as ColorMode, folderNav: 'tree' as FolderNavMode, railCollapsed: false, configured: false };
       const picked = ui.theme && themes.get(ui.theme.id) ? ui.theme : null;
-      return { themes: themes.list(), picked, colorMode: ui.colorMode, configured: ui.configured };
+      return {
+        themes: themes.list(),
+        picked,
+        colorMode: ui.colorMode,
+        folderNav: ui.folderNav,
+        railCollapsed: ui.railCollapsed,
+        configured: ui.configured,
+      };
     },
 
     setTheme: (rawTheme: unknown): LocalThemesResult => {
@@ -166,6 +175,18 @@ export function createLocalOps(deps: LocalOpsDeps): LocalOps {
       const mode = z.enum(COLOR_MODES as [ColorMode, ...ColorMode[]]).parse(rawMode);
       prefs.setUiColorMode?.(mode);
       return { colorMode: mode };
+    },
+
+    setFolderNav: (rawMode: unknown): { folderNav: FolderNavMode } => {
+      const mode = z.enum(FOLDER_NAV_MODES as [FolderNavMode, ...FolderNavMode[]]).parse(rawMode);
+      prefs.setUiFolderNav?.(mode);
+      return { folderNav: mode };
+    },
+
+    setRailCollapsed: (rawCollapsed: unknown): { railCollapsed: boolean } => {
+      const collapsed = z.boolean().parse(rawCollapsed);
+      prefs.setUiRailCollapsed?.(collapsed);
+      return { railCollapsed: collapsed };
     },
 
     installTheme: (rawBody: unknown) => {
@@ -216,6 +237,8 @@ export function createLocalOps(deps: LocalOpsDeps): LocalOps {
       if (op === 'themes') return ops.getThemes();
       if (op === 'setTheme') return ops.setTheme(payload.theme ?? null);
       if (op === 'setColorMode') return ops.setColorMode(payload.mode);
+      if (op === 'setFolderNav') return ops.setFolderNav(payload.mode);
+      if (op === 'setRailCollapsed') return ops.setRailCollapsed(payload.collapsed);
       if (op === 'installTheme') return ops.installTheme(payload.body);
       if (op === 'removeTheme') return ops.removeTheme(String(payload.id ?? ''));
       if (op === 'larkAvailable') return ops.larkAvailable();

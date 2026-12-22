@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, Member, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
-import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
+import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, FolderColor, Group, GroupFolder, Member, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
+import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, FOLDER_COLORS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
+import { assignFolderColors, computeFolderCodes, FOLDER_COLOR_LABELS, FOLDER_EMOJIS } from './folder-ui.ts';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Avatar, repoName } from './parts.tsx';
@@ -175,31 +176,82 @@ export function DirListEditor({
 
 // ---- group folder modal (pure sidebar organization, no directories) ----
 
-export function FolderModal({ folder, onClose }: { folder?: GroupFolder; onClose: () => void }) {
+export function FolderModal({ folder, onClose, onSaved }: { folder?: GroupFolder; onClose: () => void; onSaved?: (saved: GroupFolder) => void }) {
+  const folders = useStore(s => s.folders);
+  const folderNav = useStore(s => s.folderNav);
   const [name, setName] = useState(folder?.name ?? '');
+  const [color, setColor] = useState<FolderColor | null>(folder?.color ?? null);
+  const [icon, setIcon] = useState<string>(folder?.icon ?? '');
+
+  const previewId = folder?.id ?? '__preview__';
+  const previewName = name.trim() || '新分组';
+  const previewList = folder
+    ? folders.map(f => (f.id === folder.id ? { ...f, name: previewName, color } : f))
+    : [...folders, { id: previewId, name: previewName, color }];
+  const previewColor = assignFolderColors(previewList).get(previewId) ?? 'blue';
+  const previewCode = computeFolderCodes(previewList).get(previewId) ?? previewName.slice(0, 2);
+
   const { busy, error, run } = useSubmit(async () => {
     const { folder: saved } = await api<{ folder: GroupFolder }>(
       folder ? 'PATCH' : 'POST',
       folder ? `/api/folders/${folder.id}` : '/api/folders',
-      { name: name.trim() },
+      { name: name.trim(), color, icon: icon || null },
     );
     actions.onEvent({ type: 'folder.upserted', folder: saved });
-    actions.selectFolder(saved.id);
+    if (!folder && folderNav === 'rail') actions.selectFolder(saved.id);
+    onSaved?.(saved);
     onClose();
   });
   const del = useSubmit(async () => {
-    if (!folder || !confirm(`删除分组「${folder.name}」？里面的群聊不会被删除，会保留在「全部群聊」中。`)) return;
+    if (!folder || !confirm(`删除分组「${folder.name}」？里面的群聊不会被删除，会保留在未分组中。`)) return;
     await api('DELETE', `/api/folders/${folder.id}`);
     actions.onEvent({ type: 'folder.deleted', folderId: folder.id });
-    actions.selectFolder(ALL_FOLDERS);
     onClose();
   });
   return (
-    <Modal title={folder ? '分组设置' : '新建分组'} sub="分组只用于整理你自己的左侧群聊列表，不影响群里其他人，也不绑定代码目录。" onClose={onClose}>
+    <Modal title={folder ? '分组设置' : '新建分组'} sub="分组只用于整理你自己的群聊列表，不影响群里其他人，也不绑定代码目录。" onClose={onClose}>
+      <div className="folder-preview">
+        <span className={`rf-badge fc-${previewColor}`}>{icon || previewCode}</span>
+        <div className="folder-preview-text">
+          <b>{previewName}</b>
+          <small>未选图标时，左侧栏收起自动用差异缩写「{previewCode}」，树形模式显示色点</small>
+        </div>
+      </div>
       <div className="field">
         <label>分组名称</label>
-        <input value={name} maxLength={60} placeholder="例如：核心功能、日常排查、跨端联调" autoFocus
+        <input value={name} maxLength={60} placeholder="例如：kingrush、kingdomtd、核心功能" autoFocus
           onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && !isIme(e) && name.trim() && run()} />
+      </div>
+      <div className="field">
+        <label className="field-label">
+          <span>色标</span>
+          <span className="opt">{color ? FOLDER_COLOR_LABELS[color] : `自动分配（${FOLDER_COLOR_LABELS[previewColor]}）`}</span>
+        </label>
+        <div className="folder-swatches" role="radiogroup" aria-label="分组色标">
+          <button type="button" role="radio" aria-checked={color === null} className={`f-sw-auto ${color === null ? 'on' : ''}`}
+            onClick={() => setColor(null)}>自动</button>
+          {FOLDER_COLORS.map(c => (
+            <button key={c} type="button" role="radio" aria-checked={color === c}
+              className={`f-sw fc-${c} ${color === c ? 'on' : ''}`} title={FOLDER_COLOR_LABELS[c]} aria-label={FOLDER_COLOR_LABELS[c]}
+              onClick={() => setColor(c)} />
+          ))}
+        </div>
+      </div>
+      <div className="field">
+        <label className="field-label">
+          <span>图标</span>
+          <span className="opt">{icon ? `已选 ${icon}` : '可选，不选则用文字缩写 / 色点'}</span>
+        </label>
+        <div className="folder-emojis" role="radiogroup" aria-label="分组图标">
+          {FOLDER_EMOJIS.map(em => (
+            <button key={em || 'auto'} type="button" role="radio" aria-checked={icon === em}
+              className={`f-em ${icon === em ? 'on' : ''}`} title={em || '自动（不设图标）'}
+              onClick={() => setIcon(em)}>{em || 'Aa'}</button>
+          ))}
+          {icon && !(FOLDER_EMOJIS as readonly string[]).includes(icon) && (
+            <button type="button" role="radio" aria-checked className="f-em on" title={`当前图标 ${icon}`}>{icon}</button>
+          )}
+        </div>
       </div>
       {(error || del.error) && <div className="error">{error || del.error}</div>}
       <div className="modal-foot">
@@ -1346,7 +1398,7 @@ export function GroupModal({ folderId: initialFolderId, onClose, onLibrary }: { 
             <span>分组</span>
             <select value={effectiveFolderId} onChange={e => setFolderId(e.target.value)}>
               <option value="">不分组</option>
-              {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+              {folders.map(f => <option key={f.id} value={f.id}>{f.icon ? `${f.icon} ${f.name}` : f.name}</option>)}
             </select>
           </label>
         )}

@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
-import { canManageGroup, MAX_AGENT_ROUNDS, PERMISSION_TIERS, type UpdateStatus } from '@agentchat/shared';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { canManageGroup, MAX_AGENT_ROUNDS, PERMISSION_TIERS, type GroupFolder, type UpdateStatus } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Chat } from './Chat.tsx';
@@ -11,10 +12,11 @@ import { TeamModal } from './Team.tsx';
 import { LibraryModal } from './Library.tsx';
 import { ModelsModal } from './Models.tsx';
 import { SettingsModal } from './Settings.tsx';
-import { GroupList } from './GroupList.tsx';
+import { FolderTreeGroupList, GroupList, lastLine, UNGROUPED_KEY } from './GroupList.tsx';
 import { Inbox, useAllItems } from './Attention.tsx';
 import { Avatar, useOutside } from './parts.tsx';
 import { Icon } from './Icon.tsx';
+import { assignFolderColors, computeFolderCodes } from './folder-ui.ts';
 import { desktop, type DesktopNodeStatus, type DesktopServerInfo } from './desktop.ts';
 import { useLayout, useTheme } from './theme/ThemeProvider.tsx';
 
@@ -25,81 +27,279 @@ import { useLayout, useTheme } from './theme/ThemeProvider.tsx';
 export function Shell() {
   const me = useStore(s => s.me)!;
   const folders = useStore(s => s.folders);
+  const foldersLoaded = useStore(s => s.foldersLoaded);
   const groups = useStore(s => s.groups);
   const activeFolder = useStore(s => s.activeFolder);
   const activeGroup = useStore(s => s.activeGroup);
+  const folderNav = useStore(s => s.folderNav);
+  const railCollapsed = useStore(s => s.railCollapsed);
   const inbox = useStore(s => s.inbox);
   const modal = useStore(s => s.modal);
   const side = useStore(s => s.side);
   const layout = useLayout();
   const { theme } = useTheme();
   const isOwner = me.role === 'owner';
+  const isTree = folderNav === 'tree';
   const folder = activeFolder === ALL_FOLDERS ? null : folders.find(f => f.id === activeFolder) ?? null;
   const isAll = !folder;
   const shownGroups = isAll ? groups : groups.filter(g => g.folderId === folder.id);
   const allUnread = groups.some(g => g.unread > 0 || g.state === 'need-user');
-  const close = actions.closeModal;
+  const [editFolderId, setEditFolderId] = useState<string | null>(null);
+  const [newGroupFolderId, setNewGroupFolderId] = useState<string | null>(null);
+  const [treeQuery, setTreeQuery] = useState('');
+  const [collapsedTrees, setCollapsedTrees] = useCollapsedTrees(me.id);
+  const [railTip, setRailTip] = useState<{ title: string; sub?: string; x: number; y: number } | null>(null);
+  const close = () => { setEditFolderId(null); setNewGroupFolderId(null); actions.closeModal(); };
+  const openFolderEdit = (f: GroupFolder) => { setEditFolderId(f.id); actions.openModal('folder-edit'); };
+  const openNewGroup = (fid: string | null) => { setNewGroupFolderId(fid); actions.openModal('group'); };
+  const editingFolder = editFolderId ? folders.find(f => f.id === editFolderId) ?? null : folder;
   const [listW, setListW] = useListWidth();
   const update = useDesktopUpdate();
   const hasUpdate = update?.phase === 'ready' || update?.phase === 'available' || update?.phase === 'shell-required';
+
+  const folderColors = assignFolderColors(folders);
+  const folderCodes = computeFolderCodes(folders);
+  const activeGroupObj = activeGroup ? groups.find(x => x.id === activeGroup) : undefined;
+  const activeGroupTreeKey = !activeGroupObj
+    ? null
+    : (activeGroupObj.folderId && folders.some(f => f.id === activeGroupObj.folderId) ? activeGroupObj.folderId : UNGROUPED_KEY);
+
+  useEffect(() => {
+    if (isTree || !railCollapsed || modal) setRailTip(null);
+  }, [isTree, railCollapsed, modal]);
+
+  // Auto-expand a collapsed folder when switching to a group inside it or moving the open group into it.
+  useEffect(() => {
+    if (!isTree || !activeGroupTreeKey) return;
+    setCollapsedTrees(prev => {
+      if (!prev[activeGroupTreeKey]) return prev;
+      const next = { ...prev };
+      delete next[activeGroupTreeKey];
+      return next;
+    });
+  }, [isTree, activeGroup, activeGroupTreeKey]);
+
+  // Prune stale collapsed entries for folders that have been deleted (locally or on another device).
+  useEffect(() => {
+    if (!foldersLoaded) return;
+    const valid = new Set(folders.map(f => f.id));
+    setCollapsedTrees(prev => {
+      const stale = Object.keys(prev).filter(k => k !== UNGROUPED_KEY && !valid.has(k));
+      if (!stale.length) return prev;
+      const next = { ...prev };
+      for (const k of stale) delete next[k];
+      return next;
+    });
+  }, [foldersLoaded, folders]);
+
+  const showTip = (e: MouseEvent<HTMLElement>, title: string, sub?: string) => {
+    if (isTree || !railCollapsed || modal) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    setRailTip({ title, sub, x: r.right + 10, y: r.top + r.height / 2 });
+  };
+
+  const toggleTree = (key: string) => setCollapsedTrees(prev => {
+    if (prev[key]) {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    }
+    return { ...prev, [key]: true };
+  });
+  const uncollapseTree = (key: string) => setCollapsedTrees(prev => {
+    if (!prev[key]) return prev;
+    const next = { ...prev };
+    delete next[key];
+    return next;
+  });
 
   const askNotify = () => {
     if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
   };
 
+  const treeQ = treeQuery.trim().toLowerCase();
+  const flatTreeGroups = treeQ
+    ? groups.filter(g => g.name.toLowerCase().includes(treeQ) || lastLine(g).toLowerCase().includes(treeQ))
+    : groups;
+
+  const settingsTitle = hasUpdate && update?.availableVersion
+    ? `设置（发现新版本 v${update.availableVersion}）`
+    : '设置：外观主题、分组布局、预算与轮次、本机工具、检查更新、账号';
+
+  const primaryTools = (
+    <>
+      <button className="rail-btn" title="AI 成员库：内置与自定义角色（指令、模型、effort、技能）" onClick={() => actions.openModal('library')}><Icon name="bot" /><span>AI 成员</span></button>
+      <button className="rail-btn" title="我的电脑：配对本机节点、管理放行目录与默认安全防护" onClick={() => actions.openModal('computers')}><Icon name="monitor" /><span>我的电脑</span></button>
+      <button className="rail-btn" title="模型标签：当前电脑的可用模型、标签、群主可用范围与旁听判断模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>
+      {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
+    </>
+  );
+
+  const footerTools = (
+    <>
+      <button className="rail-btn rail-settings" title={settingsTitle} onClick={() => actions.openModal(hasUpdate ? 'update' : 'settings')}>
+        <Icon name="sliders" />{hasUpdate && <i className="srv-dot on" />}<span>设置</span>
+      </button>
+      {desktop?.openConnect && <ServerButton />}
+      <MeButton expanded={!isTree && !railCollapsed} />
+    </>
+  );
+
+  const appCls = [
+    'app',
+    `list-${layout.groupList}`,
+    `with-head-${layout.groupHeader}`,
+    `nav-${folderNav}`,
+    !isTree ? (railCollapsed ? 'rail-collapsed' : 'rail-expanded') : '',
+    layout.statusBar ? 'has-status' : '',
+    side?.kind === 'diff' ? 'diff-open' : '',
+    inbox || activeGroup ? 'in-group' : '',
+  ].filter(Boolean).join(' ');
+
   return (
-    <div className={`app list-${layout.groupList} with-head-${layout.groupHeader} ${layout.statusBar ? 'has-status' : ''} ${side?.kind === 'diff' ? 'diff-open' : ''} ${inbox || activeGroup ? 'in-group' : ''}`}
+    <div className={appCls}
       data-layout={theme?.id} onClick={askNotify} style={listW ? { '--ac-list-w': `${listW}px` } as CSSProperties : undefined}>
-      <nav className="rail" aria-label="导航">
-        <div className="rail-ws">
-          <button className={`ws-item collab ${isAll ? 'on' : ''}`} title="全部群聊" onClick={() => actions.selectFolder(ALL_FOLDERS)}>
-            <Icon name="chat" />{allUnread && <span className="dot" />}
-          </button>
-          {folders.map(f => {
-            const unread = groups.some(g => g.folderId === f.id && (g.unread > 0 || g.state === 'need-user'));
-            return (
-              <button key={f.id} className={`ws-item ${f.id === folder?.id ? 'on' : ''}`} title={`分组：${f.name}`} onClick={() => actions.selectFolder(f.id)}>
-                {f.name.slice(0, 1)}{unread && <span className="dot" />}
-              </button>
-            );
-          })}
-          <button className="ws-item add" title="新建分组" onClick={() => actions.openModal('folder-new')}><Icon name="plus" /></button>
-        </div>
-        <div className="rail-tools">
-          <button className="rail-btn" title="AI 成员库：内置与自定义角色（指令、模型、effort、技能）" onClick={() => actions.openModal('library')}><Icon name="bot" /><span>AI 成员</span></button>
-          <button className="rail-btn" title="我的电脑：配对本机节点、管理放行目录与默认安全防护" onClick={() => actions.openModal('computers')}><Icon name="monitor" /><span>我的电脑</span></button>
-          <button className="rail-btn" title="模型标签：当前电脑的可用模型、标签、群主可用范围与旁听判断模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>
-          {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
-          <button className="rail-btn rail-settings" title={hasUpdate && update?.availableVersion ? `设置（发现新版本 v${update.availableVersion}）` : '设置：外观主题、预算与轮次、本机工具、检查更新、账号'} onClick={() => actions.openModal(hasUpdate ? 'update' : 'settings')}>
-            <Icon name="sliders" />{hasUpdate && <i className="srv-dot on" />}<span>设置</span>
-          </button>
-          {desktop?.openConnect && <ServerButton />}
-          <MeButton />
-        </div>
-      </nav>
+      {isTree ? (
+        <nav className="rail rail-pure" aria-label="导航">
+          <div className="rail-nav">{primaryTools}</div>
+          <div className="rail-tools">{footerTools}</div>
+        </nav>
+      ) : (
+        <nav className={`rail rail-b ${railCollapsed ? 'collapsed' : 'expanded'}`} aria-label="导航">
+          <div className="rail-b-head">
+            <span className="rail-b-title">分组</span>
+            <button type="button" className="rail-collapse-btn"
+              title={railCollapsed ? '展开左侧栏' : '收起左侧栏'}
+              aria-label={railCollapsed ? '展开左侧栏' : '收起左侧栏'}
+              aria-expanded={!railCollapsed}
+              onClick={() => void actions.setRailCollapsed(!railCollapsed).catch(() => {})}>
+              <Icon name={railCollapsed ? 'right' : 'left'} />
+            </button>
+          </div>
+          <div className="rail-ws" onScroll={() => setRailTip(null)}>
+            <button type="button" className={`rf-item ${isAll ? 'on' : ''}`}
+              title={railCollapsed ? undefined : `全部群聊（${groups.length}）`}
+              aria-label={`全部群聊（${groups.length} 个群聊）`}
+              onMouseEnter={e => showTip(e, '全部群聊', `共 ${groups.length} 个群聊`)}
+              onMouseLeave={() => setRailTip(null)}
+              onClick={() => { setRailTip(null); actions.selectFolder(ALL_FOLDERS); }}>
+              <span className="rf-badge rf-all"><Icon name="chat" />{allUnread && <span className="dot" />}</span>
+              <span className="rf-name">全部群聊</span>
+              <span className="rf-cnt">{groups.length}</span>
+            </button>
+            {folders.map(f => {
+              const inF = groups.filter(g => g.folderId === f.id);
+              const need = inF.filter(g => g.state === 'need-user').length;
+              const unread = inF.some(g => g.unread > 0 || g.state === 'need-user');
+              const color = folderColors.get(f.id) ?? 'blue';
+              const badge = f.icon || folderCodes.get(f.id) || f.name.slice(0, 1);
+              const sub = `${inF.length} 个群聊${need ? ` · ${need} 个待处理` : ''}`;
+              return (
+                <button key={f.id} type="button" className={`rf-item ${f.id === folder?.id ? 'on' : ''}`}
+                  title={railCollapsed ? undefined : `${f.name}（${sub}）`}
+                  aria-label={`${f.name}（${sub}）`}
+                  onMouseEnter={e => showTip(e, f.name, sub)}
+                  onMouseLeave={() => setRailTip(null)}
+                  onClick={() => { setRailTip(null); actions.selectFolder(f.id); }}>
+                  <span className={`rf-badge fc-${color}`}>{badge}{unread && <span className="dot" />}</span>
+                  <span className="rf-name">{f.name}</span>
+                  <span className="rf-cnt">{inF.length}</span>
+                </button>
+              );
+            })}
+            <button type="button" className="rf-item add"
+              title={railCollapsed ? undefined : '新建分组'}
+              aria-label="新建分组"
+              onMouseEnter={e => showTip(e, '新建分组')}
+              onMouseLeave={() => setRailTip(null)}
+              onClick={() => { setRailTip(null); actions.openModal('folder-new'); }}>
+              <span className="rf-badge rf-add"><Icon name="plus" /></span>
+              <span className="rf-name">新建分组</span>
+            </button>
+          </div>
+          <div className="rail-tools">
+            {primaryTools}
+            {footerTools}
+          </div>
+        </nav>
+      )}
 
       <aside className="sidebar">
         <header className="side-head">
-          {isAll ? (
+          {isTree ? (
+            <>
+              <div className="ws-switch">
+                <span className="ws-mark"><Icon name="chat" /></span>
+                <span className="ws-text"><b>全部群聊</b><small>{groups.length ? `${groups.length} 个群聊` : '随时建群，按 AI 绑定目录'}</small></span>
+              </div>
+              <button type="button" className="side-add-folder" title="新建分组" onClick={() => actions.openModal('folder-new')}>
+                <Icon name="plus" /><span>分组</span>
+              </button>
+            </>
+          ) : isAll ? (
             <div className="ws-switch">
               <span className="ws-mark"><Icon name="chat" /></span>
               <span className="ws-text"><b>全部群聊</b><small>{groups.length ? `${groups.length} 个群聊` : '随时建群，按 AI 绑定目录'}</small></span>
             </div>
           ) : (
             <button className="ws-switch" title="点击编辑或删除分组"
-              onClick={() => actions.openModal('folder-edit')}>
-              <span className="ws-mark">{folder.name.slice(0, 1)}</span>
+              onClick={() => openFolderEdit(folder)}>
+              <span className={`ws-mark ws-folder-mark fc-${folderColors.get(folder.id) ?? 'blue'}`}>
+                {folder.icon || folderCodes.get(folder.id) || folder.name.slice(0, 1)}
+              </span>
               <span className="ws-text"><b>{folder.name}</b><small>{shownGroups.length} 个群聊</small></span>
               <Icon name="sliders" />
             </button>
           )}
           <NotificationBell />
         </header>
-        <button className="new-group" onClick={() => actions.openModal('group')}><Icon name="plus" />新建群聊</button>
-        <GroupList groups={shownGroups} />
-        {!shownGroups.length && <div className="empty-note">{isAll
-          ? '还没有群聊，点上面「新建群聊」开始，或等同事拉你加入'
-          : '这个分组里还没有群聊，点上面「新建群聊」，或把已有群移到这里'}</div>}
+
+        {!isTree && folders.length > 0 && (
+          <div className="mobile-folder-bar">
+            <select aria-label="切换分组" value={folder?.id ?? ALL_FOLDERS}
+              onChange={e => actions.selectFolder(e.target.value)}>
+              <option value={ALL_FOLDERS}>全部群聊（{groups.length}）</option>
+              {folders.map(f => <option key={f.id} value={f.id}>{f.icon ? `${f.icon} ` : ''}{f.name}</option>)}
+            </select>
+            <button type="button" className="icon-btn" title="新建分组" onClick={() => actions.openModal('folder-new')}><Icon name="plus" /></button>
+          </div>
+        )}
+
+        {isTree && (folders.length > 0 || groups.length >= 4) && (
+          <div className="tree-filter">
+            <Icon name="search" />
+            <input value={treeQuery} placeholder="筛选分组或群聊…" aria-label="筛选分组或群聊"
+              onChange={e => setTreeQuery(e.target.value)} />
+            {treeQuery && (
+              <button type="button" className="tree-filter-x" aria-label="清空筛选" onClick={() => setTreeQuery('')}><Icon name="x" /></button>
+            )}
+          </div>
+        )}
+
+        <button className="new-group" onClick={() => openNewGroup(isTree ? null : (folder?.id ?? null))}><Icon name="plus" />新建群聊</button>
+
+        {isTree && folders.length > 0 ? (
+          <FolderTreeGroupList
+            groups={groups}
+            folders={folders}
+            query={treeQuery}
+            collapsed={collapsedTrees}
+            onToggle={toggleTree}
+            onEditFolder={openFolderEdit}
+            onNewGroupInFolder={fid => openNewGroup(fid)}
+          />
+        ) : (
+          <>
+            <GroupList groups={isTree ? flatTreeGroups : shownGroups} />
+            {!(isTree ? flatTreeGroups : shownGroups).length && (
+              <div className="empty-note">{isTree && treeQ
+                ? `没有匹配「${treeQuery.trim()}」的群聊`
+                : isTree || isAll
+                  ? '还没有群聊，点上面「新建群聊」开始，或等同事拉你加入'
+                  : '这个分组里还没有群聊，点上面「新建群聊」，或把已有群移到这里'}</div>
+            )}
+          </>
+        )}
         <ListResizer width={listW} onChange={setListW} />
       </aside>
 
@@ -113,9 +313,9 @@ export function Shell() {
 
       {layout.statusBar && <StatusBar />}
 
-      {modal === 'folder-new' && <FolderModal onClose={close} />}
-      {modal === 'folder-edit' && folder && <FolderModal folder={folder} onClose={close} />}
-      {modal === 'group' && <GroupModal folderId={folder?.id ?? null} onClose={close} onLibrary={() => actions.openModal('library')} />}
+      {modal === 'folder-new' && <FolderModal onClose={close} onSaved={f => uncollapseTree(f.id)} />}
+      {modal === 'folder-edit' && editingFolder && <FolderModal key={editingFolder.id} folder={editingFolder} onClose={close} />}
+      {modal === 'group' && <GroupModal folderId={newGroupFolderId ?? (isTree ? null : (folder?.id ?? null))} onClose={close} onLibrary={() => actions.openModal('library')} />}
       {modal === 'team' && <TeamModal onClose={close} />}
       {modal === 'account' && <SettingsModal initialTab="account" onClose={close} />}
       {modal === 'settings' && <SettingsModal onClose={close} />}
@@ -127,9 +327,41 @@ export function Shell() {
       {modal === 'computers' && <ComputersModal onClose={close} />}
       {modal === 'models' && <ModelsModal onClose={close} />}
       {modal === 'permissions' && activeGroup && <PermissionModal groupId={activeGroup} onClose={close} />}
+      {railTip && createPortal(
+        <div className="rail-tip" style={{ left: railTip.x, top: railTip.y }} role="tooltip">
+          <b>{railTip.title}</b>
+          {railTip.sub && <small>{railTip.sub}</small>}
+        </div>,
+        document.body,
+      )}
       <Toasts />
     </div>
   );
+}
+
+function useCollapsedTrees(userId: string): [Record<string, boolean>, (next: Record<string, boolean> | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void] {
+  const key = `agentchat.treeCollapsed.${userId}`;
+  const load = () => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(key) ?? '{}');
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      return Object.fromEntries(Object.entries(raw as Record<string, unknown>).filter(([, v]) => v === true).map(([k]) => [k, true]));
+    } catch { return {}; }
+  };
+  const [map, setMap] = useState<Record<string, boolean>>(load);
+  useEffect(() => { setMap(load()); }, [key]);
+  const update = (next: Record<string, boolean> | ((prev: Record<string, boolean>) => Record<string, boolean>)) => {
+    setMap(prev => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      if (resolved === prev) return prev;
+      try {
+        if (Object.keys(resolved).length) localStorage.setItem(key, JSON.stringify(resolved));
+        else localStorage.removeItem(key);
+      } catch { /* storage off */ }
+      return resolved;
+    });
+  };
+  return [map, update];
 }
 
 // The group list's width: the theme's by default; dragged wider or narrower,
@@ -248,7 +480,7 @@ function ServerButton() {
   );
 }
 
-function MeButton() {
+function MeButton({ expanded = false }: { expanded?: boolean }) {
   const me = useStore(s => s.me)!;
   const online = useStore(s => s.online);
   const mode = useStore(s => s.colorMode);
@@ -258,8 +490,9 @@ function MeButton() {
   useOutside(box, open, () => setOpen(false));
   return (
     <div className="me-wrap" ref={box}>
-      <button className="me-btn" title={`${me.name} · ${me.role === 'owner' ? '创建者' : '成员'} · ${online ? '已连接' : '重新连接中…'}`} onClick={() => setOpen(!open)}>
+      <button className={`me-btn ${expanded ? 'expanded' : ''}`} title={`${me.name} · ${me.role === 'owner' ? '创建者' : '成员'} · ${online ? '已连接' : '重新连接中…'}`} onClick={() => setOpen(!open)}>
         <Avatar m={{ name: me.name, kind: 'human' }} online={online} />
+        {expanded && <span className="me-name">{me.name}</span>}
       </button>
       {open && (
         <div className="menu me-menu">

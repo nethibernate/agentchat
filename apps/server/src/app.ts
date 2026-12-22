@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, isReservedName, MAX_ROUNDS_LIMIT, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, FOLDER_COLORS, isReservedName, MAX_ROUNDS_LIMIT, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
 import { safeBranch, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -353,12 +353,20 @@ export async function buildApp(opts: AppOptions) {
   registerThemeRoutes(app, { auth, themes, requireUser, requireOwner });
 
   // ---- per-user personal group folders (independent sidebar organization) ----
+  const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const folderColor = z.enum(FOLDER_COLORS).nullable().optional();
+  const folderIcon = z.string().trim().max(16)
+    .refine(s => !/[\x00-\x1f\x7f]/.test(s), '图标不能包含控制字符')
+    .refine(s => [...graphemeSegmenter.segment(s)].length <= 2, '图标最多 2 个字符或 Emoji')
+    .transform(s => s || null)
+    .nullable().optional();
+
   app.get('/api/folders', async req => ({ folders: store.listFolders(requireUser(req).id) }));
 
   app.post('/api/folders', async req => {
     const user = requireUser(req);
-    const { name: folderName } = z.object({ name: groupName }).parse(req.body);
-    const folder = store.createFolder(user.id, folderName);
+    const { name: folderName, color, icon } = z.object({ name: groupName, color: folderColor, icon: folderIcon }).parse(req.body);
+    const folder = store.createFolder(user.id, folderName, { color: color ?? null, icon: icon ?? null });
     hub.send(user.id, { type: 'folder.upserted', folder });
     return { folder };
   });
@@ -366,7 +374,12 @@ export async function buildApp(opts: AppOptions) {
   app.patch('/api/folders/:id', async req => {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    const patch = z.object({ name: groupName.optional(), sortOrder: z.number().int().min(0).max(10_000).optional() }).parse(req.body);
+    const patch = z.object({
+      name: groupName.optional(),
+      sortOrder: z.number().int().min(0).max(10_000).optional(),
+      color: folderColor,
+      icon: folderIcon,
+    }).parse(req.body);
     const folder = store.updateFolder(user.id, id, patch);
     hub.send(user.id, { type: 'folder.upserted', folder });
     return { folder };

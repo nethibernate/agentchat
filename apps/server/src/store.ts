@@ -4,10 +4,10 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import type {
-  AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFolder, GroupLimitDefaults, GroupState,
+  AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, FolderColor, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFolder, GroupLimitDefaults, GroupState,
   Member, MemberDirPlan, Message, MessageMeta, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, RecentDir, Task, WorktreeInfo,
 } from '@agentchat/shared';
-import { AUTO_AVATARS, COLLAB_PHASES, DEFAULT_GROUP_BUDGET_USD, DEFAULT_TURN_BUDGET_USD, DOC_LIMITS, DOC_PATH, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, mentionsAll, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+import { AUTO_AVATARS, COLLAB_PHASES, DEFAULT_GROUP_BUDGET_USD, DEFAULT_TURN_BUDGET_USD, DOC_LIMITS, DOC_PATH, FOLDER_COLORS, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, mentionsAll, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 import type { WorktreeSave } from './agents/workspace.ts';
 
 export class HttpError extends Error {
@@ -204,28 +204,45 @@ export class Store {
   }
 
   // ---- per-user group folders (personal sidebar organization, independent per user) ----
+  private toFolder(r: Row): GroupFolder {
+    const rawColor = r.color ? String(r.color) : null;
+    const color = rawColor && (FOLDER_COLORS as readonly string[]).includes(rawColor) ? (rawColor as FolderColor) : null;
+    const icon = r.icon ? String(r.icon) : null;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      color,
+      icon,
+      sortOrder: Number(r.sort_order ?? 0),
+      createdAt: Number(r.created_at),
+    };
+  }
+
   listFolders(userId: string): GroupFolder[] {
-    return (this.db.prepare('SELECT id, name, sort_order, created_at FROM group_folders WHERE user_id = ? ORDER BY sort_order, created_at').all(userId) as Row[])
-      .map(r => ({ id: String(r.id), name: String(r.name), sortOrder: Number(r.sort_order ?? 0), createdAt: Number(r.created_at) }));
+    return (this.db.prepare('SELECT id, name, color, icon, sort_order, created_at FROM group_folders WHERE user_id = ? ORDER BY sort_order, created_at').all(userId) as Row[])
+      .map(r => this.toFolder(r));
   }
 
   getFolder(userId: string, id: string): GroupFolder {
-    const r = this.db.prepare('SELECT id, name, sort_order, created_at FROM group_folders WHERE id = ? AND user_id = ?').get(id, userId) as Row | undefined;
+    const r = this.db.prepare('SELECT id, name, color, icon, sort_order, created_at FROM group_folders WHERE id = ? AND user_id = ?').get(id, userId) as Row | undefined;
     if (!r) throw new HttpError(404, '分组不存在');
-    return { id: String(r.id), name: String(r.name), sortOrder: Number(r.sort_order ?? 0), createdAt: Number(r.created_at) };
+    return this.toFolder(r);
   }
 
-  createFolder(userId: string, name: string): GroupFolder {
+  createFolder(userId: string, name: string, opts?: { color?: FolderColor | null; icon?: string | null }): GroupFolder {
     const id = randomUUID();
     const order = Number((this.db.prepare('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM group_folders WHERE user_id = ?').get(userId) as Row).n);
-    this.db.prepare('INSERT INTO group_folders (id, user_id, name, sort_order, created_at) VALUES (?, ?, ?, ?, ?)').run(id, userId, name.trim(), order, Date.now());
+    this.db.prepare('INSERT INTO group_folders (id, user_id, name, color, icon, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, userId, name.trim(), opts?.color ?? null, opts?.icon ?? null, order, Date.now());
     return this.getFolder(userId, id);
   }
 
-  updateFolder(userId: string, id: string, patch: { name?: string; sortOrder?: number }): GroupFolder {
+  updateFolder(userId: string, id: string, patch: { name?: string; sortOrder?: number; color?: FolderColor | null; icon?: string | null }): GroupFolder {
     const cur = this.getFolder(userId, id);
-    this.db.prepare('UPDATE group_folders SET name = ?, sort_order = ? WHERE id = ? AND user_id = ?')
-      .run(patch.name?.trim() ?? cur.name, patch.sortOrder ?? cur.sortOrder, id, userId);
+    const nextColor = patch.color !== undefined ? patch.color : (cur.color ?? null);
+    const nextIcon = patch.icon !== undefined ? patch.icon : (cur.icon ?? null);
+    this.db.prepare('UPDATE group_folders SET name = ?, color = ?, icon = ?, sort_order = ? WHERE id = ? AND user_id = ?')
+      .run(patch.name?.trim() ?? cur.name, nextColor, nextIcon, patch.sortOrder ?? cur.sortOrder, id, userId);
     return this.getFolder(userId, id);
   }
 

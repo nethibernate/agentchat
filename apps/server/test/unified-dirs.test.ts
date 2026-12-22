@@ -161,10 +161,14 @@ test('sole-AI auto-response: un-@ human messages wake the only AI when there is 
 });
 
 test('built-in specialist presets ship out of the box and owner invite/create inherits dirs and enforces role access', async () => {
-  // Built-in role library includes all 6 presets.
+  // Built-in role library includes all 7 presets.
   const defs = (await h.owner.req('GET', '/api/defs')).data;
   const builtinIds = defs.agents.filter((a: any) => a.scope === 'builtin').map((a: any) => a.id).sort();
-  assert.deepEqual(builtinIds, ['captain', 'client', 'planner', 'qa', 'reviewer', 'server']);
+  assert.deepEqual(builtinIds, ['captain', 'client', 'git', 'planner', 'qa', 'reviewer', 'server']);
+  const gitDef = defs.agents.find((a: any) => a.id === 'git' && a.scope === 'builtin');
+  assert.equal(gitDef?.name, 'Git专员');
+  assert.equal(gitDef?.access, 'write');
+  assert.deepEqual(gitDef?.problems, []);
 
   const workRepo = makeGitRepo('owner-work');
   const refRepo = makeGitRepo('owner-ref');

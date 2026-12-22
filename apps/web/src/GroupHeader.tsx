@@ -203,7 +203,7 @@ function TabsHeader({ g }: { g: Group }) {
         ))}
       </nav>
       <div className="crumbs">
-        <span className="crumb">{folder?.name ?? '全部群聊'}</span><Icon name="right" /><TitleEditor group={g} />
+        <span className="crumb">{folder ? `${folder.icon ? `${folder.icon} ` : ''}${folder.name}` : '全部群聊'}</span><Icon name="right" /><TitleEditor group={g} />
         {g.goal && <span className="crumb-goal" title={g.goal}><b>目标</b>{g.goal}</span>}
         <HeaderActions g={g} />
       </div>

@@ -5,6 +5,7 @@ import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
 import { Modal } from './Modals.tsx';
 import { toBase64 } from './Library.tsx';
+import { AccountPane } from './Team.tsx';
 import { Icon } from './Icon.tsx';
 import { resolveTheme, schemeFor, useSystemScheme } from './theme/ThemeProvider.tsx';
 
@@ -325,7 +326,9 @@ export function UpdatePane() {
   );
 }
 
-export function SettingsModal({ initialTab = 'appearance', onClose }: { initialTab?: 'appearance' | 'env' | 'update'; onClose: () => void }) {
+type SettingsTab = 'appearance' | 'env' | 'update' | 'account';
+
+export function SettingsModal({ initialTab = 'appearance', onClose }: { initialTab?: SettingsTab; onClose: () => void }) {
   const me = useStore(s => s.me)!;
   const themes = useStore(s => s.themes);
   const picked = useStore(s => s.myTheme);
@@ -342,8 +345,8 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
   }, []);
   const canManageThemes = useLocalThemes || isOwner;
   const canSetHubDefault = isOwner && (!useLocalThemes || isLocalServer);
-  const resolveTab = (t: 'appearance' | 'env' | 'update') => (t === 'update' && !hasUpdater ? 'appearance' : t);
-  const [tab, setTab] = useState<'appearance' | 'env' | 'update'>(() => resolveTab(initialTab));
+  const resolveTab = (t: SettingsTab): SettingsTab => (t === 'update' && !hasUpdater ? 'appearance' : t);
+  const [tab, setTab] = useState<SettingsTab>(() => resolveTab(initialTab));
   useEffect(() => { setTab(resolveTab(initialTab)); }, [initialTab, hasUpdater]);
   const { choice } = resolveTheme(themes, picked, def);
   const mode = useStore(s => s.colorMode);
@@ -413,13 +416,13 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
   return (
     <Modal title="设置" sub={`${me.name} · ${isOwner ? '创建者' : '成员'}`} onClose={onClose} wide>
       <nav className="settings-tabs">
-        <button className={tab === 'appearance' ? 'on' : ''} onClick={() => setTab('appearance')}><Icon name="palette" />外观</button>
-        <button className={tab === 'env' ? 'on' : ''} onClick={() => setTab('env')}><Icon name="terminal" />本机工具</button>
-        {hasUpdater && <button className={tab === 'update' ? 'on' : ''} onClick={() => setTab('update')}><Icon name="download" />检查更新</button>}
-        <button onClick={() => actions.openModal('account')}><Icon name="key" />账号与密码</button>
+        <button type="button" className={tab === 'appearance' ? 'on' : ''} onClick={() => setTab('appearance')}><Icon name="palette" />外观</button>
+        <button type="button" className={tab === 'env' ? 'on' : ''} onClick={() => setTab('env')}><Icon name="terminal" />本机工具</button>
+        {hasUpdater && <button type="button" className={tab === 'update' ? 'on' : ''} onClick={() => setTab('update')}><Icon name="download" />检查更新</button>}
+        <button type="button" className={tab === 'account' ? 'on' : ''} onClick={() => setTab('account')}><Icon name="key" />账号与密码</button>
       </nav>
 
-      {tab === 'env' ? <LocalEnvPane isOwner={isOwner} myId={me.id} /> : tab === 'update' ? <UpdatePane /> : <>
+      {tab === 'env' ? <LocalEnvPane isOwner={isOwner} myId={me.id} /> : tab === 'update' ? <UpdatePane /> : tab === 'account' ? <AccountPane /> : <>
       <div className="mode-row">
         <h4>颜色模式</h4>
         <div className="seg mode-seg" role="radiogroup" aria-label="颜色模式">

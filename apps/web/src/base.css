@@ -905,7 +905,7 @@ kbd { font-family: var(--ac-font-mono); font-size: 10.5px; padding: 0 4px; borde
 .team-policy button { flex: 1; }
 
 /* ---- settings › appearance ---- */
-.settings-tabs { display: flex; gap: 4px; margin: -4px 0 16px; border-bottom: 1px solid var(--ac-line); }
+.settings-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: -4px 0 16px; border-bottom: 1px solid var(--ac-line); }
 .settings-tabs > * { display: inline-flex; align-items: center; gap: 6px; padding: 8px 10px; font-size: 13px; color: var(--ac-ink-3); border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .settings-tabs .on { color: var(--ac-ink); border-bottom-color: var(--ac-accent); font-weight: 500; }
 .settings-tabs button:hover { color: var(--ac-ink); }
@@ -1617,3 +1617,6 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .upd-prefs { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--ac-line); }
 .upd-prefs h4 { margin: 0; font-size: 13px; color: var(--ac-ink-2); }
 .upd-prefs .field { margin-bottom: 0; }
+.account-pane { display: flex; flex-direction: column; gap: 14px; max-width: 460px; }
+.account-sessions { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--ac-line); }
+.account-sessions h4 { margin: 0; font-size: 13px; color: var(--ac-ink-2); }

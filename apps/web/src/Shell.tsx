@@ -7,7 +7,7 @@ import { FolderModal, GroupModal, MembersModal } from './Modals.tsx';
 import { ComputersModal } from './Computers.tsx';
 import { NotificationBell } from './Notifications.tsx';
 import { PermissionModal } from './Permissions.tsx';
-import { AccountModal, TeamModal } from './Team.tsx';
+import { TeamModal } from './Team.tsx';
 import { LibraryModal } from './Library.tsx';
 import { ModelsModal } from './Models.tsx';
 import { SettingsModal } from './Settings.tsx';
@@ -117,7 +117,7 @@ export function Shell() {
       {modal === 'folder-edit' && folder && <FolderModal folder={folder} onClose={close} />}
       {modal === 'group' && <GroupModal folderId={folder?.id ?? null} onClose={close} onLibrary={() => actions.openModal('library')} />}
       {modal === 'team' && <TeamModal onClose={close} />}
-      {modal === 'account' && <AccountModal onClose={close} />}
+      {modal === 'account' && <SettingsModal initialTab="account" onClose={close} />}
       {modal === 'settings' && <SettingsModal onClose={close} />}
       {modal === 'env' && <SettingsModal initialTab="env" onClose={close} />}
       {modal === 'update' && <SettingsModal initialTab="update" onClose={close} />}

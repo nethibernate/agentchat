@@ -199,8 +199,7 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
 }
 
 // Everyone: change password, sign out elsewhere, sign out.
-export function AccountModal({ onClose }: { onClose: () => void }) {
-  const me = useStore(s => s.me)!;
+export function AccountPane() {
   const [oldPassword, setOld] = useState('');
   const [newPassword, setNew] = useState('');
   const [confirm2, setConfirm] = useState('');
@@ -215,21 +214,38 @@ export function AccountModal({ onClose }: { onClose: () => void }) {
     const { ended } = await api<{ ended: number }>('POST', '/api/me/logout-others');
     setNote(ended ? `已退出其他 ${ended} 处登录。` : '没有其他设备上的登录。');
   });
+  const signOut = useSubmit(async () => {
+    await api('POST', '/api/logout');
+    location.href = '/';
+  });
   return (
-    <Modal title="我的账号" sub={`${me.name} · ${me.role === 'owner' ? '创建者' : '成员'}`} onClose={onClose}>
+    <div className="account-pane">
       <form className="form" onSubmit={e => { e.preventDefault(); void change.run(); }}>
-        <label>当前密码<input type="password" value={oldPassword} onChange={e => setOld(e.target.value)} /></label>
-        <label>新密码<input type="password" value={newPassword} onChange={e => setNew(e.target.value)} placeholder="至少 8 位" /></label>
-        <label>确认新密码<input type="password" value={confirm2} onChange={e => setConfirm(e.target.value)} /></label>
+        <label>当前密码<input type="password" value={oldPassword} autoComplete="current-password" onChange={e => setOld(e.target.value)} /></label>
+        <label>新密码<input type="password" value={newPassword} autoComplete="new-password" onChange={e => setNew(e.target.value)} placeholder="至少 8 位" /></label>
+        <label>确认新密码<input type="password" value={confirm2} autoComplete="new-password" onChange={e => setConfirm(e.target.value)} /></label>
         {change.error && <div className="error">{change.error}</div>}
         <button className="btn primary" disabled={change.busy || !oldPassword || !newPassword || !confirm2}>修改密码</button>
       </form>
       {note && <div className="ok-box">{note}</div>}
-      {others.error && <div className="error">{others.error}</div>}
-      <div className="modal-foot">
-        <button className="btn ghost" disabled={others.busy} onClick={others.run}>退出其他设备上的登录</button>
-        <button className="btn ghost" onClick={async () => { await api('POST', '/api/logout'); location.href = '/'; }}>退出登录</button>
-      </div>
+      {(others.error || signOut.error) && <div className="error">{others.error || signOut.error}</div>}
+      <section className="account-sessions">
+        <h4>登录会话</h4>
+        <div className="row">
+          <button type="button" className="btn ghost" disabled={others.busy} onClick={others.run}>退出其他设备上的登录</button>
+          <button type="button" className="btn ghost danger" disabled={signOut.busy} onClick={signOut.run}>退出登录</button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export function AccountModal({ onClose }: { onClose: () => void }) {
+  const me = useStore(s => s.me)!;
+  return (
+    <Modal title="我的账号" sub={`${me.name} · ${me.role === 'owner' ? '创建者' : '成员'}`} onClose={onClose}>
+      <AccountPane />
+      <div className="modal-foot"><button type="button" className="btn primary" onClick={onClose}>完成</button></div>
     </Modal>
   );
 }

@@ -160,7 +160,14 @@ export class AgentRunner {
   // (and says so once); switching to another runtime starts a new session.
   // Directories where a member's project-level definition and skill files are looked up.
   private defDirs(me: Member): string[] {
-    return this.store.memberDirs(me.id).map(d => d.path);
+    const dirs = this.store.memberDirs(me.id).map(d => d.path);
+    if (!me.nodeId) {
+      const snap = this.store.getAgent(me.id).snapshot;
+      if (snap?.scope === 'project' && snap.dir && !dirs.some(p => samePath(p, snap.dir!))) {
+        dirs.push(snap.dir);
+      }
+    }
+    return dirs;
   }
 
   private defOpts(nodeId: string | null | undefined, userId?: string): LibraryOpts {
@@ -216,6 +223,7 @@ export class AgentRunner {
       scope: info.scope, name: agent.name, description: info.description, access: info.access, avatar: info.avatar,
       instructions: info.instructions, skills: info.skills, model: model.id, effort: effectiveEffort,
       ...(prev.modelPinned ? { modelPinned: true } : {}),
+      ...(info.scope === 'project' && info.dir ? { dir: info.dir } : {}),
       ...(info.scope === 'personal' && userId ? { userId } : {}),
       ...(prev.addedBy ? { addedBy: prev.addedBy } : {}),
     };
@@ -793,6 +801,7 @@ export class AgentRunner {
         const snapshot: DefSnapshot = {
           scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar,
           instructions: d.instructions, skills: d.skills, model: model.id, effort: d.effort,
+          ...(d.scope === 'project' && d.dir ? { dir: d.dir } : {}),
           ...(d.scope === 'personal' && ownerUserId ? { userId: ownerUserId } : {}),
         };
         return act(g.ownerInvite, `拉入 ${d.name}`, `${d.name}（${model.id}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? '，只读' : ''}）：${d.description}\n理由：${reason}`,

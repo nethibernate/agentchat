@@ -115,7 +115,7 @@ export function Shell() {
 
       {modal === 'folder-new' && <FolderModal onClose={close} />}
       {modal === 'folder-edit' && folder && <FolderModal folder={folder} onClose={close} />}
-      {modal === 'group' && <GroupModal folderId={folder?.id ?? null} onClose={close} />}
+      {modal === 'group' && <GroupModal folderId={folder?.id ?? null} onClose={close} onLibrary={() => actions.openModal('library')} />}
       {modal === 'team' && <TeamModal onClose={close} />}
       {modal === 'account' && <AccountModal onClose={close} />}
       {modal === 'settings' && <SettingsModal onClose={close} />}

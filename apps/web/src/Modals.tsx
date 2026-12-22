@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
+import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, Group, GroupFolder, Member, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
 import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
@@ -9,8 +9,8 @@ import { Icon } from './Icon.tsx';
 import { desktop } from './desktop.ts';
 import { TagChips } from './Models.tsx';
 import {
-  buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary, sameDirPath,
-  serializeDirDrafts, suggestMemberName, toDirDrafts, validatePendingAgent,
+  buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
+  sameDirPath, serializeDirDrafts, suggestMemberName, toDirDrafts, validatePendingAgent,
   type DirDraft, type GuardrailDraft, type PendingAgentDraft,
 } from './member-draft.ts';
 export { serializeDirDrafts, toDirDrafts, type DirDraft, type GuardrailDraft } from './member-draft.ts';
@@ -32,7 +32,7 @@ export function modelSections(c: Catalog) {
   return out;
 }
 
-export function Modal({ title, sub, children, onClose, wide, size }: { title: string; sub?: string; children: ReactNode; onClose: () => void; wide?: boolean; size?: 'md' | 'wide' | 'workbench' }) {
+export function Modal({ title, sub, children, onClose, wide, size, className }: { title: string; sub?: string; children: ReactNode; onClose: () => void; wide?: boolean; size?: 'md' | 'wide' | 'workbench'; className?: string }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     addEventListener('keydown', k);
@@ -40,7 +40,8 @@ export function Modal({ title, sub, children, onClose, wide, size }: { title: st
   }, [onClose]);
   // On <body>, so a dialog opened from a panel that hides on narrow screens
   // (the inspector) stays on screen.
-  const cls = wide || size === 'wide' ? 'wide' : size === 'workbench' ? 'workbench' : size === 'md' ? 'md' : '';
+  const sizeCls = wide || size === 'wide' ? 'wide' : size === 'workbench' ? 'workbench' : size === 'md' ? 'md' : '';
+  const cls = [sizeCls, className ?? ''].filter(Boolean).join(' ');
   return createPortal(
     <div className="modal-mask" onMouseDown={e => e.target === e.currentTarget && onClose()}>
       <div className={`modal ${cls}`}>
@@ -198,7 +199,7 @@ export function FolderModal({ folder, onClose }: { folder?: GroupFolder; onClose
       <div className="field">
         <label>分组名称</label>
         <input value={name} maxLength={60} placeholder="例如：核心功能、日常排查、跨端联调" autoFocus
-          onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && name.trim() && run()} />
+          onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && !isIme(e) && name.trim() && run()} />
       </div>
       {(error || del.error) && <div className="error">{error || del.error}</div>}
       <div className="modal-foot">
@@ -270,282 +271,47 @@ export function GuardrailsEditor({
 
 // A definition that can join a group right now.
 const usableDef = (d: AgentDefInfo) => !d.problems.length && !!d.model;
+// Guard Enter shortcuts against Chinese/Japanese/Korean IME composition confirmation.
+const isIme = (e: React.KeyboardEvent) => e.nativeEvent.isComposing || e.keyCode === 229;
 
-// ---- unified GroupModal: one group model for solo, multi-repo, and team collab ----
-
-export function GroupModal({ folderId: initialFolderId, onClose }: { folderId: string | null; onClose: () => void }) {
-  const me = useStore(s => s.me)!;
-  const isHubOwner = me.role === 'owner';
-  const folders = useStore(s => s.folders);
-  const recentDirs = useStore(s => s.recentDirs);
-  const catalog = useStore(s => s.catalog);
-  const nodeCatalogs = useStore(s => s.nodeCatalogs);
-  const [name, setName] = useState('');
-  const [folderId, setFolderId] = useState<string>(initialFolderId ?? '');
-  const [branch, setBranch] = useState('');
-  const [requirement, setRequirement] = useState('');
-  const [starter, setStarter] = useState(false);
-  const [collabFlow, setCollabFlow] = useState(false);
-  const [permission, setPermission] = useState<PermissionTier>('default');
-  const [defs, setDefs] = useState<AgentDefInfo[] | null>(null);
-  const [owner, setOwner] = useState<string | null>(null);
-  const [ownerModelId, setOwnerModelId] = useState('');
-  const [ownerDirs, setOwnerDirs] = useState<DirDraft[]>([]);
-  const [localNodeId, setLocalNodeId] = useState<string | null>(null);
-  const [localNodeHere, setLocalNodeHere] = useState(false);
-  const [nodeInitDone, setNodeInitDone] = useState(false);
-  const [nodeRecentDirs, setNodeRecentDirs] = useState<RecentDir[]>([]);
-  const [guard, setGuard] = useState<GuardrailDraft>({ ceiling: null, shareDiff: true, budget: '0' });
-  const [guardDirty, setGuardDirty] = useState(false);
-  const ownerTouched = useRef(false);
-  const nodes = useStore(s => s.nodes);
-
-  useEffect(() => {
-    void actions.loadRecentDirs();
-    if (isHubOwner) void actions.loadCatalog();
-    let live = true;
-    (async () => {
-      const list = await actions.loadNodes().catch(() => [] as NodeInfo[]);
-      let chosen: NodeInfo | undefined;
-      let isHere = false;
-      if (desktop) {
-        const st = await desktop.node.status().catch(() => null);
-        if (st?.paired && st.nodeId && (!st.userId || st.userId === me.id)) {
-          // Verify the local desktop node still exists and is online on this server.
-          const matched = list.find(x => x.id === st.nodeId && x.online);
-          if (matched) { chosen = matched; isHere = true; }
-        }
-      }
-      if (!chosen && !isHubOwner) {
-        chosen = list.find(x => x.online);
-      }
-      if (!live) return;
-      const nodeId = chosen?.id ?? null;
-      setLocalNodeId(nodeId);
-      setLocalNodeHere(isHere);
-      setGuardDirty(false);
-      setGuard(chosen
-        ? { ceiling: chosen.ceiling, shareDiff: chosen.shareDiff, budget: String(chosen.groupBudgetUsd) }
-        : { ceiling: null, shareDiff: true, budget: '0' });
-      if (nodeId) {
-        void actions.loadNodeCatalog(nodeId);
-        api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(nodeId)}`)
-          .then(r => { if (live) setNodeRecentDirs(r.dirs); }).catch(() => {});
-      }
-      setNodeInitDone(true);
-    })().catch(() => { if (live) setNodeInitDone(true); });
-    return () => { live = false; };
-  }, [isHubOwner, me.id]);
-
-  // Re-fetch role definitions whenever the resolved catalog updates (e.g. slow
-  // Antigravity probe finishing live), without clobbering a manual owner choice.
-  const ownerCatCheckedAt = localNodeId ? nodeCatalogs[localNodeId]?.checkedAt : (isHubOwner ? catalog.checkedAt : undefined);
-  useEffect(() => {
-    if (!nodeInitDone) return;
-    let live = true;
-    api<DefLibrary>('GET', localNodeId ? `/api/defs?nodeId=${encodeURIComponent(localNodeId)}` : '/api/defs')
-      .then(l => {
-        if (!live) return;
-        const rows = l.agents.filter(a => !a.shadowedBy);
-        const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
-        rows.sort((a, b) => rank(a) - rank(b));
-        setDefs(rows);
-        if (!ownerTouched.current) {
-          const captain = rows.find(a => a.id === CAPTAIN_DEF);
-          setOwner((isHubOwner || !!localNodeId) && captain && usableDef(captain) ? captain.id : null);
-        }
-      })
-      .catch(() => { if (live) setDefs([]); });
-    return () => { live = false; };
-  }, [nodeInitDone, localNodeId, ownerCatCheckedAt, isHubOwner]);
-
-  // Keep guardrails synced with node defaults until the user edits them.
-  const localNode = localNodeId ? nodes.find(n => n.id === localNodeId) : undefined;
-  useEffect(() => {
-    if (guardDirty) return;
-    if (localNode) {
-      setGuard({ ceiling: localNode.ceiling, shareDiff: localNode.shareDiff, budget: String(localNode.groupBudgetUsd) });
-    } else if (!localNodeId) {
-      setGuard({ ceiling: null, shareDiff: true, budget: '0' });
-    }
-  }, [guardDirty, localNodeId, localNode?.ceiling, localNode?.shareDiff, localNode?.groupBudgetUsd]);
-
-  const canConfigureOwner = isHubOwner || !!localNodeId;
-
-  const { busy, error, run } = useSubmit(async () => {
-    const dirs = canConfigureOwner && owner ? serializeDirDrafts(ownerDirs) : [];
-    const ownerBudget = Math.max(0, Number(guard.budget) || 0);
-    const { group } = await api<{ group: Group }>('POST', '/api/groups', {
-      name: name.trim(),
-      folderId: folderId || null,
-      permission,
-      collabFlow,
-      starterDocs: starter,
-      requirement,
-      ...(branch.trim() ? { featureBranch: branch.trim() } : {}),
-      ...(owner ? {
-        owner: {
-          def: owner,
-          ...(localNodeId ? { nodeId: localNodeId } : {}),
-          ...(ownerModelId ? { modelId: ownerModelId } : {}),
-          ...(dirs.length ? { dirs } : {}),
-          // Only send guardrails when explicitly edited; otherwise server inherits computer defaults cleanly.
-          ...(canConfigureOwner && guardDirty ? { ceiling: guard.ceiling, shareDiff: guard.shareDiff, groupBudgetUsd: ownerBudget } : {}),
-        },
-      } : {}),
-    });
-    if (dirs.length && !localNodeId) void actions.loadRecentDirs();
-    actions.onEvent({ type: 'group.upserted', group });
-    await actions.openGroup(group.id);
-    onClose();
-  });
-
-  const captain = defs?.find(a => a.id === CAPTAIN_DEF);
-  const others = (defs ?? []).filter(a => a !== captain);
-  const pickedOwner = defs?.find(a => a.id === owner);
-  const ownerCatalog = localNodeId ? nodeCatalogs[localNodeId] : (isHubOwner ? catalog : null);
-  const availCatalogModels = (ownerCatalog?.models ?? []).filter(m => ownerCatalog?.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
-  const card = (d: AgentDefInfo, wide = false) => {
-    const usable = usableDef(d);
-    return (
-      <div key={d.file} className={`agent-card ${owner === d.id ? 'on' : ''} ${usable ? '' : 'off'} ${wide ? 'wide' : ''}`}
-        title={usable ? d.description : d.problems.join('；')} onClick={() => { if (usable) { ownerTouched.current = true; setOwner(d.id); setOwnerModelId(''); } }}>
-        <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size={wide ? undefined : 'sm'} />
-        <div>
-          <b>{d.name}{d.id === CAPTAIN_DEF && d.scope === 'builtin' && <span className="tag owner">推荐</span>}</b>
-          <small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.access === 'read' ? ' · 只读' : ''}` : `不可用：${d.problems[0]}`}</small>
-          {wide && d.description && <small className="desc">{d.description}</small>}
-        </div>
-        <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
-      </div>
-    );
-  };
-  const quickDirs = (localNodeId ? nodeRecentDirs : recentDirs).map(r => r.path);
-
-  return (
-    <Modal title="新建群聊" size="md" onClose={onClose}
-      sub="每个 AI 成员独立绑定自己的代码目录，默认直接修改；随时可以拉入更多 AI 或邀请同事一起协作。">
-      <div className="field-row">
-        <div className="field grow">
-          <label className="field-label"><span>群名称</span></label>
-          <input value={name} autoFocus placeholder="例如：订单导出功能" maxLength={60}
-            onChange={e => setName(e.target.value)} onKeyDown={e => e.key === 'Enter' && name.trim() && defs && run()} />
-        </div>
-        {folders.length > 0 && (
-          <div className="field folder-pick">
-            <label className="field-label"><span>分组</span><span className="opt">选填</span></label>
-            <select value={folderId} onChange={e => setFolderId(e.target.value)}>
-              <option value="">不分组</option>
-              {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-            </select>
-          </div>
-        )}
-      </div>
-
-      <div className="field">
-        <label className="field-label"><span>群主 AI</span><span className="opt">选填 · 之后随时可设或更换，单 AI 无群主也会自动回复</span></label>
-        {defs === null ? <div className="muted small">读取中…</div> : (
-          <div className="agent-grid owner-pick">
-            {captain && card(captain, true)}
-            {others.map(d => card(d))}
-            <div className={`agent-card ${owner === null ? 'on' : ''}`} onClick={() => { ownerTouched.current = true; setOwner(null); }}>
-              <div><b>暂不设群主</b><small>单 AI 时自动回复；多个 AI 时按 @ 触发</small></div>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {canConfigureOwner && owner && availCatalogModels.length > 0 && (
-        <div className="field">
-          <label className="field-label">
-            <span>{pickedOwner?.name ?? '群主'}使用的模型</span>
-            <span className="opt">默认按角色自动匹配，也可当场切换</span>
-          </label>
-          <select value={ownerModelId} onChange={e => setOwnerModelId(e.target.value)}>
-            <option value="">自动推荐（{pickedOwner?.model ?? '按本机可用模型'}）</option>
-            {availCatalogModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
-          </select>
-        </div>
-      )}
-
-      {canConfigureOwner && owner && (
-        <div className="field">
-          <label className="field-label">
-            <span>{pickedOwner?.name ?? '群主'}绑定的目录</span>
-            <span className="opt">选填 · 之后群主拉入/创建的 AI 会默认继承这些目录</span>
-          </label>
-          <DirListEditor dirs={ownerDirs} onChange={setOwnerDirs} quickDirs={quickDirs}
-            nodeId={localNodeId} allowFor={localNodeHere && localNodeId ? localNodeId : undefined}
-            allowMode={pickedOwner?.access !== 'read'}
-            hint="默认「直接修改」：改动直接落在真实目录；需要隔离时可切换为 worktree 或本群分支。" />
-        </div>
-      )}
-
-      {localNodeId && owner && (
-        <GuardrailsEditor value={guard} onChange={next => { setGuard(next); setGuardDirty(true); }}
-          isRemoteNode onNodeDefaults={() => actions.openModal('computers')} />
-      )}
-
-      <div className="field">
-        <label className="field-label"><span>权限</span><span className="opt">之后可在群顶部随时修改</span></label>
-        <div className="seg">{(['readonly', 'default', 'full', ...(isHubOwner ? ['bypass'] : [])] as PermissionTier[]).map(t => (
-          <button key={t} type="button" className={permission === t ? 'on' : ''} onClick={() => setPermission(t)}>{PERMISSION_TIERS[t].label}</button>
-        ))}</div>
-        <div className="seg-desc">{(['readonly', 'default', 'full', 'bypass'] as PermissionTier[]).map(t => (
-          <small key={t} className={permission === t ? 'on' : ''} aria-hidden={permission !== t}>{PERMISSION_TIERS[t].desc}</small>
-        ))}</div>
-      </div>
-
-      <details className="adv-box">
-        <summary>协作流程与共享资料（选填）</summary>
-        <div className="adv-body">
-          <div className="field">
-            <label className="field-label"><span>需求说明</span><span className="opt">自动写入资料「需求.md」</span></label>
-            <textarea className="req-input" rows={3} value={requirement} maxLength={DOC_LIMITS.body}
-              placeholder="写下目标、范围或接口约定（可留空，建群后随时补充）"
-              onChange={e => setRequirement(e.target.value)} />
-          </div>
-          <label className={`check-card ${starter ? 'on' : ''}`}>
-            <input type="checkbox" checked={starter} onChange={e => setStarter(e.target.checked)} />
-            <span>
-              <b>初始化共享资料骨架</b>
-              <small>创建 需求.md、方案.md、联调.md 等共享文档，方便跨端/多人对齐</small>
-            </span>
-          </label>
-          <label className={`check-card ${collabFlow ? 'on' : ''}`}>
-            <input type="checkbox" checked={collabFlow} onChange={e => setCollabFlow(e.target.checked)} />
-            <span>
-              <b>开启四阶段流程</b>
-              <small>需求澄清 → 方案对齐 → 各自实现 → 联调（随时可在群顶部菜单开关）</small>
-            </span>
-          </label>
-          <div className="field">
-            <label className="field-label"><span>本群功能分支名</span><span className="opt">仅「本群分支」模式的目录使用</span></label>
-            <input value={branch} placeholder="例如 feature/login-v2；不填自动用 agentchat/群号/group" maxLength={200}
-              onChange={e => setBranch(e.target.value)} />
-          </div>
-        </div>
-      </details>
-
-      {error && <div className="error">{error}</div>}
-      <div className="modal-foot"><button type="button" className="btn ghost" onClick={onClose}>取消</button>
-        <button type="button" className="btn primary" disabled={busy || !name.trim() || !defs} onClick={run}>创建</button></div>
-    </Modal>
-  );
-}
-
-// ---- Plan A Split-Workbench MembersModal ----
+// ---- Shared Plan A Split-Workbench (powers both GroupModal and MembersModal) ----
 // Left pane: light tabs (AI 角色 / 裸模型 / 同事) + live search.
 // Right pane: independent per-AI accordion cards (each pins its own nodeId,
 // dirs, model/effort, and optional guardrail overrides) + colleague pill strip.
+// In `create` mode, any AI card in the right pane can be toggled as 👑 群主
+// (defaulting to built-in Captain when usable) and non-owner cards can inherit
+// the right-pane owner's directories live before the group is even created.
 
 const DIR_MODE_SHORT: Record<DirMode, string> = { direct: '直接', worktree: 'worktree', branch: '分支' };
 
-export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string; onClose: () => void; onLibrary?: () => void }) {
-  const g = useStore(s => s.groups.find(x => x.id === groupId));
+interface MemberWorkbenchProps {
+  mode: 'create' | 'add';
+  title: string;
+  sub: string;
+  modalClassName?: string;
+  groupId?: string;
+  groupMembers?: Member[];
+  existingOwnerMember?: Member;
+  canManage: boolean;
+  allowEmptySubmit?: boolean;
+  submitDisabled?: boolean;
+  submitLabel: (count: number, busy: boolean) => string;
+  emptyCartTitle: string;
+  emptyCartDesc: string;
+  header?: ReactNode;
+  onLibrary?: () => void;
+  onClose: () => void;
+  onSubmit: (res: { items: PendingAgentDraft[]; userIds: string[]; ownerUid: string | null }) => Promise<void>;
+  submitTriggerRef?: MutableRefObject<(() => void) | null>;
+}
+
+function MemberWorkbench({
+  mode, title, sub, modalClassName, groupId, groupMembers, existingOwnerMember,
+  canManage, allowEmptySubmit = false, submitDisabled = false, submitLabel,
+  emptyCartTitle, emptyCartDesc, header, onLibrary, onClose, onSubmit, submitTriggerRef,
+}: MemberWorkbenchProps) {
   const me = useStore(s => s.me)!;
   const isOwner = me.role === 'owner';
-  const canManage = g ? canManageGroup(g, me) : false;
   const users = useStore(s => s.users);
   const hubRecentDirs = useStore(s => s.recentDirs);
   const nodes = useStore(s => s.nodes);
@@ -563,42 +329,51 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   const [search, setSearch] = useState('');
   const [items, setItems] = useState<PendingAgentDraft[]>([]);
   const [activeUid, setActiveUid] = useState<string | null>(null);
+  const [ownerUid, setOwnerUid] = useState<string | null>(null);
   const [selUsers, setSelUsers] = useState<string[]>([]);
   const [localError, setLocalError] = useState('');
   const uidSeq = useRef(1);
+  const autoSeedSig = useRef<string | null>(null);
+  const cartTouched = useRef(false);
 
   // Discover paired computer nodes once on open.
   useEffect(() => {
     void actions.loadUsers();
     void actions.loadRecentDirs();
     if (isOwner) void actions.loadCatalog();
+    let live = true;
     (async () => {
       let hereId: string | null = null;
       if (desktop) {
         const st = await desktop.node.status().catch(() => null);
         if (st?.paired && st.nodeId && (!st.userId || st.userId === me.id)) hereId = st.nodeId;
       }
+      if (!live) return;
       setHereNodeId(hereId);
       const list = await actions.loadNodes().catch(() => [] as NodeInfo[]);
+      if (!live) return;
       const onlineHere = hereId && list.some(n => n.id === hereId && n.online) ? hereId : null;
       const firstOnline = list.find(n => n.online)?.id ?? null;
       // Hub owner defaults to Hub local unless running from a remote paired desktop;
       // regular members always run on their paired online node.
       const picked = isOwner ? (onlineHere ?? null) : (onlineHere ?? firstOnline);
       setTargetNodeId(picked);
-      if (!isOwner && !picked && canManage) setLeftTab('users');
+      if (mode === 'add' && !isOwner && !picked && canManage) setLeftTab('users');
       setNodeInitDone(true);
-    })().catch(() => setNodeInitDone(true));
-  }, [isOwner, me.id, canManage]);
+    })().catch(() => { if (live) setNodeInitDone(true); });
+    return () => { live = false; };
+  }, [mode, isOwner, me.id, canManage]);
 
   // Lazy-load catalog & recent dirs for the currently selected computer
   // WITHOUT clearing already-configured items in the right pane!
   useEffect(() => {
     if (!nodeInitDone || !targetNodeId) return;
+    let live = true;
     void actions.loadNodeCatalog(targetNodeId);
     api<{ dirs: RecentDir[] }>('GET', `/api/recent-dirs?nodeId=${encodeURIComponent(targetNodeId)}`)
-      .then(r => setRecentByNode(prev => ({ ...prev, [targetNodeId]: r.dirs })))
-      .catch(() => setRecentByNode(prev => ({ ...prev, [targetNodeId]: prev[targetNodeId] ?? [] })));
+      .then(r => { if (live) setRecentByNode(prev => ({ ...prev, [targetNodeId]: r.dirs })); })
+      .catch(() => { if (live) setRecentByNode(prev => ({ ...prev, [targetNodeId]: prev[targetNodeId] ?? [] })); });
+    return () => { live = false; };
   }, [nodeInitDone, targetNodeId]);
 
   // Re-fetch role definitions when switching computers OR when a node's live
@@ -612,21 +387,29 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
       return;
     }
     const params = new URLSearchParams();
-    if (isOwner && !targetNodeId) params.set('groupId', groupId);
+    if (groupId && isOwner && !targetNodeId) params.set('groupId', groupId);
     if (targetNodeId) params.set('nodeId', targetNodeId);
     const q = params.toString();
     let live = true;
     api<DefLibrary>('GET', q ? `/api/defs?${q}` : '/api/defs')
-      .then(l => { if (live) setDefsByNode(prev => ({ ...prev, [key]: l.agents.filter(a => !a.shadowedBy) })); })
+      .then(l => {
+        if (!live) return;
+        const rows = l.agents.filter(a => !a.shadowedBy);
+        if (mode === 'create') {
+          const rank = (a: AgentDefInfo) => (a.id === CAPTAIN_DEF ? 0 : a.scope === 'builtin' ? 1 : 2);
+          rows.sort((a, b) => rank(a) - rank(b));
+        }
+        setDefsByNode(prev => ({ ...prev, [key]: rows }));
+      })
       .catch(() => { if (live) setDefsByNode(prev => ({ ...prev, [key]: [] })); });
     return () => { live = false; };
-  }, [nodeInitDone, targetNodeId, isOwner, groupId, activeCatCheckedAt]);
+  }, [nodeInitDone, targetNodeId, isOwner, groupId, activeCatCheckedAt, mode]);
 
-  const members = g?.members ?? [];
-  const inGroup = new Set(members.map(m => m.userId));
+  const members = groupMembers ?? [];
+  const inGroup = new Set(mode === 'add' ? members.map(m => m.userId) : [me.id]);
   const candidates = users.filter(u => !inGroup.has(u.id) && !u.disabled);
   const activeSelUsers = canManage ? selUsers.filter(id => candidates.some(c => c.id === id)) : [];
-  const existingMemberNames = new Set(members.map(m => m.name));
+  const existingMemberNames = new Set(mode === 'add' ? members.map(m => m.name) : [me.name]);
   const selectedHumanNames = new Set(
     activeSelUsers.map(uid => candidates.find(u => u.id === uid)?.name).filter((x): x is string => !!x),
   );
@@ -655,6 +438,81 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   const targetNode = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
   const currentDefs = targetKey in defsByNode ? defsByNode[targetKey]! : null;
 
+  // In create mode, auto-seed usable built-in Captain as the default owner before
+  // the user touches the cart; switching target computers before editing the cart
+  // smoothly follows the selected computer so Captain never stays stuck on an old host.
+  useEffect(() => {
+    if (mode !== 'create' || !nodeInitDone || cartTouched.current) return;
+    if (!canAddAi) {
+      if (autoSeedSig.current !== null) {
+        autoSeedSig.current = null;
+        setItems([]);
+        setOwnerUid(null);
+        setActiveUid(null);
+      }
+      return;
+    }
+    if (currentDefs === null) {
+      if (autoSeedSig.current !== null && !autoSeedSig.current.startsWith(`${targetKey}\0`)) {
+        autoSeedSig.current = null;
+        setItems([]);
+        setOwnerUid(null);
+        setActiveUid(null);
+      }
+      return;
+    }
+    const captain = currentDefs.find(a => a.id === CAPTAIN_DEF);
+    const usable = !!(captain && usableDef(captain));
+    if (!usable) {
+      if (autoSeedSig.current !== null && !autoSeedSig.current.startsWith(`${targetKey}\0`)) {
+        autoSeedSig.current = null;
+        setItems([]);
+        setOwnerUid(null);
+        setActiveUid(null);
+      }
+      return;
+    }
+    const sig = `${targetKey}\0${captain.model ?? ''}\0${captain.effort ?? ''}`;
+    if (autoSeedSig.current === sig) return;
+    const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+    const uid = `ag-${uidSeq.current++}`;
+    const taken = new Set<string>([me.name]);
+    const draft: PendingAgentDraft = {
+      uid,
+      kind: 'role',
+      sourceId: captain.id,
+      nodeId: targetNodeId,
+      name: suggestMemberName(captain.name, me.name, taken),
+      baseName: captain.name,
+      avatar: captain.avatar,
+      access: captain.access,
+      defModel: captain.model ?? '',
+      defEffort: captain.effort ?? '',
+      modelId: '',
+      effort: '',
+      dirs: [],
+      guard: defaultGuardrailForNode(node),
+      guardDirty: false,
+      showGuard: false,
+      showManualDir: false,
+      manualPath: '',
+    };
+    autoSeedSig.current = sig;
+    setItems([draft]);
+    setOwnerUid(uid);
+    setActiveUid(uid);
+  }, [mode, nodeInitDone, canAddAi, targetKey, targetNodeId, currentDefs, me.name, nodes]);
+
+  // Keep activeUid & ownerUid valid whenever items are removed.
+  useEffect(() => {
+    if (activeUid && !items.some(x => x.uid === activeUid)) {
+      setActiveUid(items[0]?.uid ?? null);
+    }
+    if (ownerUid && !items.some(x => x.uid === ownerUid)) {
+      setOwnerUid(null);
+    }
+  }, [items, activeUid, ownerUid]);
+
   const catalogFor = (nodeId: string | null): Catalog & { loaded?: boolean } =>
     nodeId ? (nodeCatalogs[nodeId] ?? { models: [], runtimes: [], loaded: false }) : hubCatalog;
   const availModelsFor = (nodeId: string | null) => {
@@ -663,8 +521,13 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   };
   const quickDirsFor = (nodeId: string | null) => {
     const groupDirs = members.flatMap(m => (m.kind === 'agent' && (m.nodeId ?? null) === (nodeId ?? null) ? (m.dirs ?? []).map(d => d.path) : []));
+    const cartDirs = items.flatMap(x => ((x.nodeId ?? null) === (nodeId ?? null) ? x.dirs.map(d => d.path.trim()).filter(Boolean) : []));
     const recentList = nodeId ? (recentByNode[nodeId] ?? []) : hubRecentDirs;
-    return [...new Set([...groupDirs, ...recentList.map(r => r.path)])];
+    const out: string[] = [];
+    for (const p of [...groupDirs, ...cartDirs, ...recentList.map(r => r.path)]) {
+      if (p && !out.some(x => sameDir(x, p))) out.push(p);
+    }
+    return out;
   };
 
   const activeCatalog = catalogFor(targetNodeId);
@@ -675,7 +538,8 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
     .map(s => ({ ...s, models: s.models.filter(m => !q || m.id.toLowerCase().includes(q) || m.client.toLowerCase().includes(q) || (m.provider ?? '').toLowerCase().includes(q) || (m.note ?? '').toLowerCase().includes(q)) }))
     .filter(s => !q || s.models.length > 0);
 
-  const ownerMember = g ? members.find(m => m.id === g.ownerId) : undefined;
+  const draftOwner = mode === 'create' && ownerUid ? items.find(x => x.uid === ownerUid) : undefined;
+  const draftOwnerDirs = draftOwner ? draftOwner.dirs.filter(d => d.path.trim()) : [];
   const nodeNameOf = (nodeId: string | null) => (nodeId ? (nodes.find(n => n.id === nodeId)?.name ?? '远程电脑') : '本机 Hub');
   const showComputerBadges = new Set(items.map(x => x.nodeId ?? '')).size > 1
     || items.some(x => (x.nodeId ?? null) !== (targetNodeId ?? null));
@@ -683,8 +547,12 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
 
   const addRole = (d: AgentDefInfo) => {
     if (!canAddAi || !usableDef(d)) return;
+    cartTouched.current = true;
     const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
     const uid = `ag-${uidSeq.current++}`;
+    const preDirs: DirDraft[] = (!targetNodeId && d.scope === 'project' && d.dir)
+      ? [{ path: d.dir, access: (d.access === 'read' ? 'read' : 'write') as DirAccess, mode: 'direct' as DirMode, branch: '', sparse: '' }]
+      : [];
     setItems(prev => {
       const taken = new Set([...existingMemberNames, ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
       const draft: PendingAgentDraft = {
@@ -700,7 +568,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
         defEffort: d.effort ?? '',
         modelId: '',
         effort: '',
-        dirs: [],
+        dirs: preDirs,
         guard: defaultGuardrailForNode(node),
         guardDirty: false,
         showGuard: false,
@@ -715,6 +583,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
 
   const addModel = (m: AgentModel) => {
     if (!canAddAi) return;
+    cartTouched.current = true;
     const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
     const uid = `ag-${uidSeq.current++}`;
     setItems(prev => {
@@ -746,17 +615,20 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   };
 
   const patchItem = (uid: string, patch: Partial<PendingAgentDraft>) => {
+    cartTouched.current = true;
     setLocalError('');
     setItems(prev => prev.map(x => (x.uid === uid ? { ...x, ...patch } : x)));
   };
 
   const removeItem = (uid: string) => {
+    cartTouched.current = true;
     setLocalError('');
-    setItems(prev => {
-      const next = prev.filter(x => x.uid !== uid);
-      if (activeUid === uid) setActiveUid(next[0]?.uid ?? null);
-      return next;
-    });
+    setItems(prev => prev.filter(x => x.uid !== uid));
+  };
+
+  const toggleUser = (uid: string) => {
+    cartTouched.current = true;
+    setSelUsers(prev => (prev.includes(uid) ? prev.filter(x => x !== uid) : [...prev, uid]));
   };
 
   const toggleDir = (it: PendingAgentDraft, path: string) => {
@@ -783,6 +655,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
     if (it.nodeId && !allowFor) return;
     const p = await desktop.pickFolder(undefined, allowFor);
     if (!p) return;
+    cartTouched.current = true;
     setLocalError('');
     setItems(prev => prev.map(x => {
       if (x.uid !== it.uid || x.dirs.some(d => sameDir(d.path, p))) return x;
@@ -794,8 +667,11 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   };
 
   const inheritOwnerDirs = (it: PendingAgentDraft) => {
-    if (!ownerMember?.dirs?.length) return;
-    const incoming = copyDirsForRole(toDirDrafts(ownerMember.dirs), it.access);
+    const srcDirs = mode === 'create'
+      ? (draftOwner && draftOwner.uid !== it.uid && (draftOwner.nodeId ?? null) === (it.nodeId ?? null) ? draftOwnerDirs : [])
+      : (existingOwnerMember?.dirs?.length && (existingOwnerMember.nodeId ?? null) === (it.nodeId ?? null) ? toDirDrafts(existingOwnerMember.dirs) : []);
+    if (!srcDirs.length) return;
+    const incoming = copyDirsForRole(srcDirs, it.access);
     const merged = [...it.dirs];
     for (const d of incoming) {
       if (!merged.some(x => sameDir(x.path, d.path))) merged.push(d);
@@ -813,6 +689,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
     if (!expandedItem) return;
     const srcDirs = expandedItem.dirs.filter(d => d.path.trim());
     if (!srcDirs.length) return;
+    cartTouched.current = true;
     setItems(prev => prev.map(x => (
       x.uid !== expandedItem.uid && (x.nodeId ?? null) === (expandedItem.nodeId ?? null)
         ? { ...x, dirs: copyDirsForRole(srcDirs, x.access) }
@@ -843,20 +720,24 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
       return;
     }
     setLocalError('');
-    const payload = buildMembersPayload(items, activeSelUsers);
-    await api('POST', `/api/groups/${groupId}/members`, payload);
-    if (items.some(it => !it.nodeId && it.dirs.some(d => d.path.trim()))) void actions.loadRecentDirs();
-    onClose();
+    await onSubmit({ items, userIds: activeSelUsers, ownerUid: mode === 'create' ? ownerUid : null });
   });
 
-  if (!g) return null;
-
   const count = activeSelUsers.length + items.length;
+  const initialLoading = mode === 'create' && (!nodeInitDone || (canAddAi && currentDefs === null && !cartTouched.current));
+  const submitBtnDisabled = busy || submitDisabled || initialLoading || (!allowEmptySubmit && !count);
+
+  useEffect(() => {
+    if (!submitTriggerRef) return;
+    submitTriggerRef.current = () => { if (!submitBtnDisabled) void run(); };
+    return () => { submitTriggerRef.current = null; };
+  });
+
   const roleCountOf = (id: string) => items.filter(x => x.kind === 'role' && x.sourceId === id).length;
   const modelCountOf = (id: string) => items.filter(x => x.kind === 'model' && (x.modelId || x.sourceId) === id).length;
 
   const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter' || !canAddAi) return;
+    if (e.key !== 'Enter' || isIme(e) || !canAddAi) return;
     e.preventDefault();
     if (leftTab === 'roles') {
       const hit = filteredDefs.find(usableDef);
@@ -868,8 +749,8 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
   };
 
   return (
-    <Modal title={canManage ? '添加成员' : '拉 AI 进群'} size="workbench"
-      sub={`「${g.name}」· 左侧挑选角色、模型或同事，右侧为每位 AI 独立绑定目录与安全防护`} onClose={onClose}>
+    <Modal title={title} size="workbench" className={modalClassName} sub={sub} onClose={onClose}>
+      {header}
 
       {/* Computer selector bar: auto-hidden when only 1 computer is available */}
       {showComputerPicker && (
@@ -899,7 +780,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
           1. 挑选成员
         </button>
         <button type="button" className={narrowTab === 'cart' ? 'on' : ''} onClick={() => setNarrowTab('cart')}>
-          2. 待加入清单 ({count}){errorCount > 0 && <span className="wb-tab-err">⚠</span>}
+          2. {mode === 'create' ? '初始成员' : '待加入清单'} ({count}){errorCount > 0 && <span className="wb-tab-err">⚠</span>}
         </button>
       </div>
 
@@ -957,6 +838,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
                         <div className="wb-pick-info">
                           <div className="wb-pick-title">
                             <b>{d.name}</b>
+                            {mode === 'create' && d.id === CAPTAIN_DEF && d.scope === 'builtin' && <span className="tag owner">推荐群主</span>}
                             {d.access === 'read' && <span className="tag">只读</span>}
                             {taken && <span className="tag warn">已有同名</span>}
                             <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
@@ -1017,7 +899,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
                   const on = selUsers.includes(u.id);
                   return (
                     <div key={u.id} className={`wb-pick-item click ${on ? 'picked' : ''}`}
-                      onClick={() => setSelUsers(on ? selUsers.filter(x => x !== u.id) : [...selUsers, u.id])}>
+                      onClick={() => toggleUser(u.id)}>
                       <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.online} />
                       <div className="wb-pick-info">
                         <div className="wb-pick-title"><b>{u.name}</b></div>
@@ -1037,9 +919,11 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
         <section className="wb-right">
           <div className="wb-right-top">
             <span className="wb-right-title">
-              待加入清单
+              {mode === 'create' ? '初始成员' : '待加入清单'}
               <small className="muted">
-                {items.length ? ` · ${items.length} 位 AI（点击切换展开）` : activeSelUsers.length ? ` · ${activeSelUsers.length} 位同事` : ' · 每位 AI 独立绑目录与防护'}
+                {items.length
+                  ? ` · ${items.length} 位 AI${mode === 'create' ? '（可指定一位群主）' : '（点击切换展开）'}`
+                  : activeSelUsers.length ? ` · ${activeSelUsers.length} 位同事` : ' · 每位 AI 独立绑目录与防护'}
               </small>
             </span>
             {canCopyToPeers && (
@@ -1065,7 +949,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
                     return (
                       <span key={uid} className="wb-user-pill">
                         {u.name}
-                        <button type="button" aria-label={`移除 ${u.name}`} onClick={() => setSelUsers(selUsers.filter(x => x !== uid))}>✕</button>
+                        <button type="button" aria-label={`移除 ${u.name}`} onClick={() => toggleUser(uid)}>✕</button>
                       </span>
                     );
                   })}
@@ -1076,18 +960,22 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
             {/* Empty placeholder ONLY when 0 AIs AND 0 colleagues */}
             {items.length === 0 && activeSelUsers.length === 0 && (
               <div className="wb-empty-cart">
-                <b>从左侧挑选角色、模型或同事</b>
-                <p>点「＋加入」后会立刻在这里展开配置卡，点一下常用目录即可完成绑定。</p>
+                <b>{emptyCartTitle}</b>
+                <p>{emptyCartDesc}</p>
                 <div className="wb-empty-hints">
-                  <span>
-                    {canAddAi
-                      ? `当前电脑：${nodeNameOf(targetNodeId)} · ${targetNode
+                  {canAddAi ? (
+                    <span>
+                      当前电脑：{nodeNameOf(targetNodeId)} · {targetNode
                         ? `默认 ${PERMISSION_TIERS[targetNode.ceiling].label} / ${targetNode.shareDiff ? '传 diff' : '不传 diff'} / ${targetNode.groupBudgetUsd > 0 ? `$${targetNode.groupBudgetUsd}` : '不限额'}`
-                        : '随群权限'}`
-                      : '电脑未连接 · 连接后即可拉入自己的 AI'}
-                  </span>
-                  {canAddAi && ownerMember && (ownerMember.nodeId ?? null) === (targetNodeId ?? null) && (ownerMember.dirs?.length ?? 0) > 0 && (
-                    <span>群主目录：{ownerMember.dirs!.map(d => repoName(d.path)).join('、')}</span>
+                        : '随群权限'}
+                    </span>
+                  ) : (
+                    <button type="button" className="wb-empty-link" onClick={() => actions.openModal('computers')}>
+                      电脑未连接 · 点此打开「我的电脑」连接本机 →
+                    </button>
+                  )}
+                  {mode === 'add' && canAddAi && existingOwnerMember && (existingOwnerMember.nodeId ?? null) === (targetNodeId ?? null) && (existingOwnerMember.dirs?.length ?? 0) > 0 && (
+                    <span>群主目录：{existingOwnerMember.dirs!.map(d => repoName(d.path)).join('、')}</span>
                   )}
                 </div>
               </div>
@@ -1096,6 +984,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
             {/* Independent Per-AI Accordion Cards */}
             {items.map(it => {
               const open = activeUid === it.uid;
+              const isCardOwner = mode === 'create' && ownerUid === it.uid;
               const itNode = it.nodeId ? nodes.find(n => n.id === it.nodeId) : undefined;
               const errs = errorsByUid.get(it.uid) ?? [];
               const hasErr = errs.length > 0;
@@ -1106,15 +995,17 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
                 ? (effGuard.ceiling === 'bypass' ? ['readonly', 'default', 'full', 'bypass'] : ['readonly', 'default', 'full'])
                 : [null, 'readonly', 'default', 'full', 'bypass'];
               const itQuickDirs = quickDirsFor(it.nodeId);
-              const canInheritOwner = !!(ownerMember && (ownerMember.nodeId ?? null) === (it.nodeId ?? null) && (ownerMember.dirs?.length ?? 0) > 0);
+              const canInheritOwner = mode === 'create'
+                ? !!(draftOwner && draftOwner.uid !== it.uid && (draftOwner.nodeId ?? null) === (it.nodeId ?? null) && draftOwnerDirs.length > 0)
+                : !!(existingOwnerMember && (existingOwnerMember.nodeId ?? null) === (it.nodeId ?? null) && (existingOwnerMember.dirs?.length ?? 0) > 0);
               const canBrowse = !!(desktop && (!it.nodeId || it.nodeId === hereNodeId));
               const listId = `wb-dirs-${it.uid}`;
               const displayModel = it.modelId || it.defModel || it.sourceId;
 
               return (
-                <div key={it.uid} id={`wb-card-${it.uid}`} className={`wb-card ${open ? 'open' : ''} ${hasErr ? 'has-err' : ''}`}>
+                <div key={it.uid} id={`wb-card-${it.uid}`} className={`wb-card ${open ? 'open' : ''} ${isCardOwner ? 'is-owner' : ''} ${hasErr ? 'has-err' : ''}`}>
                   <div className="wb-card-head" onClick={() => setActiveUid(open ? null : it.uid)}>
-                    <Avatar m={{ name: it.name || it.baseName, def: it.avatar ? { avatar: it.avatar } : null }} size="sm" />
+                    <Avatar m={{ name: it.name || it.baseName, def: it.avatar ? { avatar: it.avatar } : null }} size="sm" owner={isCardOwner} />
                     <div className="wb-card-meta">
                       <div className="wb-card-top">
                         <b>{it.name.trim() || '（未命名）'}</b>
@@ -1134,6 +1025,20 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
                         </div>
                       )}
                     </div>
+                    {mode === 'create' && (
+                      <button
+                        type="button"
+                        className={`wb-owner-btn ${isCardOwner ? 'on' : ''}`}
+                        title={isCardOwner ? '当前为本群群主，点击取消群主身份' : '设为本群群主（负责任务拆解与协调，进群后可随时更换）'}
+                        onClick={e => {
+                          e.stopPropagation();
+                          cartTouched.current = true;
+                          setOwnerUid(prev => (prev === it.uid ? null : it.uid));
+                        }}
+                      >
+                        {isCardOwner ? '👑 群主' : '设为群主'}
+                      </button>
+                    )}
                     <span className="wb-caret">{open ? '▾' : '▸'}</span>
                     <button type="button" className="icon-btn wb-card-rm" aria-label="移除" title="移出清单"
                       onClick={e => { e.stopPropagation(); removeItem(it.uid); }}><Icon name="x" /></button>
@@ -1215,7 +1120,7 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
                             <input list={itQuickDirs.length > 0 ? listId : undefined} value={it.manualPath}
                               placeholder="输入本地目录路径，例如 D:\code\project"
                               onChange={e => patchItem(it.uid, { manualPath: e.target.value })}
-                              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addManualDir(it); } }} />
+                              onKeyDown={e => { if (e.key === 'Enter' && !isIme(e)) { e.preventDefault(); addManualDir(it); } }} />
                             <button type="button" className="btn sm primary" disabled={!it.manualPath.trim()} onClick={() => addManualDir(it)}>添加</button>
                             {canBrowse && (
                               <button type="button" className="btn sm ghost" onClick={() => void browseDir(it)}>浏览…</button>
@@ -1339,9 +1244,30 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
       {(localError || error) && <div className="error wb-foot-err">{localError || error}</div>}
       <div className="wb-foot">
         <div className="wb-foot-info">
-          <span>
-            已选 <b>{items.length}</b> 位 AI{activeSelUsers.length > 0 ? <>、<b>{activeSelUsers.length}</b> 位同事</> : null}
-          </span>
+          {mode === 'create' ? (
+            count === 0 ? (
+              <span>暂未添加成员（可直接建空群，进群后随时添加）</span>
+            ) : (
+              <span>
+                {items.length > 0 && (
+                  <>
+                    已选 <b>{items.length}</b> 位 AI
+                    {draftOwner
+                      ? <>（群主：<b>{draftOwner.name.trim() || draftOwner.baseName}</b>）</>
+                      : items.length === 1 && activeSelUsers.length === 0
+                        ? '（无群主 · 单 AI 自动回复）'
+                        : '（暂不设群主）'}
+                  </>
+                )}
+                {items.length > 0 && activeSelUsers.length > 0 ? ' · ' : ''}
+                {activeSelUsers.length > 0 && <><b>{activeSelUsers.length}</b> 位同事</>}
+              </span>
+            )
+          ) : (
+            <span>
+              已选 <b>{items.length}</b> 位 AI{activeSelUsers.length > 0 ? <>、<b>{activeSelUsers.length}</b> 位同事</> : null}
+            </span>
+          )}
           {errorCount > 0 && <span className="tag err">{errorCount} 项需修正</span>}
         </div>
         <div className="wb-foot-acts">
@@ -1349,11 +1275,207 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
             <button type="button" className="btn ghost wb-narrow-next" onClick={() => setNarrowTab('cart')}>去配置 ({count}) →</button>
           )}
           <button type="button" className="btn ghost" onClick={onClose}>取消</button>
-          <button type="button" className="btn primary" disabled={busy || !count} onClick={run}>
-            {busy ? '添加中…' : `添加${count ? ` ${count} 位` : ''}`}
+          <button type="button" className="btn primary" disabled={submitBtnDisabled} onClick={run}>
+            {submitLabel(count, busy)}
           </button>
         </div>
       </div>
     </Modal>
+  );
+}
+
+// ---- unified GroupModal: create group + pick multiple AI roles/models/colleagues + designate owner in one screen ----
+
+export function GroupModal({ folderId: initialFolderId, onClose, onLibrary }: { folderId: string | null; onClose: () => void; onLibrary?: () => void }) {
+  const me = useStore(s => s.me)!;
+  const isHubOwner = me.role === 'owner';
+  const folders = useStore(s => s.folders);
+  const [name, setName] = useState('');
+  const [folderId, setFolderId] = useState<string>(initialFolderId ?? '');
+  const [branch, setBranch] = useState('');
+  const [requirement, setRequirement] = useState('');
+  const [starter, setStarter] = useState(false);
+  const [collabFlow, setCollabFlow] = useState(false);
+  const [permission, setPermission] = useState<PermissionTier>('default');
+  const [showAdv, setShowAdv] = useState(false);
+  const advWrapRef = useRef<HTMLDivElement>(null);
+  const submitTriggerRef = useRef<(() => void) | null>(null);
+
+  // Drop stale folderId if the folder was deleted elsewhere while this dialog was open.
+  const effectiveFolderId = folders.some(f => f.id === folderId) ? folderId : '';
+
+  // Close the floating advanced-options popover on outside click or Escape
+  // (without dismissing the entire create-group modal).
+  useEffect(() => {
+    if (!showAdv) return;
+    const onDown = (e: MouseEvent) => {
+      if (advWrapRef.current && !advWrapRef.current.contains(e.target as Node)) setShowAdv(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.stopImmediatePropagation(); setShowAdv(false); }
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [showAdv]);
+
+  const header = (
+    <div className="wb-group-head" ref={advWrapRef}>
+      <div className="wb-group-row">
+        <label className="wb-field wb-group-name">
+          <span>群名称</span>
+          <input
+            value={name}
+            autoFocus
+            placeholder="例如：订单导出功能"
+            maxLength={60}
+            onChange={e => setName(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !isIme(e) && name.trim()) {
+                e.preventDefault();
+                submitTriggerRef.current?.();
+              }
+            }}
+          />
+        </label>
+        {folders.length > 0 && (
+          <label className="wb-field wb-group-folder">
+            <span>分组</span>
+            <select value={effectiveFolderId} onChange={e => setFolderId(e.target.value)}>
+              <option value="">不分组</option>
+              {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+            </select>
+          </label>
+        )}
+        <div className="wb-field wb-group-perm">
+          <span>群权限</span>
+          <div className="seg sm">
+            {(['readonly', 'default', 'full', ...(isHubOwner ? ['bypass'] : [])] as PermissionTier[]).map(t => (
+              <button key={t} type="button" className={permission === t ? 'on' : ''} title={PERMISSION_TIERS[t].desc}
+                onClick={() => setPermission(t)}>{PERMISSION_TIERS[t].label}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="wb-group-adv-bar">
+        <button type="button" className={`wb-adv-toggle ${showAdv ? 'open' : ''}`} onClick={() => setShowAdv(v => !v)}>
+          <span>{showAdv ? '▾' : '▸'} 协作流程与共享资料（选填）</span>
+        </button>
+        {(requirement.trim() || starter || collabFlow || branch.trim()) && (
+          <div className="wb-adv-badges">
+            {requirement.trim() && <span className="tag">已填需求</span>}
+            {starter && <span className="tag">资料骨架</span>}
+            {collabFlow && <span className="tag">四阶段流程</span>}
+            {branch.trim() && <span className="tag" title={branch.trim()}>分支 {branch.trim()}</span>}
+          </div>
+        )}
+        <span className="wb-perm-hint" title={PERMISSION_TIERS[permission].desc}>{PERMISSION_TIERS[permission].desc}</span>
+      </div>
+
+      {showAdv && (
+        <div className="wb-group-adv">
+          <div className="wb-group-adv-grid">
+            <label className="wb-field">
+              <span>需求说明 <small className="muted">（自动写入 需求.md）</small></span>
+              <textarea rows={3} value={requirement} maxLength={DOC_LIMITS.body}
+                placeholder="写下目标、范围或接口约定（可留空，建群后随时补充）"
+                onChange={e => setRequirement(e.target.value)} />
+            </label>
+            <div className="wb-group-adv-right">
+              <label className="node-check">
+                <input type="checkbox" checked={starter} onChange={e => setStarter(e.target.checked)} />
+                <span><b>初始化共享资料骨架</b>（需求.md、方案.md、联调.md）</span>
+              </label>
+              <label className="node-check">
+                <input type="checkbox" checked={collabFlow} onChange={e => setCollabFlow(e.target.checked)} />
+                <span><b>开启四阶段流程</b>（需求澄清 → 方案对齐 → 实现 → 联调）</span>
+              </label>
+              <label className="wb-field">
+                <span>本群功能分支名 <small className="muted">（仅「本群分支」模式目录使用）</small></span>
+                <input value={branch} placeholder="例如 feature/login-v2；留空自动生成" maxLength={200}
+                  onChange={e => setBranch(e.target.value)} />
+              </label>
+            </div>
+          </div>
+          <div className="wb-group-adv-foot">
+            <span>填写内容已自动暂存，收起后可直接继续挑选成员</span>
+            <button type="button" className="btn ghost sm" onClick={() => setShowAdv(false)}>完成收起</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <MemberWorkbench
+      mode="create"
+      title="新建群聊"
+      sub="建群时可直接拉入多位 AI 角色、裸模型与同事，并可任选一位 AI 作为群主；每位 AI 独立绑定代码目录与防护。"
+      modalClassName="wb-create"
+      canManage
+      allowEmptySubmit
+      submitDisabled={!name.trim()}
+      submitLabel={(_count, busy) => (busy ? '创建中…' : '创建群聊')}
+      emptyCartTitle="暂未添加初始成员（可直接创建空群）"
+      emptyCartDesc="从左侧点「＋加入」即可在建群时一次配齐 AI 成员与同事，并可任选一位 AI 设为群主；单 AI 不设群主也会自动回复。"
+      header={header}
+      onLibrary={onLibrary}
+      onClose={onClose}
+      submitTriggerRef={submitTriggerRef}
+      onSubmit={async ({ items, userIds, ownerUid }) => {
+        const membersPayload = buildCreateGroupMembersPayload(items, userIds, ownerUid);
+        const { group } = await api<{ group: Group }>('POST', '/api/groups', {
+          name: name.trim(),
+          folderId: effectiveFolderId || null,
+          permission,
+          collabFlow,
+          starterDocs: starter,
+          requirement,
+          ...(branch.trim() ? { featureBranch: branch.trim() } : {}),
+          ...membersPayload,
+        });
+        if (items.some(it => !it.nodeId && it.dirs.some(d => d.path.trim()))) void actions.loadRecentDirs();
+        actions.onEvent({ type: 'group.upserted', group });
+        await actions.openGroup(group.id);
+        onClose();
+      }}
+    />
+  );
+}
+
+// ---- Plan A Split-Workbench MembersModal ----
+
+export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string; onClose: () => void; onLibrary?: () => void }) {
+  const g = useStore(s => s.groups.find(x => x.id === groupId));
+  const me = useStore(s => s.me)!;
+  if (!g) return null;
+  const canManage = canManageGroup(g, me);
+  const ownerMember = g.members.find(m => m.id === g.ownerId);
+
+  return (
+    <MemberWorkbench
+      mode="add"
+      title={canManage ? '添加成员' : '拉 AI 进群'}
+      sub={`「${g.name}」· 左侧挑选角色、模型或同事，右侧为每位 AI 独立绑定目录与安全防护`}
+      groupId={groupId}
+      groupMembers={g.members}
+      existingOwnerMember={ownerMember}
+      canManage={canManage}
+      submitLabel={(count, busy) => (busy ? '添加中…' : `添加${count ? ` ${count} 位` : ''}`)}
+      emptyCartTitle="从左侧挑选角色、模型或同事"
+      emptyCartDesc="点「＋加入」后会立刻在这里展开配置卡，点一下常用目录即可完成绑定。"
+      onLibrary={onLibrary}
+      onClose={onClose}
+      onSubmit={async ({ items, userIds }) => {
+        const payload = buildMembersPayload(items, userIds);
+        await api('POST', `/api/groups/${groupId}/members`, payload);
+        if (items.some(it => !it.nodeId && it.dirs.some(d => d.path.trim()))) void actions.loadRecentDirs();
+        onClose();
+      }}
+    />
   );
 }

@@ -95,7 +95,7 @@ export function formatGuardSummary(
 }
 
 export function suggestMemberName(base: string, meName: string, taken: ReadonlySet<string>): string {
-  const cleanBase = base.trim().slice(0, 32) || 'AI';
+  const cleanBase = base.trim().replace(/[\s@]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'AI';
   if (!taken.has(cleanBase) && !isReservedName(cleanBase)) return cleanBase;
   // Cap suffix length so `<base>-<me>` always fits within NAME_RULE's 32-char limit.
   const cleanMe = (meName.replace(/[\s@]+/g, '') || '2').slice(0, 12);
@@ -183,5 +183,19 @@ export function buildMembersPayload(items: PendingAgentDraft[], userIds: string[
         ...guardPatch,
       };
     }),
+  };
+}
+
+export function buildCreateGroupMembersPayload(
+  items: PendingAgentDraft[],
+  userIds: string[],
+  ownerUid: string | null,
+) {
+  const { agents } = buildMembersPayload(items, userIds);
+  const ownerIndex = ownerUid ? items.findIndex(it => it.uid === ownerUid) : -1;
+  return {
+    ...(userIds.length ? { userIds } : {}),
+    ...(agents.length ? { agents } : {}),
+    ...(ownerIndex >= 0 ? { ownerIndex } : {}),
   };
 }

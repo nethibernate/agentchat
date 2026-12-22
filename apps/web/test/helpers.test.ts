@@ -20,7 +20,7 @@ const { parseDiff, quoteLines } = await import('../src/Diff.tsx');
 const { fmtDuration, liveStep, stepKind, stepsSummary } = await import('../src/Process.tsx');
 const { preview, sortGroups } = await import('../src/GroupList.tsx');
 const {
-  buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
+  buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
   sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
 } = await import('../src/member-draft.ts');
 
@@ -183,6 +183,8 @@ test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, an
   assert.equal(suggestMemberName('客户端开发', 'alice', taken), '客户端开发');
   assert.equal(suggestMemberName('服务器开发', 'alice', taken), '服务器开发-2');
   assert.equal(suggestMemberName('all', 'alice', new Set()), 'all-alice');
+  assert.equal(suggestMemberName('my model @v2', 'alice', new Set()), 'my-model-v2');
+  assert.equal(suggestMemberName(' @@@ ', 'alice', new Set()), 'AI');
   const longUser = 'a'.repeat(32);
   const longSuggested = suggestMemberName('服务器开发', longUser, new Set(['服务器开发']));
   assert.ok(longSuggested.length <= 32 && NAME_RULE.test(longSuggested), `must satisfy NAME_RULE: ${longSuggested}`);
@@ -269,4 +271,36 @@ test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, an
   });
   assert.match(formatGuardSummary({ nodeId: 'node-laptop', guard: defaultGuardrailForNode(laptop), guardDirty: false }, laptop), /继承电脑默认：.*不传 diff.*\$5/);
   assert.match(formatGuardSummary({ nodeId: 'node-laptop', guard: { ceiling: 'full', shareDiff: true, budget: '8' }, guardDirty: true }, laptop), /已覆盖：.*传 diff.*\$8/);
+
+  // buildCreateGroupMembersPayload omits empty arrays, maps ownerUid → ownerIndex (for roles & bare models), and ignores stale/null ownerUid.
+  assert.deepEqual(buildCreateGroupMembersPayload([], [], null), {});
+  const createItems = [
+    {
+      uid: 'c1', kind: 'role' as const, sourceId: 'captain', nodeId: null, name: '群主', baseName: '群主',
+      avatar: '', access: 'write' as const, defModel: 'claude-opus', defEffort: 'high', modelId: '', effort: '',
+      dirs: [{ path: 'D:\\game\\server', access: 'write' as const, mode: 'direct' as const, branch: '', sparse: '' }],
+      guard: defaultGuardrailForNode(undefined), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
+    },
+    {
+      uid: 'c2', kind: 'model' as const, sourceId: 'claude-sonnet', nodeId: 'node-laptop', name: '主力', baseName: 'claude-sonnet',
+      avatar: '', access: 'write' as const, defModel: 'claude-sonnet', defEffort: '', modelId: 'claude-sonnet', effort: 'medium',
+      dirs: [],
+      guard: defaultGuardrailForNode(laptop), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
+    },
+  ];
+  assert.deepEqual(buildCreateGroupMembersPayload(createItems, ['u-wang'], 'c2'), {
+    userIds: ['u-wang'],
+    agents: [
+      { def: 'captain', name: '群主', dirs: [{ path: 'D:\\game\\server', access: 'write', mode: 'direct' }] },
+      { id: 'claude-sonnet', name: '主力', nodeId: 'node-laptop', effort: 'medium' },
+    ],
+    ownerIndex: 1,
+  });
+  assert.deepEqual(buildCreateGroupMembersPayload(createItems, [], null), {
+    agents: [
+      { def: 'captain', name: '群主', dirs: [{ path: 'D:\\game\\server', access: 'write', mode: 'direct' }] },
+      { id: 'claude-sonnet', name: '主力', nodeId: 'node-laptop', effort: 'medium' },
+    ],
+  });
+  assert.equal('ownerIndex' in buildCreateGroupMembersPayload(createItems, [], 'missing-uid'), false);
 });

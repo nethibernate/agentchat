@@ -295,6 +295,18 @@ export async function buildApp(opts: AppOptions) {
     }
     return out;
   };
+  // Merge & deduplicate local project dirs for resolving `[项目]` defs on Hub:
+  // explicit card dirs → peer/group dirs → owner's recent_dirs (matches GET /api/defs).
+  const localProjectDirs = (user: User, nodeId: string | null, ...lists: string[][]): string[] => {
+    if (nodeId || user.role !== 'owner') return [];
+    const out: string[] = [];
+    const push = (p: string) => {
+      if (p && existsSync(p) && !out.some(x => samePath(x, p))) out.push(p);
+    };
+    for (const list of lists) for (const p of list) push(p);
+    for (const r of store.listRecentDirs(user.id)) push(r.path);
+    return out;
+  };
   // Validate and normalize a list of directories for an AI member (local or remote node).
   const resolveMemberDirs = async (
     user: User, nodeId: string | null, rawDirs: z.infer<typeof dirInputItem>[], fallbackBranch: string,
@@ -438,6 +450,7 @@ export async function buildApp(opts: AppOptions) {
           snapshot: {
             scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions,
             skills: d.skills, model: override.id, modelPinned: true, effort: eff,
+            ...(d.scope === 'project' && d.dir ? { dir: d.dir } : {}),
             ...(d.scope === 'personal' ? { userId: user.id } : {}),
             addedBy: user.id,
           },
@@ -454,6 +467,7 @@ export async function buildApp(opts: AppOptions) {
         snapshot: {
           scope: d.scope, name: d.name, description: d.description, access: d.access, avatar: d.avatar, instructions: d.instructions,
           skills: d.skills, model: model.id, effort: d.effort,
+          ...(d.scope === 'project' && d.dir ? { dir: d.dir } : {}),
           ...(d.scope === 'personal' ? { userId: user.id } : {}),
           addedBy: user.id,
         },
@@ -560,7 +574,7 @@ export async function buildApp(opts: AppOptions) {
       const nodeId = resolveTargetNodeId(user, body.nodeId, false);
       const fallbackBranch = group.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
       const dirs = await resolveMemberDirs(user, nodeId, body.dirs ?? [], fallbackBranch);
-      const projDirs = [...dirs.filter(() => !nodeId).map(d => d.path), ...groupProjectDirs(id)];
+      const projDirs = localProjectDirs(user, nodeId, dirs.map(d => d.path), groupProjectDirs(id));
       const pick = await defPick(body.def, projDirs, user, { effort: body.effort, modelId: body.modelId, nodeId });
       const displayName = body.name ?? pick.def.snapshot.name;
       if (store.members(id).some(m => m.name === displayName)) {
@@ -612,51 +626,101 @@ export async function buildApp(opts: AppOptions) {
         shareDiff: z.boolean().optional(),
         groupBudgetUsd: z.number().min(0).max(10_000).optional(),
       }).optional(),
-      // Optional initial non-owner AI(s) (runs on Hub for owner, or on caller's online node).
-      agents: z.array(agentInputItem).max(8).optional(),
+      // Optional initial AI(s) (runs on Hub for owner, or on caller's online node).
+      agents: z.array(agentInputItem).max(20).optional(),
+      // Optional index into `agents` designating the initial group owner (supports both roles and bare models).
+      ownerIndex: z.number().int().min(0).optional(),
+      // Optional initial human colleagues to invite at creation time.
+      userIds: z.array(z.string()).max(50).optional(),
       starterDocs: z.boolean().default(false),
       requirement: z.string().max(DOC_LIMITS.body).default(''),
     }).parse(req.body);
+    if (body.owner && body.ownerIndex !== undefined) {
+      throw new HttpError(400, '不能同时指定 owner 和 ownerIndex');
+    }
+    if (body.ownerIndex !== undefined && (!body.agents || body.ownerIndex >= body.agents.length)) {
+      throw new HttpError(400, '群主序号超出待加入 AI 列表范围');
+    }
     if (body.folderId) {
       store.getFolder(user.id, body.folderId);
     }
     if (body.permission === 'bypass' && user.role !== 'owner') {
       throw new HttpError(403, '只有创建者可以开启「全部放行」');
     }
+    if (body.featureBranch && !safeBranch(body.featureBranch)) {
+      throw new HttpError(400, `分支名不对：${body.featureBranch}`);
+    }
+
+    const plannedNames = new Set<string>([user.name]);
+    const seenUserIds = new Set<string>([user.id]);
+    const invitedUsers: { id: string; name: string; role: User['role'] }[] = [];
+    for (const uid of body.userIds ?? []) {
+      if (seenUserIds.has(uid)) continue;
+      seenUserIds.add(uid);
+      const u = auth.getUser(uid);
+      if (!u) throw new HttpError(400, '用户不存在');
+      if (u.disabled) throw new HttpError(400, `${u.name} 的账号已停用`);
+      if (plannedNames.has(u.name)) throw new HttpError(409, `群里已经有叫 ${u.name} 的成员`);
+      plannedNames.add(u.name);
+      invitedUsers.push({ id: u.id, name: u.name, role: u.role });
+    }
+
+    const validateEffort = (model: AgentModel, effort?: string, defEffort?: string) => {
+      if (!model.efforts.length) return;
+      const eff = effort || defEffort || model.defaultEffort;
+      if (!model.efforts.includes(eff)) throw new HttpError(400, `${model.id} 不支持 effort ${eff}`);
+    };
+
     const tempBranch = body.featureBranch?.trim() || 'agentchat/group';
     const ownerNodeId = body.owner ? resolveTargetNodeId(user, body.owner.nodeId, false) : null;
     const ownerDirs = body.owner ? await resolveMemberDirs(user, ownerNodeId, body.owner.dirs ?? [], tempBranch) : [];
-    const ownerPick = body.owner
-      ? await defPick(body.owner.def, ownerNodeId ? [] : ownerDirs.map(d => d.path), user, { effort: body.owner.effort, modelId: body.owner.modelId, nodeId: ownerNodeId })
-      : null;
     const ownerGuard = body.owner ? resolveGuardrails(ownerNodeId, body.owner) : null;
 
-    const plannedNames = new Set<string>([user.name]);
+    const resolvedAgents: { a: z.infer<typeof agentInputItem>; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
+    for (const a of body.agents ?? []) {
+      const nodeId = resolveTargetNodeId(user, a.nodeId, true);
+      const dirs = await resolveMemberDirs(user, nodeId, a.dirs ?? [], tempBranch);
+      const guard = resolveGuardrails(nodeId, a);
+      resolvedAgents.push({ a, nodeId, dirs, guard });
+    }
+    const batchLocalDirs = [
+      ...(ownerNodeId ? [] : ownerDirs.map(d => d.path)),
+      ...resolvedAgents.flatMap(r => (r.nodeId ? [] : r.dirs.map(d => d.path))),
+    ];
+
+    const ownerPick = body.owner
+      ? await defPick(
+          body.owner.def,
+          localProjectDirs(user, ownerNodeId, ownerDirs.map(d => d.path), batchLocalDirs),
+          user,
+          { effort: body.owner.effort, modelId: body.owner.modelId, nodeId: ownerNodeId },
+        )
+      : null;
+
     if (ownerPick) {
+      validateEffort(ownerPick.model, ownerPick.effort, ownerPick.def.snapshot.effort);
       const ownerDisplayName = body.owner?.name ?? ownerPick.def.snapshot.name;
       if (plannedNames.has(ownerDisplayName)) throw new HttpError(409, `群里已经有叫 ${ownerDisplayName} 的成员`);
       plannedNames.add(ownerDisplayName);
     }
 
-    const agentPlans: { pick: { model: AgentModel; name?: string; effort?: string; def?: { id: string; snapshot: Awaited<ReturnType<typeof defPick>>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
-    if (body.agents?.length) {
-      for (const a of body.agents) {
-        const nodeId = resolveTargetNodeId(user, a.nodeId, true);
-        const dirs = await resolveMemberDirs(user, nodeId, a.dirs ?? [], tempBranch);
-        const guard = resolveGuardrails(nodeId, a);
-        if (a.def) {
-          const picked = await defPick(a.def, nodeId ? [] : dirs.map(d => d.path), user, { effort: a.effort, modelId: a.modelId, nodeId });
-          const displayName = a.name ?? picked.def.snapshot.name;
-          if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
-          plannedNames.add(displayName);
-          agentPlans.push({ pick: { ...picked, name: displayName }, nodeId, dirs, guard });
-        } else {
-          const model = await resolveBareModel(a.id!, nodeId);
-          const displayName = a.name ?? model.id;
-          if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
-          plannedNames.add(displayName);
-          agentPlans.push({ pick: { model, name: displayName, effort: a.effort }, nodeId, dirs, guard });
-        }
+    const agentPlans: { pick: { model: AgentModel; name: string; effort?: string; def?: { id: string; snapshot: Awaited<ReturnType<typeof defPick>>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
+    for (const { a, nodeId, dirs, guard } of resolvedAgents) {
+      if (a.def) {
+        const projDirs = localProjectDirs(user, nodeId, dirs.map(d => d.path), batchLocalDirs);
+        const picked = await defPick(a.def, projDirs, user, { effort: a.effort, modelId: a.modelId, nodeId });
+        validateEffort(picked.model, picked.effort, picked.def.snapshot.effort);
+        const displayName = a.name ?? picked.def.snapshot.name;
+        if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
+        plannedNames.add(displayName);
+        agentPlans.push({ pick: { ...picked, name: displayName }, nodeId, dirs, guard });
+      } else {
+        const model = await resolveBareModel(a.id!, nodeId);
+        validateEffort(model, a.effort);
+        const displayName = a.name ?? model.id;
+        if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
+        plannedNames.add(displayName);
+        agentPlans.push({ pick: { model, name: displayName, effort: a.effort }, nodeId, dirs, guard });
       }
     }
 
@@ -673,13 +737,22 @@ export async function buildApp(opts: AppOptions) {
       msgs.push(store.systemNotice(id, `📄 ${user.name} 建好了资料：${docs.map(d => d.path).join('、')}。${body.requirement.trim() ? '需求已经写进 需求.md，' : ''}各方按资料对齐推进`, []));
     }
     const me = store.memberForUser(id, user.id)!;
+    if (invitedUsers.length) {
+      msgs.push(...store.addHumans(id, invitedUsers, me));
+    }
     if (ownerPick && ownerGuard) {
       msgs.push(...store.addAgents(id, [{ ...ownerPick, ...(body.owner?.name ? { name: body.owner.name } : {}), nodeId: ownerNodeId, addedBy: user.id, dirs: fixBranch(ownerDirs), ...ownerGuard }], me));
       const picked = store.members(id).find(m => m.kind === 'agent');
       if (picked) msgs.push(store.setOwner(id, picked.id, me, user.id));
     }
     if (agentPlans.length) {
+      const beforeAgents = new Set(store.members(id).map(m => m.id));
       msgs.push(...store.addAgents(id, agentPlans.map(p => ({ ...p.pick, nodeId: p.nodeId, addedBy: user.id, dirs: fixBranch(p.dirs), ...p.guard })), me));
+      if (body.ownerIndex !== undefined) {
+        const ownerName = agentPlans[body.ownerIndex]!.pick.name;
+        const picked = store.members(id).find(m => !beforeAgents.has(m.id) && m.kind === 'agent' && m.name === ownerName);
+        if (picked) msgs.push(store.setOwner(id, picked.id, me, user.id));
+      }
     }
     hub.groupChanged(id, msgs);
     return { group: store.getGroup(id, user.id) };
@@ -783,13 +856,18 @@ export async function buildApp(opts: AppOptions) {
     const existingNames = new Set([...gCur.members.map(m => m.name), ...users.map(u => u.name)]);
     const fallbackBranch = gCur.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
     const baseProjDirs = groupProjectDirs(id);
-    const picks = [];
+    const resolvedAgents: { a: z.infer<typeof agentInputItem>; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
     for (const a of body.agents) {
       const nodeId = resolveTargetNodeId(user, a.nodeId, true);
       const dirs = await resolveMemberDirs(user, nodeId, a.dirs ?? [], fallbackBranch);
       const guard = resolveGuardrails(nodeId, a);
+      resolvedAgents.push({ a, nodeId, dirs, guard });
+    }
+    const batchLocalDirs = resolvedAgents.flatMap(r => (r.nodeId ? [] : r.dirs.map(d => d.path)));
+    const picks = [];
+    for (const { a, nodeId, dirs, guard } of resolvedAgents) {
       if (a.def) {
-        const projDirs = [...(nodeId ? [] : dirs.map(d => d.path)), ...baseProjDirs];
+        const projDirs = localProjectDirs(user, nodeId, dirs.map(d => d.path), batchLocalDirs, baseProjDirs);
         const picked = await defPick(a.def, projDirs, user, { effort: a.effort, modelId: a.modelId, nodeId });
         const displayName = a.name ?? picked.def.snapshot.name;
         if (existingNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
@@ -969,7 +1047,7 @@ export async function buildApp(opts: AppOptions) {
     const where = { scope: b.scope, dir: b.dir ?? null };
     if (!b.overwrite && library.exists(where, projDirs, b.fileId)) throw new HttpError(409, `那里已经有 ${b.fileId}.md`);
     library.write(where, projDirs, b.fileId, content);
-    store.linkDefinition(memberId, b.fileId, { ...s, scope: b.scope });
+    store.linkDefinition(memberId, b.fileId, { ...s, scope: b.scope, ...(b.scope === 'project' && b.dir ? { dir: b.dir } : {}) });
     hub.groupChanged(id, [store.systemNotice(id, `${actor.name} 把 ${s.name} 保存为${({ project: '项目', global: '全局' })[b.scope]}定义 ${b.fileId}.md，之后按文件里的设定工作`)]);
     return { group: store.getGroup(id, user.id) };
   });

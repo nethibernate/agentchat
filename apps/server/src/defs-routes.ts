@@ -71,9 +71,9 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
   };
 
   // Collect local project directories visible to the Hub owner: explicit dir,
-  // bound local dirs of a group, and recent dirs on this machine.
-  const projectDirs = (user: User, q?: { groupId?: string; dir?: string | null }): string[] => {
-    if (!isOwner(user)) return [];
+  // bound local dirs of a group, and recent dirs on this machine (never mixed into remote node queries).
+  const projectDirs = (user: User, q?: { groupId?: string; dir?: string | null; nodeId?: string | null }): string[] => {
+    if (!isOwner(user) || q?.nodeId) return [];
     const raw: string[] = [];
     if (q?.dir) raw.push(q.dir);
     if (q?.groupId) {

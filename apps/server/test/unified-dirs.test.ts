@@ -677,3 +677,209 @@ test('personal AI owner can reset and compact their own remote AI, while non-own
     ws.close();
   }
 });
+
+test('POST /api/groups creates a group with multiple AIs, ownerIndex (role or bare model), and invited colleagues in one shot', async () => {
+  const ownerId = (await h.owner.req('GET', '/api/me')).data.user.id as string;
+  const bob = await addUser('bob-create-one-shot');
+  const repoA = makeGitRepo('create-repo-a');
+  const repoB = makeGitRepo('create-repo-b');
+
+  // 1. Multi-AI + role ownerIndex + colleague userIds (with duplicate & self IDs safely deduped).
+  const r1 = await h.owner.req('POST', '/api/groups', {
+    name: 'one-shot-role-owner',
+    userIds: [bob.userId, bob.userId, ownerId],
+    agents: [
+      { def: 'server', name: '服务端', dirs: [{ path: repoA, mode: 'direct' }] },
+      { def: 'captain', name: '总控', dirs: [{ path: repoA, mode: 'direct' }, { path: repoB, access: 'read' }] },
+      { id: 'claude-sonnet-5.5', name: '前端助手', dirs: [{ path: repoB, mode: 'direct' }] },
+    ],
+    ownerIndex: 1,
+  });
+  assert.equal(r1.status, 200, JSON.stringify(r1.data));
+  const g1 = r1.data.group;
+  assert.equal(g1.members.length, 5); // creator + bob + 3 AIs
+  const owner1 = g1.members.find((m: any) => m.id === g1.ownerId);
+  assert.equal(owner1?.name, '总控');
+  assert.equal(g1.ownerBy, ownerId);
+  assert.deepEqual(
+    g1.members.find((m: any) => m.name === '服务端')?.dirs.map((d: any) => d.path),
+    [repoA],
+  );
+  assert.deepEqual(
+    g1.members.find((m: any) => m.name === '前端助手')?.dirs.map((d: any) => d.path),
+    [repoB],
+  );
+  // Invited colleague sees the group immediately.
+  const bobGroups = (await bob.client.req('GET', '/api/groups')).data.groups as any[];
+  assert.ok(bobGroups.some(x => x.id === g1.id));
+
+  // 2. Bare model designated as owner via ownerIndex.
+  const r2 = await h.owner.req('POST', '/api/groups', {
+    name: 'one-shot-bare-owner',
+    agents: [
+      { id: 'claude-opus-5.5', name: '架构模型', effort: 'high' },
+      { def: 'reviewer' },
+    ],
+    ownerIndex: 0,
+  });
+  assert.equal(r2.status, 200, JSON.stringify(r2.data));
+  const g2 = r2.data.group;
+  assert.equal(g2.members.find((m: any) => m.id === g2.ownerId)?.name, '架构模型');
+  assert.equal(g2.members.find((m: any) => m.name === '架构模型')?.effort, 'high');
+});
+
+test('POST /api/groups rejects invalid ownerIndex, name collisions, bad effort/branch, and non-owner Hub AI with no orphan groups', async () => {
+  const bob = await addUser('bob-collide');
+  const beforeCount = ((await h.owner.req('GET', '/api/groups')).data.groups as any[]).length;
+
+  // Both owner and ownerIndex → 400.
+  assert.equal((await h.owner.req('POST', '/api/groups', {
+    name: 'bad-both', owner: { def: 'captain' }, agents: [{ def: 'server' }], ownerIndex: 0,
+  })).status, 400);
+
+  // Out-of-bounds ownerIndex → 400.
+  assert.equal((await h.owner.req('POST', '/api/groups', { name: 'bad-idx-empty', ownerIndex: 0 })).status, 400);
+  assert.equal((await h.owner.req('POST', '/api/groups', {
+    name: 'bad-idx-oob', agents: [{ def: 'server' }], ownerIndex: 1,
+  })).status, 400);
+
+  // Invalid featureBranch → 400.
+  assert.equal((await h.owner.req('POST', '/api/groups', {
+    name: 'bad-branch', featureBranch: '--upload-pack=evil',
+  })).status, 400);
+
+  // Invalid effort → 400 before group creation.
+  assert.equal((await h.owner.req('POST', '/api/groups', {
+    name: 'bad-effort', agents: [{ id: 'claude-opus-5.5', effort: 'ultra-fake' }],
+  })).status, 400);
+
+  // Unknown colleague → 400.
+  assert.equal((await h.owner.req('POST', '/api/groups', {
+    name: 'bad-user', userIds: ['no-such-user'],
+  })).status, 400);
+
+  // Agent colliding with invited colleague's name → 409.
+  assert.equal((await h.owner.req('POST', '/api/groups', {
+    name: 'collide-human', userIds: [bob.userId], agents: [{ def: 'server', name: 'bob-collide' }],
+  })).status, 409);
+
+  // Regular member with 0 paired nodes cannot spawn Hub AI via agents+ownerIndex → 403.
+  assert.equal((await bob.client.req('POST', '/api/groups', {
+    name: 'member-no-node', agents: [{ def: 'captain' }], ownerIndex: 0,
+  })).status, 403);
+
+  const afterCount = ((await h.owner.req('GET', '/api/groups')).data.groups as any[]).length;
+  assert.equal(afterCount, beforeCount, 'none of the rejected requests created an orphan group');
+});
+
+test('regular member with online node creates a multi-AI group with ownerIndex and colleague in one shot', async () => {
+  const bob = await addUser('bob-remote-create');
+  const carol = await addUser('carol-remote-invite');
+  const nodeHome = mkdtempSync(join(tmpdir(), 'agentchat-remote-create-'));
+  const nodeWork = makeGitRepo('remote-create-work');
+  const nodeFake = new FakeAdapter(() => reply('ok'));
+
+  const pr = await bob.client.req('POST', '/api/nodes/pairing', { name: 'bob-create-pc' });
+  const claimed = await fetch(`${h.srv.base}/api/nodes/claim`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: pr.data.code }),
+  }).then(r => r.json() as Promise<any>);
+  const nodeId = claimed.node.id as string;
+  // Set distinctive computer defaults so we can verify inheritance when omitted.
+  assert.equal((await bob.client.req('PATCH', `/api/nodes/${nodeId}`, { ceiling: 'full', shareDiff: false, groupBudgetUsd: 7 })).status, 200);
+
+  const ws = new WebSocket(h.srv.base.replace('http', 'ws') + '/api/node/ws', { headers: { authorization: `Bearer ${claimed.token}` } });
+  await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+  await new NodeAgent({
+    adapters: { 'claude-code': nodeFake }, dataDir: nodeHome, worktreeRoot: join(nodeHome, 'wt'),
+    allowedDirs: () => [nodeWork], catalog: new ModelCatalog({ detect: false }),
+  }).attach(new Peer(ws as unknown as Wire), 'bob-create-host');
+
+  try {
+    const r = await bob.client.req('POST', '/api/groups', {
+      name: 'remote-multi-create',
+      userIds: [carol.userId],
+      agents: [
+        { def: 'captain', nodeId, dirs: [{ path: nodeWork, mode: 'direct' }] },
+        { def: 'server', nodeId, dirs: [{ path: nodeWork, mode: 'direct' }], ceiling: 'readonly', groupBudgetUsd: 2 },
+      ],
+      ownerIndex: 0,
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const g = r.data.group;
+    const cap = g.members.find((m: any) => m.name === 'Captain');
+    const srv = g.members.find((m: any) => m.name === '服务器开发');
+    assert.equal(g.ownerId, cap.id);
+    assert.equal(g.ownerBy, bob.userId);
+    assert.equal(cap.nodeId, nodeId);
+    assert.equal(cap.ceiling, 'full');
+    assert.equal(cap.shareDiff, false);
+    assert.equal(cap.groupBudgetUsd, 7);
+    assert.equal(srv.nodeId, nodeId);
+    assert.equal(srv.ceiling, 'readonly');
+    assert.equal(srv.groupBudgetUsd, 2);
+    const carolGroups = (await carol.client.req('GET', '/api/groups')).data.groups as any[];
+    assert.ok(carolGroups.some(x => x.id === g.id));
+  } finally {
+    ws.close();
+  }
+});
+
+test('POST /api/groups and POST /api/groups/:id/members resolve project-scope defs from recent_dirs or peer dirs even without re-binding dir', async () => {
+  const projDir = makeGitRepo('proj-def-repo');
+  const agentDir = join(projDir, '.agentchat', 'agents');
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, 'proj-helper.md'), [
+    '---',
+    'name: 项目专员',
+    'description: 项目级角色测试',
+    'models: [claude-opus-5.5]',
+    '---',
+    '你是项目专员。',
+  ].join('\n'));
+
+  // 1. Peer card binds projDir (not in recent_dirs yet); project-scope role card has dirs: [] → resolves from batchLocalDirs and remembers projDir in recent_dirs!
+  const g1Res = await h.owner.req('POST', '/api/groups', {
+    name: 'proj-def-peer',
+    agents: [
+      { def: 'captain', dirs: [{ path: projDir, mode: 'direct' }] },
+      { def: 'proj-helper' },
+    ],
+    ownerIndex: 0,
+  });
+  assert.equal(g1Res.status, 200, JSON.stringify(g1Res.data));
+  assert.ok(g1Res.data.group.members.some((m: any) => m.name === '项目专员'));
+
+  // 2. Now projDir is in recent_dirs: creating a new group with proj-helper and NO bound dirs anywhere still succeeds,
+  //    and its first turn refreshes the definition from snapshot.dir without emitting a "定义文件找不到了" warning!
+  const g2Res = await h.owner.req('POST', '/api/groups', {
+    name: 'proj-def-recent',
+    agents: [{ def: 'proj-helper' }],
+    ownerIndex: 0,
+  });
+  assert.equal(g2Res.status, 200, JSON.stringify(g2Res.data));
+  const g2 = g2Res.data.group;
+  assert.equal(g2.members.find((m: any) => m.id === g2.ownerId)?.name, '项目专员');
+  await h.say(g2.id, '你好');
+  await h.idle(g2.id);
+  const g2Msgs = await h.messages(g2.id);
+  assert.ok(!g2Msgs.some(m => m.kind === 'system' && m.body.includes('定义文件找不到了')), 'must not emit false missing-def warning');
+  assert.ok(g2Msgs.some(m => m.kind === 'text' && m.body === 'ok'));
+
+  // 3. Adding proj-helper via POST /api/groups/:id/members without dirs also resolves via recent_dirs.
+  const g3 = (await h.owner.req('POST', '/api/groups', { name: 'proj-def-add' })).data.group;
+  const addRes = await h.owner.req('POST', `/api/groups/${g3.id}/members`, {
+    agents: [{ def: 'proj-helper' }],
+  });
+  assert.equal(addRes.status, 200, JSON.stringify(addRes.data));
+  assert.ok(addRes.data.group.members.some((m: any) => m.name === '项目专员'));
+
+  // 4. Hub owner querying GET /api/defs?nodeId=<remote> must NOT mix Hub's local [项目] defs into the remote node list.
+  const pr = await h.owner.req('POST', '/api/nodes/pairing', { name: 'owner-remote-pc' });
+  const claimed = await fetch(`${h.srv.base}/api/nodes/claim`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: pr.data.code }),
+  }).then(r => r.json() as Promise<any>);
+  const hubDefs = (await h.owner.req('GET', '/api/defs')).data.agents as any[];
+  assert.ok(hubDefs.some(a => a.id === 'proj-helper' && a.scope === 'project'));
+  const remoteDefs = (await h.owner.req('GET', `/api/defs?nodeId=${encodeURIComponent(claimed.node.id)}`)).data.agents as any[];
+  assert.ok(!remoteDefs.some(a => a.id === 'proj-helper' && a.scope === 'project'), 'remote node defs must not include Hub local project defs');
+});

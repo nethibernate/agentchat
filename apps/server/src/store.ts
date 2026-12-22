@@ -60,6 +60,7 @@ export interface DefSnapshot {
   model: string;       // catalog id
   modelPinned?: boolean; // true when the person explicitly chose a model on join (do not overwrite on role file edits)
   effort: string;
+  dir?: string;        // scope 'project': source project dir so later turns refresh defs/skills even without bound dirs
   userId?: string;     // scope 'personal': whose role it is, so later turns read the same file
   addedBy?: string;    // user who brought this def-based member into the group
 }

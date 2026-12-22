@@ -1401,12 +1401,34 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .chip-btn:hover { border-color: var(--ac-accent); color: var(--ac-ink); background: var(--ac-hover); }
 .chip-btn.primary-chip { color: var(--ac-accent-ink); border-color: color-mix(in srgb, var(--ac-accent) 45%, transparent); background: var(--ac-accent-soft); }
 .dir-add-bar { display: flex; gap: 6px; flex-wrap: wrap; }
-/* ---- Plan A Split-Workbench MembersModal ---- */
+/* ---- Plan A Split-Workbench (GroupModal & MembersModal) ---- */
 .modal.workbench { width: 900px; max-width: 100%; height: min(84vh, 660px); max-height: 90vh; padding: 0; overflow: hidden; display: flex; flex-direction: column; }
-:where(.modal.workbench input:not([type=checkbox]):not([type=radio]):not([type=file]), .node-budget input) { display: block; width: 100%; background: var(--ac-sunk); color: var(--ac-ink); border: 1px solid var(--ac-line); border-radius: var(--ac-radius-sm); padding: 6px 8px; font-size: 12.5px; line-height: 1.45; outline: none; transition: border-color .15s, box-shadow .15s; }
-:where(.modal.workbench input:not([type=checkbox]):not([type=radio]):not([type=file]), .node-budget input):focus { outline: none; border-color: var(--ac-accent); box-shadow: 0 0 0 2px var(--ac-accent-soft); }
+.modal.workbench.wb-create { height: min(90vh, 760px); max-height: 92vh; }
+:where(.modal.workbench input:not([type=checkbox]):not([type=radio]):not([type=file]), .modal.workbench textarea, .node-budget input) { display: block; width: 100%; background: var(--ac-sunk); color: var(--ac-ink); border: 1px solid var(--ac-line); border-radius: var(--ac-radius-sm); padding: 6px 8px; font-size: 12.5px; line-height: 1.45; outline: none; transition: border-color .15s, box-shadow .15s; }
+:where(.modal.workbench input:not([type=checkbox]):not([type=radio]):not([type=file]), .modal.workbench textarea, .node-budget input):focus { outline: none; border-color: var(--ac-accent); box-shadow: 0 0 0 2px var(--ac-accent-soft); }
 .modal.workbench > .modal-head { padding: 16px 20px 2px; margin-bottom: 0; flex: none; }
 .modal.workbench > .sub { padding: 0 20px 12px; margin-bottom: 0; border-bottom: 1px solid var(--ac-line); flex: none; }
+.wb-group-head { position: relative; padding: 10px 20px; background: var(--ac-raised); border-bottom: 1px solid var(--ac-line); display: flex; flex-direction: column; gap: 7px; flex: none; }
+.wb-group-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.wb-group-name { flex: 1; min-width: 180px; }
+.wb-group-folder { width: 144px; flex: none; }
+.wb-group-perm { flex: none; }
+.wb-group-perm .seg.sm { margin-bottom: 0; padding: 2px; }
+.wb-group-perm .seg.sm button { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
+.wb-group-adv-bar { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wb-adv-toggle { display: inline-flex; align-items: center; gap: 4px; border: 0; padding: 1px 0; background: none; color: var(--ac-ink-2); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; flex: none; }
+.wb-adv-toggle:hover, .wb-adv-toggle.open { color: var(--ac-accent-ink); }
+.wb-adv-badges { display: flex; align-items: center; gap: 5px; flex: none; min-width: 0; }
+.wb-adv-badges .tag { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-perm-hint { margin-left: auto; font-size: 11.5px; color: var(--ac-ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.wb-group-adv { position: absolute; left: 20px; right: 20px; top: calc(100% - 1px); z-index: 12; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--ac-line-strong); border-radius: var(--ac-radius); background: var(--ac-raised); box-shadow: var(--ac-shadow); max-height: min(320px, 55vh); overflow-y: auto; }
+.wb-group-adv-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 10px 14px; }
+.wb-group-adv textarea { resize: vertical; min-height: 76px; max-height: 150px; }
+.wb-group-adv-right { display: flex; flex-direction: column; gap: 8px; justify-content: center; min-width: 0; }
+.wb-group-adv-right .node-check { font-size: 12px; align-items: flex-start; }
+.wb-group-adv-right .node-check input { margin-top: 2px; }
+.wb-group-adv-right .node-check b { color: var(--ac-ink); font-weight: 500; }
+.wb-group-adv-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--ac-line); font-size: 11.5px; color: var(--ac-ink-3); }
 .wb-comp-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding: 8px 20px; background: var(--ac-sunk); border-bottom: 1px solid var(--ac-line); flex: none; font-size: 12px; }
 .wb-comp-left, .wb-comp-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .wb-comp-bar select { width: auto; max-width: 240px; padding: 4px 8px; font-size: 12.5px; background: var(--ac-raised); }
@@ -1465,10 +1487,16 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .wb-empty-cart p { margin: 0; font-size: 12px; color: var(--ac-ink-2); max-width: 320px; }
 .wb-empty-hints { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 6px; }
 .wb-empty-hints span { font-size: 11.5px; color: var(--ac-ink-2); padding: 3px 9px; border-radius: var(--ac-radius-sm); background: var(--ac-sunk); border: 1px solid var(--ac-line); }
+.wb-empty-link { font: inherit; font-size: 11.5px; color: var(--ac-accent-ink); padding: 3px 10px; border-radius: var(--ac-radius-sm); background: var(--ac-accent-soft); border: 1px solid color-mix(in srgb, var(--ac-accent) 40%, transparent); cursor: pointer; transition: border-color .15s, background-color .15s; }
+.wb-empty-link:hover { border-color: var(--ac-accent); }
 .wb-card { border: 1px solid var(--ac-line); border-radius: var(--ac-radius); background: var(--ac-raised); transition: border-color .15s, box-shadow .15s; }
+.wb-card.is-owner:not(.open):not(.has-err) { border-color: color-mix(in srgb, var(--ac-gold) 50%, var(--ac-line)); }
 .wb-card.open { border-color: var(--ac-accent); box-shadow: 0 2px 10px var(--ac-shadow-color); }
 .wb-card.has-err { border-color: var(--ac-err); background: color-mix(in srgb, var(--ac-err-soft) 35%, var(--ac-raised)); }
 .wb-card-head { display: flex; align-items: flex-start; gap: 9px; padding: 9px 11px; cursor: pointer; }
+.wb-owner-btn { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--ac-line); background: var(--ac-sunk); color: var(--ac-ink-2); font: inherit; font-size: 11px; line-height: 1.5; white-space: nowrap; flex: none; cursor: pointer; transition: border-color .15s, background-color .15s, color .15s; }
+.wb-owner-btn:hover { border-color: var(--ac-gold); color: var(--ac-gold-ink); background: var(--ac-gold-soft); }
+.wb-owner-btn.on { border-color: color-mix(in srgb, var(--ac-gold) 55%, transparent); background: var(--ac-gold-soft); color: var(--ac-gold-ink); font-weight: 600; }
 .wb-card-meta { flex: 1; min-width: 0; }
 .wb-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .wb-card-top b { font-size: 13px; color: var(--ac-ink); }
@@ -1534,7 +1562,14 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .tag.warn { background: var(--ac-attn-soft); color: var(--ac-attn); }
 .tag.err { background: var(--ac-err-soft); color: var(--ac-err); }
 @media (max-width: 760px) {
-  .modal.workbench { height: min(90vh, 720px); }
+  .modal.workbench, .modal.workbench.wb-create { height: min(92vh, 760px); }
+  .wb-group-head { padding: 8px 14px; }
+  .wb-group-folder { width: 100%; }
+  .wb-group-perm { width: 100%; }
+  .wb-group-perm .seg.sm { width: 100%; }
+  .wb-perm-hint { display: none; }
+  .wb-group-adv { left: 10px; right: 10px; max-height: min(300px, 60vh); }
+  .wb-group-adv-grid { grid-template-columns: 1fr; }
   .wb-narrow-tabs { display: grid; grid-template-columns: 1fr 1fr; }
   .wb-body { display: flex; flex-direction: column; }
   .wb-body.show-pick .wb-right { display: none; }

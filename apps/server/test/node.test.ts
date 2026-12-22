@@ -1041,7 +1041,7 @@ test('security: malicious node cannot exfiltrate Hub files via spoofed defs.list
     // turn.prepare also locates the local skill by frontmatter name when dir is empty.
     const prep = await hubPeer.request<any>('turn.prepare', {
       turnId: 't-fm-skill',
-      group: { id: 'g-fm', name: 'g', goal: '', permission: 'default', collabFlow: false, featureBranch: '', phase: 0, ownerId: null, ownerBy: null, createdBy: null, state: 'idle', unread: 0, rules: [], budgetUsd: 10, spentUsd: 0, turnBudgetUsd: 0, rounds: 0, ownerInvite: 'allow', ownerCreate: 'approve', listen: true, docs: [], worktrees: [], members: [], tasks: [], approvals: [], questions: [], decisions: [], queued: [], lastMessage: null, createdAt: 1 },
+      group: { id: 'g-fm', name: 'g', goal: '', permission: 'default', collabFlow: false, featureBranch: '', phase: 0, ownerId: null, ownerBy: null, createdBy: null, state: 'idle', unread: 0, rules: [], budgetUsd: 10, spentUsd: 0, turnBudgetUsd: 0, rounds: 0, maxRounds: 20, ownerInvite: 'allow', ownerCreate: 'approve', listen: true, docs: [], worktrees: [], members: [], tasks: [], approvals: [], questions: [], decisions: [], queued: [], lastMessage: null, createdAt: 1 },
       me: { id: 'm1', kind: 'agent', userId: null, name: 'A', model: 'm', runtime: 'claude-code', effort: '', state: 'idle', def: null, context: null, duty: '', avatar: '' },
       dirs: [{ path: allowedDir, isGitRepo: false, mode: 'direct', access: 'write', base: '', branch: '' }],
       runtime: 'claude-code',

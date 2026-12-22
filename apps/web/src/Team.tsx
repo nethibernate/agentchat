@@ -216,7 +216,7 @@ export function AccountPane() {
   });
   const signOut = useSubmit(async () => {
     await api('POST', '/api/logout');
-    location.href = '/';
+    location.reload();
   });
   return (
     <div className="account-pane">
@@ -237,15 +237,5 @@ export function AccountPane() {
         </div>
       </section>
     </div>
-  );
-}
-
-export function AccountModal({ onClose }: { onClose: () => void }) {
-  const me = useStore(s => s.me)!;
-  return (
-    <Modal title="我的账号" sub={`${me.name} · ${me.role === 'owner' ? '创建者' : '成员'}`} onClose={onClose}>
-      <AccountPane />
-      <div className="modal-foot"><button type="button" className="btn primary" onClick={onClose}>完成</button></div>
-    </Modal>
   );
 }

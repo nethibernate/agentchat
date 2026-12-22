@@ -27,7 +27,7 @@ const {
 const mkGroup = (over: Partial<Group> = {}): Group => ({
   id: 'g1', folderId: null, collabFlow: false, featureBranch: '', name: '测试群', goal: '', phase: 0,
   createdBy: 'u1', ownerId: null, ownerBy: null, state: 'idle', unread: 0,
-  permission: 'default', rules: [], budgetUsd: 20, spentUsd: 0, turnBudgetUsd: 0, rounds: 0,
+  permission: 'default', rules: [], budgetUsd: 20, spentUsd: 0, turnBudgetUsd: 0, rounds: 0, maxRounds: 20,
   ownerInvite: 'allow', ownerCreate: 'approve', listen: true,
   docs: [], worktrees: [], members: [], tasks: [], approvals: [], questions: [],
   decisions: [], queued: [], lastMessage: null, createdAt: 1, ...over,

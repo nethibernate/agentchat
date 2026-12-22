@@ -334,6 +334,9 @@ function describePeerHubTests() {
     pre.exec('PRAGMA foreign_keys = OFF');
     pre.exec(`
       DROP TABLE user_group_folders;
+      ALTER TABLE groups DROP COLUMN max_rounds;
+      ALTER TABLE groups DROP COLUMN budget_custom;
+      ALTER TABLE groups DROP COLUMN turn_budget_custom;
       CREATE TABLE group_folders_v30 (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -345,6 +348,7 @@ function describePeerHubTests() {
       INSERT INTO users (id, name, role, password_hash, created_at) VALUES ('u-owner', 'alice', 'owner', 'x', 1);
       INSERT INTO group_folders (id, name, sort_order, created_at) VALUES ('f-legacy', '旧分组', 1, 1);
       INSERT INTO groups (id, folder_id, name, state, created_at) VALUES ('g-legacy', 'f-legacy', '旧群', 'idle', 1);
+      INSERT INTO groups (id, folder_id, name, state, budget_usd, turn_budget_usd, created_at) VALUES ('g-custom', NULL, '自定义群', 'idle', 88, 12, 2);
       PRAGMA user_version = 30;
     `);
     pre.close();
@@ -354,6 +358,10 @@ function describePeerHubTests() {
     assert.equal(fRow.user_id, 'u-owner');
     const mapRow = upgraded.prepare('SELECT folder_id FROM user_group_folders WHERE user_id = ? AND group_id = ?').get('u-owner', 'g-legacy') as { folder_id: string };
     assert.equal(mapRow.folder_id, 'f-legacy');
+    const gLegacy = upgraded.prepare('SELECT budget_custom, turn_budget_custom, max_rounds FROM groups WHERE id = ?').get('g-legacy') as { budget_custom: number; turn_budget_custom: number; max_rounds: number | null };
+    assert.deepEqual({ ...gLegacy }, { budget_custom: 0, turn_budget_custom: 0, max_rounds: null });
+    const gCustom = upgraded.prepare('SELECT budget_custom, turn_budget_custom, max_rounds FROM groups WHERE id = ?').get('g-custom') as { budget_custom: number; turn_budget_custom: number; max_rounds: number | null };
+    assert.deepEqual({ ...gCustom }, { budget_custom: 1, turn_budget_custom: 1, max_rounds: null });
     const fk = upgraded.prepare('PRAGMA foreign_key_check').all();
     assert.equal(fk.length, 0);
     upgraded.close();

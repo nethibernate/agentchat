@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Group, Message } from '@agentchat/shared';
+import { canManageGroup, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, type Group, type GroupLimitDefaults, type Message } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Modal, useSubmit } from './Modals.tsx';
@@ -64,35 +64,186 @@ export function Chat({ groupId }: { groupId: string }) {
           )}
         </div>
       </main>
-      {modal === 'budget' && <BudgetModal g={g} onClose={actions.closeModal} />}
-      {modal === 'move-folder' && <MoveFolderModal g={g} onClose={actions.closeModal} />}
+      {modal === 'budget' && <BudgetModal key={g.id} g={g} onClose={actions.closeModal} />}
+      {modal === 'move-folder' && <MoveFolderModal key={g.id} g={g} onClose={actions.closeModal} />}
     </>
   );
 }
 
-// Budget for the whole group, and how much one AI turn may spend.
+// Per-group overrides for group budget, per-turn cap, and autonomous round limit
+// (each field either follows the server-wide global default or overrides it for this group).
+function parseLimit(raw: string, label: string, max: number, int = false): number {
+  const s = raw.trim();
+  if (!s) throw new Error(`${label}不能为空`);
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0 || n > max) throw new Error(`${label}需在 0 到 ${max} 之间`);
+  if (int && !Number.isInteger(n)) throw new Error(`${label}必须是整数`);
+  return n;
+}
+
 function BudgetModal({ g, onClose }: { g: Group; onClose: () => void }) {
-  const isOwner = useStore(s => s.me!.role === 'owner');
+  const me = useStore(s => s.me)!;
+  const isOwner = me.role === 'owner';
+  const canManage = canManageGroup(g, me);
+  const storeGlobal = useStore(s => s.groupLimits);
+
+  const origBudgetCustom = g.customLimits?.budgetUsd ?? false;
+  const origTurnCustom = g.customLimits?.turnBudgetUsd ?? false;
+  const origRoundsCustom = g.customLimits?.maxRounds ?? false;
+  const origMaxRounds = g.maxRounds ?? MAX_AGENT_ROUNDS;
+  const shownRounds = origMaxRounds > 0 ? Math.min(g.rounds, origMaxRounds) : g.rounds;
+
+  const [budgetCustom, setBudgetCustom] = useState(origBudgetCustom);
+  const [turnCustom, setTurnCustom] = useState(origTurnCustom);
+  const [roundsCustom, setRoundsCustom] = useState(origRoundsCustom);
+  // Seed inputs directly from `g`'s live server values so a failed/stale initial
+  // groupLimits fetch never flashes outdated defaults over real group values.
   const [budget, setBudget] = useState(String(g.budgetUsd));
   const [turn, setTurn] = useState(String(g.turnBudgetUsd));
+  const [rounds, setRounds] = useState(String(origMaxRounds));
+  const [liveGlobal, setLiveGlobal] = useState<GroupLimitDefaults | null>(null);
+  const prevStoreGlobal = useRef(storeGlobal);
+
+  useEffect(() => {
+    let live = true;
+    void actions.loadGroupLimits().then(fresh => {
+      if (live && fresh) setLiveGlobal(fresh);
+    });
+    return () => { live = false; };
+  }, []);
+
+  // Also absorb live WS `group-limits.updated` events while the dialog is open.
+  useEffect(() => {
+    const prev = prevStoreGlobal.current;
+    prevStoreGlobal.current = storeGlobal;
+    if (prev.budgetUsd !== storeGlobal.budgetUsd || prev.turnBudgetUsd !== storeGlobal.turnBudgetUsd || prev.maxRounds !== storeGlobal.maxRounds) {
+      setLiveGlobal(storeGlobal);
+    }
+  }, [storeGlobal]);
+
+  const effGlobal: GroupLimitDefaults = liveGlobal ?? {
+    budgetUsd: origBudgetCustom ? storeGlobal.budgetUsd : g.budgetUsd,
+    turnBudgetUsd: origTurnCustom ? storeGlobal.turnBudgetUsd : g.turnBudgetUsd,
+    maxRounds: origRoundsCustom ? storeGlobal.maxRounds : origMaxRounds,
+  };
+
+  // Sync fields set to "跟随全局" only once live global defaults arrive or change.
+  useEffect(() => {
+    if (liveGlobal && !budgetCustom) setBudget(String(liveGlobal.budgetUsd));
+  }, [budgetCustom, liveGlobal]);
+  useEffect(() => {
+    if (liveGlobal && !turnCustom) setTurn(String(liveGlobal.turnBudgetUsd));
+  }, [turnCustom, liveGlobal]);
+  useEffect(() => {
+    if (liveGlobal && !roundsCustom) setRounds(String(liveGlobal.maxRounds));
+  }, [roundsCustom, liveGlobal]);
+
+  const canResetBudget = isOwner || effGlobal.budgetUsd > 0;
+  const canResetRounds = isOwner || effGlobal.maxRounds > 0;
+  const anyResettable = (budgetCustom && canResetBudget) || turnCustom || (roundsCustom && canResetRounds);
+
   const { busy, error, run } = useSubmit(async () => {
-    const b = Number(budget), t = Number(turn);
-    if (!(b >= 0)) throw new Error('群预算不能小于 0');
-    if (!isOwner && b === 0) throw new Error('只有创建者可以取消群预算上限，请填大于 0 的数字');
-    if (!(t >= 0)) throw new Error('单轮上限不能小于 0');
-    await api('PATCH', `/api/groups/${g.id}`, { ...(b !== g.budgetUsd ? { budgetUsd: b } : {}), ...(t !== g.turnBudgetUsd ? { turnBudgetUsd: t } : {}) });
+    if (!canManage) return onClose();
+    const patch: { budgetUsd?: number | null; turnBudgetUsd?: number | null; maxRounds?: number | null } = {};
+    if (budgetCustom) {
+      const b = parseLimit(budget, '群预算', 10_000);
+      if (!isOwner && b === 0) throw new Error('只有创建者可以取消群预算上限，请填大于 0 的数字');
+      if (!origBudgetCustom || b !== g.budgetUsd) patch.budgetUsd = b;
+    } else if (origBudgetCustom) {
+      if (!canResetBudget) throw new Error('只有创建者可以取消群预算上限');
+      patch.budgetUsd = null;
+    }
+    if (turnCustom) {
+      const t = parseLimit(turn, '单轮上限', 10_000);
+      if (!origTurnCustom || t !== g.turnBudgetUsd) patch.turnBudgetUsd = t;
+    } else if (origTurnCustom) {
+      patch.turnBudgetUsd = null;
+    }
+    if (roundsCustom) {
+      const r = parseLimit(rounds, '自主轮次上限', MAX_ROUNDS_LIMIT, true);
+      if (!isOwner && r === 0) throw new Error('只有创建者可以取消自主轮次上限，请填大于 0 的整数');
+      if (!origRoundsCustom || r !== origMaxRounds) patch.maxRounds = r;
+    } else if (origRoundsCustom) {
+      if (!canResetRounds) throw new Error('只有创建者可以取消自主轮次上限');
+      patch.maxRounds = null;
+    }
+    if (Object.keys(patch).length > 0) {
+      await api('PATCH', `/api/groups/${g.id}`, patch);
+    }
     onClose();
   });
+
+  const fmtUsd = (v: number) => (v > 0 ? `$${v}` : '不限');
+  const fmtRounds = (v: number) => (v > 0 ? `${v} 轮` : '不限');
+
   return (
-    <Modal title="预算" sub={`「${g.name}」已花费 $${g.spentUsd.toFixed(2)}。花完群预算后 AI 暂停，提高后发一条消息即可继续。${isOwner ? '填 0 表示不设上限。' : ''}`} onClose={onClose}>
-      <div className="field"><label>群预算（美元{isOwner ? '，0 = 不限' : ''}）</label>
-        <input value={budget} inputMode="decimal" onChange={e => setBudget(e.target.value)} autoFocus /></div>
-      <div className="field"><label>单轮上限（美元，0 = 不限，只受群预算限制）</label>
-        <input value={turn} inputMode="decimal" onChange={e => setTurn(e.target.value)} />
-        <small className="muted">一个 AI 一轮最多花多少。Claude Code 会把剩余额度告诉模型，额度快用完时它会主动收尾；要让它深挖，就调高这里。</small></div>
-      {error && <div className="error">{error}</div>}
-      <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={busy} onClick={run}>保存</button></div>
+    <Modal title="预算与轮次" sub={`「${g.name}」已花费 $${g.spentUsd.toFixed(2)}，当前自主轮次 ${shownRounds} 轮。未单独修改的项目自动跟随全局默认。`} onClose={onClose}>
+      <form onSubmit={e => { e.preventDefault(); if (canManage && !busy) void run(); }}>
+        <div className="field">
+          <label className="field-label">
+            <span>群预算（美元{isOwner ? '，0 = 不限' : ''}）</span>
+            <span className="limit-head-right">
+              <span className={`tag ${budgetCustom ? 'owner' : ''}`}>{budgetCustom ? '本群单独设置' : `跟随全局（${fmtUsd(effGlobal.budgetUsd)}）`}</span>
+              {canManage && budgetCustom && canResetBudget && (
+                <button type="button" className="link-btn" onClick={() => { setBudgetCustom(false); setBudget(String(effGlobal.budgetUsd)); }}>恢复全局</button>
+              )}
+            </span>
+          </label>
+          <input value={budget} inputMode="decimal" disabled={!canManage} autoFocus
+            onChange={e => { setBudget(e.target.value); setBudgetCustom(true); }} />
+          <small className="muted">花完群预算后 AI 暂停，提高后发一条消息即可继续。</small>
+        </div>
+
+        <div className="field">
+          <label className="field-label">
+            <span>单轮上限（美元，0 = 不限，只受群预算限制）</span>
+            <span className="limit-head-right">
+              <span className={`tag ${turnCustom ? 'owner' : ''}`}>{turnCustom ? '本群单独设置' : `跟随全局（${fmtUsd(effGlobal.turnBudgetUsd)}）`}</span>
+              {canManage && turnCustom && (
+                <button type="button" className="link-btn" onClick={() => { setTurnCustom(false); setTurn(String(effGlobal.turnBudgetUsd)); }}>恢复全局</button>
+              )}
+            </span>
+          </label>
+          <input value={turn} inputMode="decimal" disabled={!canManage}
+            onChange={e => { setTurn(e.target.value); setTurnCustom(true); }} />
+          <small className="muted">一个 AI 一轮最多花多少。Claude Code 会把剩余额度告诉模型，额度快用完时它会主动收尾；要让它深挖，就调高这里。</small>
+        </div>
+
+        <div className="field">
+          <label className="field-label">
+            <span>自主轮次上限（轮{isOwner ? '，0 = 不限' : ''}）</span>
+            <span className="limit-head-right">
+              <span className={`tag ${roundsCustom ? 'owner' : ''}`}>{roundsCustom ? '本群单独设置' : `跟随全局（${fmtRounds(effGlobal.maxRounds)}）`}</span>
+              {canManage && roundsCustom && canResetRounds && (
+                <button type="button" className="link-btn" onClick={() => { setRoundsCustom(false); setRounds(String(effGlobal.maxRounds)); }}>恢复全局</button>
+              )}
+            </span>
+          </label>
+          <input value={rounds} inputMode="numeric" disabled={!canManage}
+            onChange={e => { setRounds(e.target.value); setRoundsCustom(true); }} />
+          <small className="muted">没有人类发言时 AI 之间连续对话的最大轮次（0–{MAX_ROUNDS_LIMIT}），达到后自动暂停，发一条消息即可重置继续。</small>
+        </div>
+
+        {!canManage && <p className="muted small">只有群创建者或管理员可以修改本群的预算与轮次。</p>}
+        {error && <div className="error">{error}</div>}
+        <div className="modal-foot">
+          {isOwner && (
+            <button type="button" className="link-btn" style={{ marginLeft: 0 }} onClick={() => actions.openModal('limits')}>
+              修改全局默认…
+            </button>
+          )}
+          {canManage && anyResettable && (
+            <button type="button" className="btn ghost sm" onClick={() => {
+              if (canResetBudget) { setBudgetCustom(false); setBudget(String(effGlobal.budgetUsd)); }
+              setTurnCustom(false); setTurn(String(effGlobal.turnBudgetUsd));
+              if (canResetRounds) { setRoundsCustom(false); setRounds(String(effGlobal.maxRounds)); }
+            }}>全部恢复全局</button>
+          )}
+          <span className="grow" />
+          <button type="button" className="btn ghost" onClick={onClose}>{canManage ? '取消' : '关闭'}</button>
+          {canManage && <button type="submit" className="btn primary" disabled={busy}>保存</button>}
+        </div>
+      </form>
     </Modal>
   );
 }

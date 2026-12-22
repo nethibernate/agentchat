@@ -4,10 +4,10 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import type {
-  AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFolder, GroupState,
+  AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFolder, GroupLimitDefaults, GroupState,
   Member, MemberDirPlan, Message, MessageMeta, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, RecentDir, Task, WorktreeInfo,
 } from '@agentchat/shared';
-import { AUTO_AVATARS, COLLAB_PHASES, DOC_LIMITS, DOC_PATH, mentionsAll, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+import { AUTO_AVATARS, COLLAB_PHASES, DEFAULT_GROUP_BUDGET_USD, DEFAULT_TURN_BUDGET_USD, DOC_LIMITS, DOC_PATH, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, mentionsAll, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 import type { WorktreeSave } from './agents/workspace.ts';
 
 export class HttpError extends Error {
@@ -445,10 +445,14 @@ export class Store {
   // Viewer-independent snapshot of a group; Hub computes this once per
   // broadcast and only attaches each online viewer's own unread count.
   getGroupBase(id: string): Omit<Group, 'unread'> {
-    const r = this.db.prepare('SELECT id, folder_id, name, goal, state, owner_member_id, owner_by, created_by, budget_usd, spent_usd, unlisted_spent_usd, turn_budget_usd, agent_rounds, permission, owner_invite, owner_create, listen, collab_flow, feature_branch, phase, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
+    const r = this.db.prepare('SELECT id, folder_id, name, goal, state, owner_member_id, owner_by, created_by, budget_usd, budget_custom, spent_usd, unlisted_spent_usd, turn_budget_usd, turn_budget_custom, agent_rounds, max_rounds, permission, owner_invite, owner_create, listen, collab_flow, feature_branch, phase, created_at FROM groups WHERE id = ?').get(id) as Row | undefined;
     if (!r) throw new HttpError(404, '群聊不存在');
     const last = this.db.prepare(`SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} ORDER BY COALESCE(updated_at, created_at) DESC, id DESC LIMIT 1`).get(id) as Row | undefined;
     const members = this.members(id);
+    const defaults = this.getGroupLimits();
+    const budgetCustom = Number(r.budget_custom ?? 0) === 1;
+    const turnBudgetCustom = Number(r.turn_budget_custom ?? 0) === 1;
+    const maxRoundsCustom = r.max_rounds != null;
     return {
       id: String(r.id), folderId: null,
       collabFlow: Number(r.collab_flow ?? 0) === 1, featureBranch: String(r.feature_branch ?? ''),
@@ -458,7 +462,12 @@ export class Store {
       createdBy: (r.created_by as string | null) ?? null,
       members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id), docs: this.listDocs(id),
       permission: (r.permission as PermissionTier) ?? 'default', rules: this.listRules(id),
-      budgetUsd: Number(r.budget_usd), spentUsd: Number(r.spent_usd ?? 0) + Number(r.unlisted_spent_usd ?? 0), turnBudgetUsd: Number(r.turn_budget_usd), rounds: Number(r.agent_rounds),
+      budgetUsd: budgetCustom ? Number(r.budget_usd) : defaults.budgetUsd,
+      spentUsd: Number(r.spent_usd ?? 0) + Number(r.unlisted_spent_usd ?? 0),
+      turnBudgetUsd: turnBudgetCustom ? Number(r.turn_budget_usd) : defaults.turnBudgetUsd,
+      rounds: Number(r.agent_rounds),
+      maxRounds: maxRoundsCustom ? Number(r.max_rounds) : defaults.maxRounds,
+      customLimits: { budgetUsd: budgetCustom, turnBudgetUsd: turnBudgetCustom, maxRounds: maxRoundsCustom },
       ownerInvite: r.owner_invite as OwnerPolicy, ownerCreate: r.owner_create as OwnerPolicy, listen: Number(r.listen) === 1,
       approvals: this.pendingApprovalsIn(id).map(m => ({ ...m.meta.approval!, createdAt: m.createdAt, approvers: this.approversFor(id, m.meta.approval!.memberId) })),
       questions: this.pendingQuestionsIn(id), queued: this.queuedIn(id),
@@ -609,14 +618,99 @@ export class Store {
     this.db.prepare('UPDATE members SET duty = ? WHERE group_id = ? AND id = ?').run(duty, groupId, memberId);
   }
 
-  setBudget(groupId: string, usd: number, actor: Member): Message {
-    this.db.prepare('UPDATE groups SET budget_usd = ? WHERE id = ?').run(usd, groupId);
+  // ---- global default limits (inherited by groups without explicit per-group overrides) ----
+  getGroupLimits(): GroupLimitDefaults {
+    const rows = this.db.prepare(
+      `SELECT key, value FROM settings WHERE key IN ('default_budget_usd', 'default_turn_budget_usd', 'default_max_rounds')`,
+    ).all() as Row[];
+    const map = new Map(rows.map(r => [String(r.key), String(r.value)]));
+    const num = (key: string, fallback: number, max: number, int = false): number => {
+      const raw = map.get(key);
+      if (raw === undefined || !raw.trim()) return fallback;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0 || n > max) return fallback;
+      return int ? Math.round(n) : n;
+    };
+    return {
+      budgetUsd: num('default_budget_usd', DEFAULT_GROUP_BUDGET_USD, 10_000),
+      turnBudgetUsd: num('default_turn_budget_usd', DEFAULT_TURN_BUDGET_USD, 10_000),
+      maxRounds: num('default_max_rounds', MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, true),
+    };
+  }
+
+  setGroupLimits(patch: Partial<GroupLimitDefaults>): { limits: GroupLimitDefaults; affectedGroupIds: string[] } {
+    const cur = this.getGroupLimits();
+    const next: GroupLimitDefaults = {
+      budgetUsd: patch.budgetUsd !== undefined ? patch.budgetUsd : cur.budgetUsd,
+      turnBudgetUsd: patch.turnBudgetUsd !== undefined ? patch.turnBudgetUsd : cur.turnBudgetUsd,
+      maxRounds: patch.maxRounds !== undefined ? patch.maxRounds : cur.maxRounds,
+    };
+    const upsertSetting = this.db.prepare(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    );
+    tx(this.db, () => {
+      if (patch.budgetUsd !== undefined) {
+        upsertSetting.run('default_budget_usd', String(next.budgetUsd));
+        this.db.prepare('UPDATE groups SET budget_usd = ? WHERE budget_custom = 0').run(next.budgetUsd);
+      }
+      if (patch.turnBudgetUsd !== undefined) {
+        upsertSetting.run('default_turn_budget_usd', String(next.turnBudgetUsd));
+        this.db.prepare('UPDATE groups SET turn_budget_usd = ? WHERE turn_budget_custom = 0').run(next.turnBudgetUsd);
+      }
+      if (patch.maxRounds !== undefined) upsertSetting.run('default_max_rounds', String(next.maxRounds));
+    });
+    const conds: string[] = [];
+    if (patch.budgetUsd !== undefined && next.budgetUsd !== cur.budgetUsd) conds.push('budget_custom = 0');
+    if (patch.turnBudgetUsd !== undefined && next.turnBudgetUsd !== cur.turnBudgetUsd) conds.push('turn_budget_custom = 0');
+    if (patch.maxRounds !== undefined && next.maxRounds !== cur.maxRounds) conds.push('max_rounds IS NULL');
+    const affectedGroupIds = conds.length
+      ? (this.db.prepare(`SELECT id FROM groups WHERE ${conds.join(' OR ')}`).all() as Row[]).map(r => String(r.id))
+      : [];
+    return { limits: next, affectedGroupIds };
+  }
+
+  getMaxRounds(groupId: string): number {
+    const r = this.db.prepare('SELECT max_rounds FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    return r?.max_rounds != null ? Number(r.max_rounds) : this.getGroupLimits().maxRounds;
+  }
+
+  setBudget(groupId: string, usd: number | null, actor: Member): Message | null {
+    const cur = this.db.prepare('SELECT budget_usd, budget_custom FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    if (!cur) return null;
+    const wasCustom = Number(cur.budget_custom ?? 0) === 1;
+    if (usd === null) {
+      if (!wasCustom) return null;
+      const eff = this.getGroupLimits().budgetUsd;
+      this.db.prepare('UPDATE groups SET budget_usd = ?, budget_custom = 0 WHERE id = ?').run(eff, groupId);
+      return this.systemMessage(groupId, actor, `${actor.name} 将本群预算恢复为跟随全局默认（${eff > 0 ? `$${eff}` : '不限'}）`);
+    }
+    if (wasCustom && Number(cur.budget_usd) === usd) return null;
+    this.db.prepare('UPDATE groups SET budget_usd = ?, budget_custom = 1 WHERE id = ?').run(usd, groupId);
     return this.systemMessage(groupId, actor, usd > 0 ? `${actor.name} 将本群预算设为 $${usd}` : `${actor.name} 取消了本群的预算上限`);
   }
 
   // No notice: it changes nothing the AI members need to know about.
-  setTurnBudget(groupId: string, usd: number): void {
-    this.db.prepare('UPDATE groups SET turn_budget_usd = ? WHERE id = ?').run(usd, groupId);
+  setTurnBudget(groupId: string, usd: number | null): void {
+    if (usd === null) {
+      const eff = this.getGroupLimits().turnBudgetUsd;
+      this.db.prepare('UPDATE groups SET turn_budget_usd = ?, turn_budget_custom = 0 WHERE id = ?').run(eff, groupId);
+      return;
+    }
+    this.db.prepare('UPDATE groups SET turn_budget_usd = ?, turn_budget_custom = 1 WHERE id = ?').run(usd, groupId);
+  }
+
+  setMaxRounds(groupId: string, maxRounds: number | null, actor: Member): Message | null {
+    const cur = this.db.prepare('SELECT max_rounds FROM groups WHERE id = ?').get(groupId) as Row | undefined;
+    if (!cur) return null;
+    if (maxRounds === null) {
+      if (cur.max_rounds == null) return null;
+      const eff = this.getGroupLimits().maxRounds;
+      this.db.prepare('UPDATE groups SET max_rounds = NULL WHERE id = ?').run(groupId);
+      return this.systemMessage(groupId, actor, `${actor.name} 将本群自主轮次上限恢复为跟随全局默认（${eff > 0 ? `${eff} 轮` : '不限'}）`);
+    }
+    if (cur.max_rounds != null && Number(cur.max_rounds) === maxRounds) return null;
+    this.db.prepare('UPDATE groups SET max_rounds = ? WHERE id = ?').run(maxRounds, groupId);
+    return this.systemMessage(groupId, actor, maxRounds > 0 ? `${actor.name} 将本群自主轮次上限设为 ${maxRounds} 轮` : `${actor.name} 取消了本群的自主轮次上限`);
   }
 
   // ---- permissions ----
@@ -850,9 +944,10 @@ export class Store {
     const folderId = input.folderId ?? null;
     if (folderId) this.getFolder(creator.id, folderId);
     const id = randomUUID();
+    const defaults = this.getGroupLimits();
     tx(this.db, () => {
-      this.db.prepare('INSERT INTO groups (id, folder_id, name, permission, collab_flow, feature_branch, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, null, input.name, input.permission ?? 'default', input.collabFlow ? 1 : 0, input.featureBranch?.trim() ?? '', creator.id, Date.now());
+      this.db.prepare('INSERT INTO groups (id, folder_id, name, permission, collab_flow, feature_branch, budget_usd, turn_budget_usd, budget_custom, turn_budget_custom, max_rounds, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?)')
+        .run(id, null, input.name, input.permission ?? 'default', input.collabFlow ? 1 : 0, input.featureBranch?.trim() ?? '', defaults.budgetUsd, defaults.turnBudgetUsd, creator.id, Date.now());
       if (folderId) {
         this.db.prepare('INSERT INTO user_group_folders (user_id, group_id, folder_id) VALUES (?, ?, ?)').run(creator.id, id, folderId);
       }

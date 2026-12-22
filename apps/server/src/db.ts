@@ -566,6 +566,15 @@ const MIGRATIONS: string[] = [
     JOIN group_folders f ON f.id = g.folder_id
     WHERE g.folder_id IS NOT NULL AND f.user_id IS NOT NULL;
   `,
+  // v31 → v32: per-group autonomous round limit + explicit custom flags so
+  // uncustomized groups dynamically inherit server-wide global defaults.
+  `
+  ALTER TABLE groups ADD COLUMN max_rounds INTEGER;
+  ALTER TABLE groups ADD COLUMN budget_custom INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE groups ADD COLUMN turn_budget_custom INTEGER NOT NULL DEFAULT 0;
+  UPDATE groups SET budget_custom = 1 WHERE budget_usd != 20;
+  UPDATE groups SET turn_budget_custom = 1 WHERE turn_budget_usd != 5;
+  `,
 ];
 
 export function openDb(file: string): DB {

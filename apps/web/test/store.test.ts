@@ -50,7 +50,7 @@ const mkUser = (over: Partial<User> = {}): User => ({
 const mkGroup = (id: string, over: Partial<Group> = {}): Group => ({
   id, folderId: null, collabFlow: false, featureBranch: '', name: `群 ${id}`, goal: '', phase: 0,
   createdBy: 'u1', ownerId: null, ownerBy: null, state: 'idle', unread: 0,
-  permission: 'default', rules: [], budgetUsd: 20, spentUsd: 0, turnBudgetUsd: 0, rounds: 0,
+  permission: 'default', rules: [], budgetUsd: 20, spentUsd: 0, turnBudgetUsd: 0, rounds: 0, maxRounds: 20,
   ownerInvite: 'allow', ownerCreate: 'approve', listen: true,
   docs: [], worktrees: [], members: [], tasks: [], approvals: [], questions: [],
   decisions: [], queued: [], lastMessage: null, createdAt: 1, ...over,
@@ -331,4 +331,27 @@ test('quote prepends @author once and clientOf formats def/catalog/runtime label
   assert.equal(clientOf({ name: 'api:ds', runtime: 'api:ds' }), 'API');
   assert.equal(clientOf({ name: 'unknown-codex', runtime: 'codex' }), 'Codex CLI');
   reset();
+});
+
+test('groupLimits loads in loadAll, updates on group-limits.updated event, and resets on setMe(null)', async () => {
+  reset();
+  actions.setMe(mkUser());
+  fetchHandler = async url => {
+    if (url === '/api/folders') return okJson({ folders: [] });
+    if (url === '/api/recent-dirs') return okJson({ dirs: [] });
+    if (url === '/api/groups') return okJson({ groups: [] });
+    if (url === '/api/users') return okJson({ users: [] });
+    if (url === '/api/notifications') return okJson({ notifications: [], unread: 0 });
+    if (url === '/api/settings/group-limits') return okJson({ limits: { budgetUsd: 60, turnBudgetUsd: 12, maxRounds: 35 } });
+    if (url === '/api/agent-models') return okJson({ models: [], runtimes: [] });
+    return okJson({});
+  };
+  await actions.loadAll();
+  assert.deepEqual(getState().groupLimits, { budgetUsd: 60, turnBudgetUsd: 12, maxRounds: 35 });
+
+  actions.onEvent({ type: 'group-limits.updated', limits: { budgetUsd: 0, turnBudgetUsd: 8, maxRounds: 50 } });
+  assert.deepEqual(getState().groupLimits, { budgetUsd: 0, turnBudgetUsd: 8, maxRounds: 50 });
+
+  reset();
+  assert.deepEqual(getState().groupLimits, { budgetUsd: 20, turnBudgetUsd: 5, maxRounds: 20 });
 });

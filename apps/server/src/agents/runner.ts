@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, MAX_AGENT_ROUNDS, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -21,7 +21,6 @@ import { UsageLimitTracker } from './usage-limits.ts';
 
 // Mutable so tests can shorten the timings.
 export const LIMITS = {
-  maxAgentRounds: MAX_AGENT_ROUNDS, // agent turns in a row with no human message
   historyOnJoin: 150,               // messages a newly joined agent sees on its first turn (long ones are shortened)
   historyMax: 500,                  // new messages one turn carries at most
   streamFlushMs: 250,               // how often streaming text is pushed to browsers
@@ -107,6 +106,7 @@ export class AgentRunner {
   private unclaimed = new Map<string, { timer: NodeJS.Timeout; names: Set<string> }>(); // groupId →
   private failures = new Map<string, number>();   // memberId → consecutive failed turns
   private budgetNoticed = new Set<string>();      // groupIds told they hit the budget
+  private roundNoticed = new Set<string>();       // groupIds told they hit the autonomous round limit
   private capNoticed = new Set<string>();         // personal-AI members told they hit their owner's cap
   private reminded = new Map<string, number>();   // groupId → message id already reminded about
   private watchdog: NodeJS.Timeout;
@@ -269,6 +269,7 @@ export class AgentRunner {
       this.store.setRounds(gid, 0);
       if (this.store.storedState(gid) === 'done') this.store.setStoredState(gid, 'idle');
       this.budgetNoticed.delete(gid);
+      this.roundNoticed.delete(gid);
       for (const m of members) this.capNoticed.delete(m.id);
       this.cancelUnclaimed(gid);
       const owner = this.store.owner(gid);
@@ -337,14 +338,19 @@ export class AgentRunner {
     this.wake(ownerId, true);
   }
 
-  // Count one agent-triggered turn; past the limit, pause and tell the creators.
+  // Count one agent-triggered turn; past the group's limit (0 = unlimited), pause and tell the creators.
   private countRound(gid: string): boolean {
     const rounds = this.store.getRounds(gid) + 1;
     this.store.setRounds(gid, rounds);
-    if (rounds <= LIMITS.maxAgentRounds) return true;
-    if (rounds === LIMITS.maxAgentRounds + 1) {
+    const limit = this.store.getMaxRounds(gid);
+    if (limit <= 0 || rounds <= limit) {
+      this.roundNoticed.delete(gid);
+      return true;
+    }
+    if (!this.roundNoticed.has(gid)) {
+      this.roundNoticed.add(gid);
       const creators = this.store.creatorMembers(gid);
-      this.post(gid, `⏸ AI 之间已连续 ${LIMITS.maxAgentRounds} 轮没有人类参与，已自动暂停。${creators.map(c => '@' + c.name).join(' ')} 发一条消息即可继续。`,
+      this.post(gid, `⏸ AI 之间已连续 ${limit} 轮没有人类参与，已自动暂停。${creators.map(c => '@' + c.name).join(' ')} 发一条消息即可继续。`,
         creators.map(c => c.id));
     }
     return false;
@@ -565,6 +571,7 @@ export class AgentRunner {
       this.store.deleteGroup(groupId);
       this.reminded.delete(groupId);
       this.budgetNoticed.delete(groupId);
+      this.roundNoticed.delete(groupId);
       return { keptBranches };
     } finally {
       for (const id of agents) { this.closing.delete(id); this.queued.delete(id); this.failures.delete(id); }
@@ -584,6 +591,10 @@ export class AgentRunner {
   budgetChanged(gid: string): void {
     this.budgetNoticed.delete(gid);
     for (const m of this.store.members(gid)) this.capNoticed.delete(m.id);
+  }
+
+  roundsChanged(gid: string): void {
+    this.roundNoticed.delete(gid);
   }
 
   // A person decided an approval card. `always` also adds the card's rule to

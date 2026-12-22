@@ -287,3 +287,78 @@ test('hardening: awk/perl/git -c and outside shell reads are denied in readonly 
   await h.idle(g.id);
   assert.equal(relRes?.allow, false);
 });
+
+test('global group limits dynamically apply to uncustomized groups while preserving per-group overrides and enforcing maxRounds', async () => {
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  assert.equal((await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob-limits', password: 'password123' })).status, 200);
+
+  try {
+    // Factory defaults are visible to any signed-in user; only owner may modify global defaults.
+    const init = await bob.req('GET', '/api/settings/group-limits');
+    assert.equal(init.status, 200);
+    assert.deepEqual(init.data.limits, { budgetUsd: 20, turnBudgetUsd: 5, maxRounds: 20 });
+    assert.equal((await bob.req('PATCH', '/api/settings/group-limits', { budgetUsd: 50 })).status, 403);
+    assert.equal((await h.owner.req('PATCH', '/api/settings/group-limits', { maxRounds: 2.5 })).status, 400);
+    assert.equal((await h.owner.req('PATCH', '/api/settings/group-limits', { maxRounds: 501 })).status, 400);
+
+    // Group A stays uncustomized; Group B overrides budgetUsd and maxRounds individually.
+    const gA = await h.newGroup(['claude-opus-5.5']);
+    const gB = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5']);
+    assert.equal((await h.owner.req('PATCH', `/api/groups/${gB.id}`, { budgetUsd: 88, maxRounds: 2 })).status, 200);
+
+    // Update global defaults → Group A updates immediately, Group B keeps custom budgetUsd=88 & maxRounds=2 while inheriting turnBudgetUsd=9!
+    const upd = await h.owner.req('PATCH', '/api/settings/group-limits', { budgetUsd: 60, turnBudgetUsd: 9, maxRounds: 35 });
+    assert.equal(upd.status, 200, JSON.stringify(upd.data));
+    assert.deepEqual(upd.data.limits, { budgetUsd: 60, turnBudgetUsd: 9, maxRounds: 35 });
+
+    const aAfter = await h.group(gA.id);
+    assert.deepEqual([aAfter.budgetUsd, aAfter.turnBudgetUsd, aAfter.maxRounds], [60, 9, 35]);
+    assert.deepEqual(aAfter.customLimits, { budgetUsd: false, turnBudgetUsd: false, maxRounds: false });
+
+    const bAfter = await h.group(gB.id);
+    assert.deepEqual([bAfter.budgetUsd, bAfter.turnBudgetUsd, bAfter.maxRounds], [88, 9, 2]);
+    assert.deepEqual(bAfter.customLimits, { budgetUsd: true, turnBudgetUsd: false, maxRounds: true });
+
+    // New group also inherits the updated global defaults automatically.
+    const gC = await h.newGroup(['claude-opus-5.5']);
+    const cInfo = await h.group(gC.id);
+    assert.deepEqual([cInfo.budgetUsd, cInfo.turnBudgetUsd, cInfo.maxRounds], [60, 9, 35]);
+
+    // Per-group maxRounds=2 on Group B actually pauses AI ping-pong after 2 autonomous rounds!
+    script = req => reply(req.systemAppend.includes('claude-opus-5.5') ? '@claude-sonnet-5.5 你看下' : '@claude-opus-5.5 回给你');
+    await h.say(gB.id, '@claude-opus-5.5 开始');
+    await h.idle(gB.id);
+    assert.equal(h.fake.turns.length, 3, '1 human-triggered turn + 2 autonomous rounds = 3 turns total');
+    assert.ok((await h.messages(gB.id)).some(m => m.body.includes('已连续 2 轮没有人类参与')));
+
+    // Resetting Group B back to null restores global defaults (budgetUsd=60, maxRounds=35).
+    const rst = await h.owner.req('PATCH', `/api/groups/${gB.id}`, { budgetUsd: null, maxRounds: null });
+    assert.equal(rst.status, 200, JSON.stringify(rst.data));
+    assert.deepEqual([rst.data.group.budgetUsd, rst.data.group.maxRounds], [60, 35]);
+    assert.deepEqual(rst.data.group.customLimits, { budgetUsd: false, turnBudgetUsd: false, maxRounds: false });
+
+    // Non-owner group creator may set positive maxRounds, but gets 403 on maxRounds: 0.
+    const ownerId = (await h.owner.req('GET', '/api/me')).data.user.id as string;
+    const bobG = (await bob.req('POST', '/api/groups', { name: 'bob-rounds-g', userIds: [ownerId] })).data.group;
+    assert.equal((await bob.req('PATCH', `/api/groups/${bobG.id}`, { maxRounds: 15 })).status, 200);
+    assert.equal((await bob.req('PATCH', `/api/groups/${bobG.id}`, { maxRounds: 0 })).status, 403);
+
+    // Replaying identical custom values must not post duplicate system notices.
+    const countBefore = (await bob.req('GET', `/api/groups/${bobG.id}/messages?limit=50`)).data.messages.length;
+    assert.equal((await bob.req('PATCH', `/api/groups/${bobG.id}`, { maxRounds: 15 })).status, 200);
+    assert.equal((await bob.req('GET', `/api/groups/${bobG.id}/messages?limit=50`)).data.messages.length, countBefore);
+
+    // Security boundary: when global default is 0 (unlimited), non-owner CANNOT use null ("恢复全局") to remove a hard cap!
+    assert.equal((await h.owner.req('PATCH', '/api/settings/group-limits', { budgetUsd: 0, maxRounds: 0 })).status, 200);
+    assert.equal((await h.owner.req('PATCH', `/api/groups/${bobG.id}`, { budgetUsd: 10 })).status, 200);
+    assert.equal((await bob.req('PATCH', `/api/groups/${bobG.id}`, { budgetUsd: null })).status, 403);
+    assert.equal((await bob.req('PATCH', `/api/groups/${bobG.id}`, { maxRounds: null })).status, 403);
+    // Hub owner CAN reset bobG back to global 0 cleanly.
+    const ownerRst = await h.owner.req('PATCH', `/api/groups/${bobG.id}`, { budgetUsd: null, maxRounds: null });
+    assert.equal(ownerRst.status, 200, JSON.stringify(ownerRst.data));
+    assert.deepEqual([ownerRst.data.group.budgetUsd, ownerRst.data.group.maxRounds], [0, 0]);
+  } finally {
+    await h.owner.req('PATCH', '/api/settings/group-limits', { budgetUsd: 20, turnBudgetUsd: 5, maxRounds: 20 });
+  }
+});

@@ -1620,3 +1620,7 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .account-pane { display: flex; flex-direction: column; gap: 14px; max-width: 460px; }
 .account-sessions { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--ac-line); }
 .account-sessions h4 { margin: 0; font-size: 13px; color: var(--ac-ink-2); }
+.limits-pane { display: flex; flex-direction: column; gap: 2px; max-width: 520px; }
+.limits-intro { margin: 0 0 12px; line-height: 1.55; }
+.limit-head-right { display: inline-flex; align-items: center; gap: 6px; }
+.limit-head-right .link-btn { margin-left: 0; font-size: 11.5px; }

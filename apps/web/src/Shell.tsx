@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
-import { MAX_AGENT_ROUNDS, PERMISSION_TIERS, type UpdateStatus } from '@agentchat/shared';
+import { canManageGroup, MAX_AGENT_ROUNDS, PERMISSION_TIERS, type UpdateStatus } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Chat } from './Chat.tsx';
@@ -70,7 +70,7 @@ export function Shell() {
           <button className="rail-btn" title="我的电脑：配对本机节点、管理放行目录与默认安全防护" onClick={() => actions.openModal('computers')}><Icon name="monitor" /><span>我的电脑</span></button>
           <button className="rail-btn" title="模型标签：当前电脑的可用模型、标签、群主可用范围与旁听判断模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>
           {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
-          <button className="rail-btn rail-settings" title={hasUpdate && update?.availableVersion ? `设置（发现新版本 v${update.availableVersion}）` : '设置：外观主题、本机工具、检查更新、账号'} onClick={() => actions.openModal(hasUpdate ? 'update' : 'settings')}>
+          <button className="rail-btn rail-settings" title={hasUpdate && update?.availableVersion ? `设置（发现新版本 v${update.availableVersion}）` : '设置：外观主题、预算与轮次、本机工具、检查更新、账号'} onClick={() => actions.openModal(hasUpdate ? 'update' : 'settings')}>
             <Icon name="sliders" />{hasUpdate && <i className="srv-dot on" />}<span>设置</span>
           </button>
           {desktop?.openConnect && <ServerButton />}
@@ -119,6 +119,7 @@ export function Shell() {
       {modal === 'team' && <TeamModal onClose={close} />}
       {modal === 'account' && <SettingsModal initialTab="account" onClose={close} />}
       {modal === 'settings' && <SettingsModal onClose={close} />}
+      {modal === 'limits' && <SettingsModal initialTab="limits" onClose={close} />}
       {modal === 'env' && <SettingsModal initialTab="env" onClose={close} />}
       {modal === 'update' && <SettingsModal initialTab="update" onClose={close} />}
       {modal === 'members' && activeGroup && <MembersModal groupId={activeGroup} onClose={close} onLibrary={() => actions.openModal('library')} />}
@@ -274,6 +275,7 @@ function MeButton() {
             ))}
           </div>
           <button onClick={() => { setOpen(false); actions.openModal('settings'); }}><Icon name="palette" />外观与主题</button>
+          <button onClick={() => { setOpen(false); actions.openModal('limits'); }}><Icon name="coins" />全局预算与轮次</button>
           <button onClick={() => { setOpen(false); actions.openModal('env'); }}><Icon name="terminal" />本机工具检测</button>
           {desktop?.updater && <button onClick={() => { setOpen(false); actions.openModal('update'); }}><Icon name="download" />检查更新{desktop.version ? `（v${desktop.version}）` : ''}</button>}
           <button onClick={() => { setOpen(false); actions.openModal('account'); }}><Icon name="key" />账号与密码</button>
@@ -288,6 +290,7 @@ function MeButton() {
 // One line at the bottom: connection, the open group's permission, rounds,
 // spend, how many AIs are working, how many things wait for me.
 function StatusBar() {
+  const me = useStore(s => s.me);
   const online = useStore(s => s.online);
   const { info } = useDesktopServer();
   const g = useStore(s => s.groups.find(x => x.id === s.activeGroup));
@@ -295,6 +298,8 @@ function StatusBar() {
   const items = useAllItems();
   const working = groups.reduce((n, x) => n + x.members.filter(m => m.state === 'busy').length, 0);
   const filled = g && g.budgetUsd > 0 ? Math.min(10, Math.round((g.spentUsd / g.budgetUsd) * 10)) : 0;
+  const maxR = g ? (g.maxRounds ?? MAX_AGENT_ROUNDS) : MAX_AGENT_ROUNDS;
+  const canManage = !!(g && me && canManageGroup(g, me));
   return (
     <footer className="statusbar">
       <span className={online ? 'on' : 'off'}><i className="lamp" />{online ? '已连接' : '重新连接中…'}</span>
@@ -305,9 +310,13 @@ function StatusBar() {
       )}
       {g && <button onClick={() => actions.openModal('permissions')}><Icon name="shield" />权限 {PERMISSION_TIERS[g.permission].label}</button>}
       <span className="grow" />
-      {g && <span title="没有人类发言时 AI 连续的轮次">轮次 {Math.min(g.rounds, MAX_AGENT_ROUNDS)}/{MAX_AGENT_ROUNDS}</span>}
       {g && (
-        <button title="本群花费 / 预算" onClick={() => actions.openModal('budget')}>
+        <button title={canManage ? '本群自主轮次上限（点击查看或调整）' : '本群自主轮次上限（点击查看）'} onClick={() => actions.openModal('budget')}>
+          轮次 {maxR > 0 ? `${Math.min(g.rounds, maxR)}/${maxR}` : `${g.rounds}/不限`}
+        </button>
+      )}
+      {g && (
+        <button title={canManage ? '本群花费 / 预算与轮次（点击调整）' : '本群花费 / 预算与轮次（点击查看）'} onClick={() => actions.openModal('budget')}>
           ${g.spentUsd.toFixed(2)} / {g.budgetUsd > 0 ? `$${g.budgetUsd}` : '不限'}
           {g.budgetUsd > 0 && <span className="budget-cells">{Array.from({ length: 10 }, (_, i) => <i key={i} className={i < filled ? 'f' : ''} />)}</span>}
         </button>

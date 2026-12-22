@@ -69,13 +69,17 @@ export function PermissionButton({ g }: { g: Group }) {
 export function Meters({ g, variant }: { g: Group; variant?: 'stats' }) {
   const me = useStore(s => s.me)!;
   const canManage = canManageGroup(g, me);
-  const roundsWarn = g.rounds >= MAX_AGENT_ROUNDS;
+  const maxR = g.maxRounds ?? MAX_AGENT_ROUNDS;
+  const roundsWarn = maxR > 0 && g.rounds >= maxR;
   const spentWarn = g.budgetUsd > 0 && g.spentUsd >= g.budgetUsd;
   const budget = g.budgetUsd > 0 ? `$${g.budgetUsd}` : '不限';
+  const roundsShown = maxR > 0 ? Math.min(g.rounds, maxR) : g.rounds;
+  const roundsCap = maxR > 0 ? `/${maxR}` : '/不限';
+  const roundsTip = maxR > 0 ? '没有人类发言时 AI 连续的轮次，达到上限自动暂停' : '没有人类发言时 AI 连续的轮次；未设轮次上限';
   if (variant === 'stats') {
     return (
       <>
-        <div className={`stat ${roundsWarn ? 'warn' : ''}`} title="没有人类发言时 AI 连续的轮次，达到上限自动暂停"><b>{Math.min(g.rounds, MAX_AGENT_ROUNDS)}<small>/{MAX_AGENT_ROUNDS}</small></b><span>自主轮次</span></div>
+        <div className={`stat ${roundsWarn ? 'warn' : ''}`} title={roundsTip}><b>{roundsShown}<small>{roundsCap}</small></b><span>自主轮次</span></div>
         <span className="stat-sep" />
         <div className={`stat ${spentWarn ? 'warn' : ''}`} title={g.budgetUsd > 0 ? '本群累计花费 / 预算，达到预算自动暂停' : '本群累计花费；没有预算上限'}>
           <b>${g.spentUsd.toFixed(2)}<small>/{budget}</small></b>
@@ -86,7 +90,7 @@ export function Meters({ g, variant }: { g: Group; variant?: 'stats' }) {
   }
   return (
     <span className="meters">
-      <span className={roundsWarn ? 'c-warn' : ''} title="没有人类发言时 AI 连续的轮次，达到上限自动暂停"><Icon name="activity" />自主轮次 {Math.min(g.rounds, MAX_AGENT_ROUNDS)}/{MAX_AGENT_ROUNDS}</span>
+      <span className={roundsWarn ? 'c-warn' : ''} title={roundsTip}><Icon name="activity" />自主轮次 {roundsShown}{roundsCap}</span>
       <span className={spentWarn ? 'c-warn' : ''} title={g.budgetUsd > 0 ? '本群累计花费 / 预算' : '本群累计花费；没有预算上限'}><Icon name="coins" />${g.spentUsd.toFixed(2)} / {budget}</span>
       {canManage && <button className="link-btn" onClick={() => actions.openModal('budget')}>调整</button>}
     </span>
@@ -137,7 +141,7 @@ export function HeaderActions({ g, extra }: { g: Group; extra?: React.ReactNode 
         {open && (
           <div className="menu">
             <button onClick={() => { setOpen(false); actions.openModal('permissions'); }}><Icon name="shield" />群权限与操作记录</button>
-            {canManage && <button onClick={() => { setOpen(false); actions.openModal('budget'); }}><Icon name="coins" />预算</button>}
+            {canManage && <button onClick={() => { setOpen(false); actions.openModal('budget'); }}><Icon name="coins" />预算与轮次</button>}
             <button onClick={() => { setOpen(false); actions.openModal('move-folder'); }}><Icon name="folder" />移动到分组…</button>
             {canManage && <button onClick={toggleCollabFlow}><Icon name="flag" />{g.collabFlow ? '关闭四阶段流程' : '开启四阶段流程'}</button>}
             {canManage && <button className="danger" onClick={() => { setOpen(false); deleteGroup(g); }}><Icon name="trash" />删除群聊</button>}

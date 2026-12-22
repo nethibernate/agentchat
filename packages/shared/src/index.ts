@@ -413,10 +413,12 @@ export interface Group {
   docs: GroupDocInfo[];   // the group's shared documents, by path
   permission: PermissionTier;
   rules: string[];        // "always allow" rules set by the creator, e.g. "git push"
-  budgetUsd: number;      // 0 = no limit
+  budgetUsd: number;      // effective group budget in USD (0 = no limit)
   spentUsd: number;
-  turnBudgetUsd: number;  // most one AI turn may spend; 0 = only the group budget limits it
+  turnBudgetUsd: number;  // effective per-turn cap in USD (0 = only the group budget limits it)
   rounds: number;         // agent turns in a row without a human message
+  maxRounds: number;      // effective consecutive autonomous AI round limit (0 = no limit)
+  customLimits?: GroupCustomLimits; // which of budgetUsd / turnBudgetUsd / maxRounds are individually overridden for this group
   ownerInvite: OwnerPolicy; // may the owner pull defined AI members in
   ownerCreate: OwnerPolicy; // may the owner create new AI members
   listen: boolean;        // with 2+ people: let the owner decide whether to join their un-@ messages
@@ -643,7 +645,8 @@ export type ServerEvent =
   | { type: 'nodes.changed' }   // one of my computers came online, went offline, was added or removed
   | { type: 'users.changed' }   // someone joined, was disabled or enabled: refetch /api/users
   | { type: 'message.deleted'; groupId: string; id: number }
-  | { type: 'group.deleted'; groupId: string };
+  | { type: 'group.deleted'; groupId: string }
+  | { type: 'group-limits.updated'; limits: GroupLimitDefaults };
 
 export const NAME_RULE = /^[^\s@]{1,32}$/;
 
@@ -657,7 +660,21 @@ export const isReservedName = (name: string) => ALL_NAMES.includes(name.trim().t
 export const mentionsAll = (body: string) => /@(all|所有人)(?=$|[^\w.\-])/iu.test(body);
 
 export const MAX_AGENT_ROUNDS = 20;
+export const MAX_ROUNDS_LIMIT = 500;
 export const DEFAULT_GROUP_BUDGET_USD = 20;
+export const DEFAULT_TURN_BUDGET_USD = 5;
+
+export interface GroupLimitDefaults {
+  budgetUsd: number;      // default group budget in USD (0 = no limit)
+  turnBudgetUsd: number;  // default per-turn cap in USD (0 = no limit)
+  maxRounds: number;      // default consecutive autonomous AI round limit (0 = no limit)
+}
+
+export interface GroupCustomLimits {
+  budgetUsd?: boolean;
+  turnBudgetUsd?: boolean;
+  maxRounds?: boolean;
+}
 
 // ---- AI models that can join a group ----
 

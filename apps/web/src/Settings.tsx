@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { DEFAULT_THEME, type ColorMode, type EnvStatus, type Scheme, type ThemeChoice, type ThemeInfo, type ThemeList, type ThemeManifest, type ToolCheck, type UpdateStatus } from '@agentchat/shared';
+import { DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, type ColorMode, type EnvStatus, type Scheme, type ThemeChoice, type ThemeInfo, type ThemeList, type ThemeManifest, type ToolCheck, type UpdateStatus } from '@agentchat/shared';
 import { api } from './api.ts';
 import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
-import { Modal } from './Modals.tsx';
+import { Modal, useSubmit } from './Modals.tsx';
 import { toBase64 } from './Library.tsx';
 import { AccountPane } from './Team.tsx';
 import { Icon } from './Icon.tsx';
@@ -326,7 +326,116 @@ export function UpdatePane() {
   );
 }
 
-type SettingsTab = 'appearance' | 'env' | 'update' | 'account';
+function parseLimitField(raw: string, label: string, max: number, int = false): number {
+  const s = raw.trim();
+  if (!s) throw new Error(`${label}不能为空`);
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0 || n > max) throw new Error(`${label}需在 0 到 ${max} 之间`);
+  if (int && !Number.isInteger(n)) throw new Error(`${label}必须是整数`);
+  return n;
+}
+
+function GroupLimitsPane({ isOwner }: { isOwner: boolean }) {
+  const limits = useStore(s => s.groupLimits);
+  const [budget, setBudget] = useState(String(limits.budgetUsd));
+  const [turn, setTurn] = useState(String(limits.turnBudgetUsd));
+  const [rounds, setRounds] = useState(String(limits.maxRounds));
+  const [dirty, setDirty] = useState(false);
+  const [note, setNote] = useState('');
+
+  useEffect(() => {
+    void actions.loadGroupLimits();
+  }, []);
+
+  useEffect(() => {
+    if (dirty) return;
+    setBudget(String(limits.budgetUsd));
+    setTurn(String(limits.turnBudgetUsd));
+    setRounds(String(limits.maxRounds));
+  }, [dirty, limits.budgetUsd, limits.turnBudgetUsd, limits.maxRounds]);
+
+  const save = useSubmit(async () => {
+    setNote('');
+    const b = parseLimitField(budget, '默认群预算', 10_000);
+    const t = parseLimitField(turn, '默认单轮上限', 10_000);
+    const r = parseLimitField(rounds, '默认自主轮次', MAX_ROUNDS_LIMIT, true);
+    const next = await actions.saveGroupLimits({ budgetUsd: b, turnBudgetUsd: t, maxRounds: r });
+    setBudget(String(next.budgetUsd));
+    setTurn(String(next.turnBudgetUsd));
+    setRounds(String(next.maxRounds));
+    setDirty(false);
+    setNote('已保存全局默认配额，所有未单独覆盖的群聊与新建群聊均已生效。');
+  });
+
+  const resetFactory = () => {
+    setBudget(String(DEFAULT_GROUP_BUDGET_USD));
+    setTurn(String(DEFAULT_TURN_BUDGET_USD));
+    setRounds(String(MAX_AGENT_ROUNDS));
+    setDirty(true);
+    setNote('');
+  };
+
+  const atFactory = budget.trim() === String(DEFAULT_GROUP_BUDGET_USD)
+    && turn.trim() === String(DEFAULT_TURN_BUDGET_USD)
+    && rounds.trim() === String(MAX_AGENT_ROUNDS);
+
+  return (
+    <form className="limits-pane" onSubmit={e => { e.preventDefault(); if (isOwner && dirty && !save.busy) void save.run(); }}>
+      <p className="muted small limits-intro">
+        统一设置新建群聊及所有「跟随全局」群聊的默认上限；修改后对未在单群里单独设置过的群立即生效，已单独覆盖的群保持不变。
+        {!isOwner && '（当前为成员账号，仅服务器创建者可修改全局默认值；你可在自己创建的群顶部点「调整」覆盖单群设置。）'}
+      </p>
+
+      <div className="field">
+        <label className="field-label">
+          <span>默认群预算（美元）</span>
+          <span className="opt">0 = 不限</span>
+        </label>
+        <input value={budget} inputMode="decimal" disabled={!isOwner}
+          onChange={e => { setBudget(e.target.value); setDirty(true); setNote(''); }} />
+        <small className="muted">单群累计花费达到此预算后 AI 自动暂停，提高后发消息即可继续。</small>
+      </div>
+
+      <div className="field">
+        <label className="field-label">
+          <span>默认单轮上限（美元）</span>
+          <span className="opt">0 = 不限，仅受群预算限制</span>
+        </label>
+        <input value={turn} inputMode="decimal" disabled={!isOwner}
+          onChange={e => { setTurn(e.target.value); setDirty(true); setNote(''); }} />
+        <small className="muted">一个 AI 一轮最多花费多少；Claude Code 会在额度快用完时主动收尾。</small>
+      </div>
+
+      <div className="field">
+        <label className="field-label">
+          <span>默认自主轮次上限（轮）</span>
+          <span className="opt">0 = 不限，整数 0–{MAX_ROUNDS_LIMIT}</span>
+        </label>
+        <input value={rounds} inputMode="numeric" disabled={!isOwner}
+          onChange={e => { setRounds(e.target.value); setDirty(true); setNote(''); }} />
+        <small className="muted">没有人类发言时 AI 之间连续协作的最大轮次，达到后自动暂停，发一条消息即可重置继续。</small>
+      </div>
+
+      {save.error && <div className="error">{save.error}</div>}
+      {note && <div className="ok-box">{note}</div>}
+
+      {isOwner && (
+        <div className="row">
+          <button type="submit" className="btn primary" disabled={save.busy || !dirty}>
+            {save.busy ? '保存中…' : '保存全局默认'}
+          </button>
+          {!atFactory && (
+            <button type="button" className="btn ghost" disabled={save.busy} onClick={resetFactory}>
+              填入出厂默认（${DEFAULT_GROUP_BUDGET_USD} / ${DEFAULT_TURN_BUDGET_USD} / {MAX_AGENT_ROUNDS} 轮）
+            </button>
+          )}
+        </div>
+      )}
+    </form>
+  );
+}
+
+type SettingsTab = 'appearance' | 'limits' | 'env' | 'update' | 'account';
 
 export function SettingsModal({ initialTab = 'appearance', onClose }: { initialTab?: SettingsTab; onClose: () => void }) {
   const me = useStore(s => s.me)!;
@@ -417,12 +526,13 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
     <Modal title="设置" sub={`${me.name} · ${isOwner ? '创建者' : '成员'}`} onClose={onClose} wide>
       <nav className="settings-tabs">
         <button type="button" className={tab === 'appearance' ? 'on' : ''} onClick={() => setTab('appearance')}><Icon name="palette" />外观</button>
+        <button type="button" className={tab === 'limits' ? 'on' : ''} onClick={() => setTab('limits')}><Icon name="coins" />预算与轮次</button>
         <button type="button" className={tab === 'env' ? 'on' : ''} onClick={() => setTab('env')}><Icon name="terminal" />本机工具</button>
         {hasUpdater && <button type="button" className={tab === 'update' ? 'on' : ''} onClick={() => setTab('update')}><Icon name="download" />检查更新</button>}
         <button type="button" className={tab === 'account' ? 'on' : ''} onClick={() => setTab('account')}><Icon name="key" />账号与密码</button>
       </nav>
 
-      {tab === 'env' ? <LocalEnvPane isOwner={isOwner} myId={me.id} /> : tab === 'update' ? <UpdatePane /> : tab === 'account' ? <AccountPane /> : <>
+      {tab === 'limits' ? <GroupLimitsPane isOwner={isOwner} /> : tab === 'env' ? <LocalEnvPane isOwner={isOwner} myId={me.id} /> : tab === 'update' ? <UpdatePane /> : tab === 'account' ? <AccountPane /> : <>
       <div className="mode-row">
         <h4>颜色模式</h4>
         <div className="seg mode-seg" role="radiogroup" aria-label="颜色模式">

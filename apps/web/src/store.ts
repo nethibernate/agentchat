@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { DEFAULT_THEME, type AgentModel, type AppNotification, type Catalog, type Group, type GroupFolder, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
+import { DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, type AgentModel, type AppNotification, type Catalog, type Group, type GroupFolder, type GroupLimitDefaults, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
 import { api } from './api.ts';
 import type { ProcessView } from './Process.tsx';
 import type { DiffView } from './Diff.tsx';
@@ -7,7 +7,7 @@ import { desktop } from './desktop.ts';
 
 export type { UserInfo } from '@agentchat/shared';
 
-export type ModalKind = 'folder-new' | 'folder-edit' | 'move-folder' | 'group' | 'team' | 'settings' | 'env' | 'update' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'computers';
+export type ModalKind = 'folder-new' | 'folder-edit' | 'move-folder' | 'group' | 'team' | 'settings' | 'limits' | 'env' | 'update' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'computers';
 // The side panel next to the chat: a turn's steps, a member's turns, a merge's changes, or message search.
 export type SideView = ProcessView | DiffView | { kind: 'search' };
 
@@ -45,6 +45,7 @@ interface State {
   defaultTheme: ThemeChoice;              // the creator's pick for everyone who has not picked
   myTheme: ThemeChoice | null;            // this person's pick (null = the default)
   colorMode: ColorMode;                   // light, dark, or follow the computer
+  groupLimits: GroupLimitDefaults;        // server-wide defaults for group budget, turn cap, and autonomous rounds
   // Where things are on screen (shared by the layouts a theme picks)
   modal: ModalKind | null;
   side: SideView | null;
@@ -55,13 +56,18 @@ interface State {
 
 // Left-rail filter: show all groups across folders, or a specific folder.
 export const ALL_FOLDERS = '__all__';
+const FACTORY_GROUP_LIMITS: GroupLimitDefaults = {
+  budgetUsd: DEFAULT_GROUP_BUDGET_USD,
+  turnBudgetUsd: DEFAULT_TURN_BUDGET_USD,
+  maxRounds: MAX_AGENT_ROUNDS,
+};
 
 let state: State = {
   me: null, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {}, messages: {}, hasMore: {}, loadingOlder: {},
   activeFolder: ALL_FOLDERS, activeGroup: null, online: false, toasts: [], notifications: [], unreadNotes: 0,
   catalog: { models: [], runtimes: [], loaded: false },
   drafts: {}, composerFocus: 0,
-  themes: [], defaultTheme: DEFAULT_THEME, myTheme: null, colorMode: storedMode(),
+  themes: [], defaultTheme: DEFAULT_THEME, myTheme: null, colorMode: storedMode(), groupLimits: FACTORY_GROUP_LIMITS,
   modal: null, side: null, inbox: false, tabs: [], inspectorOpen: false,
 };
 // The mode is also kept in this browser, so the login screen and the first
@@ -114,6 +120,7 @@ export const actions = {
       set({
         me: null, ...(localThemes ? {} : { myTheme: null }), drafts: {}, folders: [], recentDirs: [], groups: [], users: [], nodes: [], nodeCatalogs: {},
         messages: {}, hasMore: {}, loadingOlder: {}, notifications: [], unreadNotes: 0,
+        groupLimits: FACTORY_GROUP_LIMITS,
         activeFolder: ALL_FOLDERS, activeGroup: null, side: null, inbox: false, tabs: [],
       });
       return;
@@ -274,12 +281,13 @@ export const actions = {
   },
 
   async loadAll() {
-    const [f, g, u, n, rd] = await Promise.all([
+    const [f, g, u, n, rd, gl] = await Promise.all([
       api<{ folders: GroupFolder[] }>('GET', '/api/folders'),
       api<{ groups: Group[] }>('GET', '/api/groups'),
       api<{ users: UserInfo[] }>('GET', '/api/users'),
       api<{ notifications: AppNotification[]; unread: number }>('GET', '/api/notifications'),
       api<{ dirs: RecentDir[] }>('GET', '/api/recent-dirs').catch(() => ({ dirs: [] as RecentDir[] })),
+      api<{ limits: GroupLimitDefaults }>('GET', '/api/settings/group-limits').catch(() => null),
     ]);
     const activeFolder = state.activeFolder === ALL_FOLDERS || f.folders.some(x => x.id === state.activeFolder)
       ? state.activeFolder : ALL_FOLDERS;
@@ -291,6 +299,7 @@ export const actions = {
     set({
       folders: f.folders, recentDirs: rd.dirs, groups: g.groups, users: u.users, activeFolder,
       messages, hasMore, loadingOlder: {}, notifications: n.notifications, unreadNotes: n.unread,
+      ...(gl?.limits ? { groupLimits: gl.limits } : {}),
     });
     const targetOpen = pendingOpenGroup;
     pendingOpenGroup = null;
@@ -308,6 +317,18 @@ export const actions = {
   async loadRecentDirs() {
     const r = await api<{ dirs: RecentDir[] }>('GET', '/api/recent-dirs').catch(() => null);
     if (r) set({ recentDirs: r.dirs });
+  },
+
+  async loadGroupLimits(): Promise<GroupLimitDefaults | null> {
+    const r = await api<{ limits: GroupLimitDefaults }>('GET', '/api/settings/group-limits').catch(() => null);
+    if (r?.limits) set({ groupLimits: r.limits });
+    return r?.limits ?? null;
+  },
+
+  async saveGroupLimits(patch: Partial<GroupLimitDefaults>) {
+    const r = await api<{ limits: GroupLimitDefaults }>('PATCH', '/api/settings/group-limits', patch);
+    set({ groupLimits: r.limits });
+    return r.limits;
   },
 
   async syncGroup(id: string) {
@@ -487,6 +508,8 @@ export const actions = {
       if (state.activeGroup === e.group.id && e.group.unread > 0) actions.markRead(e.group.id);
     } else if (e.type === 'group.deleted') {
       actions.removeGroup(e.groupId);
+    } else if (e.type === 'group-limits.updated') {
+      set({ groupLimits: e.limits });
     } else if (e.type === 'message.created' || e.type === 'message.updated') {
       if (e.message.meta.approval) return; // approval requests come with the group, not as chat
       const list = state.messages[e.message.groupId];

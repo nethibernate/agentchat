@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, isReservedName, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, isReservedName, MAX_ROUNDS_LIMIT, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
 import { safeBranch, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -758,6 +758,30 @@ export async function buildApp(opts: AppOptions) {
     return { group: store.getGroup(id, user.id) };
   });
 
+  // Global default group limits (group budget, per-turn cap, autonomous rounds).
+  // Any signed-in user may view them; only the Hub creator may change them.
+  app.get('/api/settings/group-limits', async req => {
+    requireUser(req);
+    return { limits: store.getGroupLimits() };
+  });
+
+  app.patch('/api/settings/group-limits', async req => {
+    requireOwner(req);
+    const body = z.object({
+      budgetUsd: z.number().min(0).max(10_000).optional(),
+      turnBudgetUsd: z.number().min(0).max(10_000).optional(),
+      maxRounds: z.number().int().min(0).max(MAX_ROUNDS_LIMIT).optional(),
+    }).refine(b => Object.values(b).some(v => v !== undefined), '至少修改一项').parse(req.body);
+    const { limits, affectedGroupIds } = store.setGroupLimits(body);
+    hub.broadcast({ type: 'group-limits.updated', limits });
+    for (const gid of affectedGroupIds) {
+      runner.budgetChanged(gid);
+      runner.roundsChanged(gid);
+      hub.groupChanged(gid);
+    }
+    return { limits };
+  });
+
   // Anyone in the group may rename it; owner agent and budget are admin/owner's call.
   app.patch('/api/groups/:id', async req => {
     const user = requireUser(req);
@@ -770,8 +794,9 @@ export async function buildApp(opts: AppOptions) {
       collabFlow: z.boolean().optional(),
       featureBranch: z.string().trim().max(200).optional(),
       ownerId: z.string().optional(),
-      budgetUsd: z.number().min(0).max(10_000).optional(),   // 0 = no limit
-      turnBudgetUsd: z.number().min(0).max(10_000).optional(),
+      budgetUsd: z.number().min(0).max(10_000).nullable().optional(),   // 0 = no limit, null = follow global default
+      turnBudgetUsd: z.number().min(0).max(10_000).nullable().optional(),
+      maxRounds: z.number().int().min(0).max(MAX_ROUNDS_LIMIT).nullable().optional(), // 0 = no limit, null = follow global default
       permission: tier.optional(),
       ownerInvite: policy.optional(),
       ownerCreate: policy.optional(),
@@ -779,7 +804,7 @@ export async function buildApp(opts: AppOptions) {
       goal: z.string().trim().max(1000).optional(),   // any member may set it
       phase: z.number().int().min(0).max(COLLAB_PHASES.length).optional(),
     }).parse(req.body);
-    const adminOnly = ['budgetUsd', 'turnBudgetUsd', 'permission', 'listen', 'collabFlow', 'featureBranch'] as const;
+    const adminOnly = ['budgetUsd', 'turnBudgetUsd', 'maxRounds', 'permission', 'listen', 'collabFlow', 'featureBranch'] as const;
     const hubOwnerOnly = ['ownerId', 'ownerInvite', 'ownerCreate'] as const;
     if (hubOwnerOnly.some(k => body[k] !== undefined) && user.role !== 'owner') {
       throw new HttpError(403, '只有创建者可以修改此项群设置');
@@ -790,8 +815,14 @@ export async function buildApp(opts: AppOptions) {
     if (user.role !== 'owner' && body.permission === 'bypass') {
       throw new HttpError(403, '只有创建者可以开启「全部放行」');
     }
-    if (user.role !== 'owner' && body.budgetUsd === 0) {
+    const globalDefaults = (body.budgetUsd === null || body.maxRounds === null) ? store.getGroupLimits() : null;
+    const effBudget = body.budgetUsd === null ? globalDefaults!.budgetUsd : body.budgetUsd;
+    const effRounds = body.maxRounds === null ? globalDefaults!.maxRounds : body.maxRounds;
+    if (user.role !== 'owner' && effBudget === 0) {
       throw new HttpError(403, '只有创建者可以取消群预算上限');
+    }
+    if (user.role !== 'owner' && effRounds === 0) {
+      throw new HttpError(403, '只有创建者可以取消自主轮次上限');
     }
     if (body.featureBranch && !safeBranch(body.featureBranch)) {
       throw new HttpError(400, `分支名不对：${body.featureBranch}`);
@@ -813,8 +844,9 @@ export async function buildApp(opts: AppOptions) {
       if (target.agentOwnerId && target.agentOwnerId !== user.id) throw new HttpError(403, `${target.name} 属于别人，只有它的主人可以把它设为群主`);
       msgs.push(store.setOwner(id, body.ownerId, actor));
     }
-    if (body.budgetUsd !== undefined) { msgs.push(store.setBudget(id, body.budgetUsd, actor)); runner.budgetChanged(id); }
+    if (body.budgetUsd !== undefined) { const n = store.setBudget(id, body.budgetUsd, actor); if (n) msgs.push(n); runner.budgetChanged(id); }
     if (body.turnBudgetUsd !== undefined) store.setTurnBudget(id, body.turnBudgetUsd);
+    if (body.maxRounds !== undefined) { const n = store.setMaxRounds(id, body.maxRounds, actor); if (n) msgs.push(n); runner.roundsChanged(id); }
     msgs.push(...store.setOwnerPowers(id, body, actor));
     if (body.permission !== undefined && body.permission !== store.permission(id)) {
       msgs.push(store.setPermission(id, body.permission, actor));

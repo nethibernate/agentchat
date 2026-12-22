@@ -1,12 +1,13 @@
 {
   "name": "@agentchat/desktop",
   "private": true,
-  "version": "0.2.6",
+  "version": "0.3.0",
   "description": "AgentChat desktop app: the local server, tray, notifications and folder picker",
   "author": "AgentChat",
-  "main": "build/main.cjs",
+  "main": "build/boot.cjs",
   "scripts": {
     "bundle": "node scripts/bundle.mjs",
+    "ota": "node scripts/pack-ota.mjs",
     "start": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron .",
     "dev": "node scripts/bundle.mjs && electron .",
     "dist": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --win --x64 && electron-builder --win --arm64",
@@ -85,6 +86,7 @@
     "electron": "^45.7.0",
     "electron-builder": "^26.0.12",
     "esbuild": "^0.28.2",
+    "fflate": "^0.8.3",
     "typescript": "^5.7.3"
   }
 }

@@ -11,6 +11,7 @@ import { installLocalUi } from './local-ui.ts';
 import { SpaceMonitor, type SpaceTarget } from './space-monitor.ts';
 import { useLoginShellPath } from './shell-path.ts';
 import { usePortableData } from './portable.ts';
+import { DesktopUpdater } from './updater.ts';
 
 // First, before anything reads the user-data folder (the single-instance lock does).
 usePortableData();
@@ -26,6 +27,7 @@ const MAC = process.platform === 'darwin';
 useLoginShellPath();                                // macOS: find git and the AI CLIs like Terminal does
 // Started with the computer: tray (menu bar) only.
 const HIDDEN = process.argv.includes('--hidden') || (MAC && app.getLoginItemSettings().wasOpenedAtLogin);
+const RESTORE_LAST_SPACE = process.argv.includes('--restore-space');
 
 // A second launch (say, from an invite link) hands its argv to the first and exits.
 const first = app.requestSingleInstanceLock();
@@ -43,6 +45,7 @@ let appReady = false;
 let badge = 0;
 let wantShown = !HIDDEN;                            // started hidden: wait until asked
 let monitor: SpaceMonitor | null = null;
+const updater = new DesktopUpdater();
 // 'launcher' = server picker screen; null = local server; string = remote Hub origin.
 let activeSpace: string | null | 'launcher' = 'launcher';
 let pendingOpenGroup: { origin: string; groupId: string } | null = null;
@@ -74,6 +77,56 @@ function notifyLocalModelsChanged() {
   if (!win || win.isDestroyed()) return;
   const u = win.webContents.getURL();
   if (isLauncherUrl(u) || ours(originOf(u))) win.webContents.send('local-models-changed');
+}
+
+function notifyUpdaterChanged(status: ReturnType<DesktopUpdater['status']>) {
+  refreshTray();
+  if (!win || win.isDestroyed()) return;
+  const u = win.webContents.getURL();
+  if (isLauncherUrl(u) || ours(originOf(u))) win.webContents.send('updater-changed', status);
+}
+
+let relaunching = false;
+
+// Graceful in-place relaunch for applying a verified OTA bundle (~1-2s reload):
+// waits for the local server child to release port 8787 + SQLite locks and flushes
+// Chromium cookies/localStorage before relaunching without stale deep-link args.
+async function relaunchApp() {
+  if (relaunching) return;
+  relaunching = true;
+  quitting = true;
+  updater.stop();
+  monitor?.stop();
+  nodes.stopAll();
+  const proc = local?.proc ?? null;
+  local = null;
+  const waitLocalExit = proc
+    ? new Promise<void>(resolveExit => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolveExit(); } };
+        proc.once('exit', finish);
+        try { proc.kill(); } catch { finish(); }
+        setTimeout(finish, 1500);
+      })
+    : Promise.resolve();
+  const flushSession = Promise.race([
+    Promise.all([
+      session.defaultSession.cookies.flushStore().catch(() => {}),
+      Promise.resolve().then(() => session.defaultSession.flushStorageData()).catch(() => {}),
+    ]),
+    new Promise<void>(r => setTimeout(r, 1500)),
+  ]);
+  await Promise.all([waitLocalExit, flushSession]);
+  app.releaseSingleInstanceLock();
+  const baseArgs = process.argv.slice(1).filter(a =>
+    a !== '--hidden'
+    && a !== '--restore-space'
+    && a !== '--ota-fallback'
+    && !a.startsWith(`${PROTOCOL}://`),
+  );
+  const nextArgs = activeSpace !== 'launcher' ? [...baseArgs, '--restore-space'] : baseArgs;
+  app.relaunch({ args: nextArgs });
+  app.exit(0);
 }
 
 // Start the local server on demand (lazy): users who only connect to a remote
@@ -337,6 +390,31 @@ function refreshTray() {
     };
   };
   const auto = app.getLoginItemSettings().openAtLogin;
+  const up = updater.status();
+  const updateItem = up.phase === 'ready' && up.availableVersion
+    ? {
+        label: `重新加载以更新到 v${up.availableVersion}`,
+        click: () => {
+          void updater.installAndRelaunch(relaunchApp).catch(() => show());
+        },
+      }
+    : up.phase === 'shell-required' && up.availableVersion
+      ? { label: `发现新版本 v${up.availableVersion}（需下载安装包）…`, click: () => updater.openReleasePage() }
+      : {
+          label: up.phase === 'checking'
+            ? '正在检查更新…'
+            : up.phase === 'downloading'
+              ? `正在下载更新 ${up.progress ?? 0}%…`
+              : `检查更新…（v${up.currentVersion}）`,
+          enabled: up.phase !== 'checking' && up.phase !== 'downloading',
+          click: () => {
+            show();
+            if (win && !isLauncherUrl(win.webContents.getURL()) && ours(originOf(win.webContents.getURL()))) {
+              win.webContents.send('open-update');
+            }
+            void updater.check(true);
+          },
+        };
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开 AgentChat', click: show },
     { label: '切换服务器…', click: () => showLauncher() },
@@ -345,6 +423,7 @@ function refreshTray() {
     ...s.spaces.map(x => space(x.origin, `${x.name}${nodes.status(x.origin).paired ? (nodes.online(x.origin) ? '  · 这台电脑已连上' : '  · 这台电脑未连上') : ''}`)),
     ...(s.spaces.length ? [{ label: '离开协作空间', submenu: s.spaces.map(x => ({ label: x.name, click: () => leave(x.origin) })) }] : []),
     { type: 'separator' },
+    updateItem,
     { label: '开机时启动（只在托盘）', type: 'checkbox', checked: auto, click: () => setAutoStart(!auto) },
     { label: '退出', click: () => { quitting = true; app.quit(); } },
   ]));
@@ -389,7 +468,18 @@ ipcMain.handle('pick-folder', async (e, { start, allowFor }: { start?: string; a
   // Picked by the person for an AI running here: let this computer's node use it.
   if (dir && allowFor) {
     const o = senderOrigin(e);
-    if (knownHub(o) && nodes.status(o).nodeId === allowFor) nodes.allow(o, dir);
+    if (knownHub(o) && nodes.status(o).nodeId === allowFor) {
+      if (!nodes.allow(o, dir)) {
+        const opts = {
+          type: 'warning' as const,
+          title: '不能放行该目录',
+          message: '所选目录与 AgentChat 自身的数据目录重叠，无法授权给远程 AI 访问。',
+          detail: '请选择具体的项目代码目录，避免将包含应用数据与热更新文件的目录暴露给 AI。',
+        };
+        await (parent ? dialog.showMessageBox(parent, opts) : dialog.showMessageBox(opts));
+        return null;
+      }
+    }
   }
   return dir;
 });
@@ -547,6 +637,22 @@ ipcMain.handle('servers', async (e, a: { op: 'list' | 'open' | 'leave'; origin?:
 // Any of our pages may switch back to the in-window launcher.
 ipcMain.on('open-connect', e => { if (ours(senderOrigin(e))) showLauncher(); });
 
+// Incremental OTA updater controls: accessible from both launcher and joined app pages.
+ipcMain.handle('updater', async (e, a: { op: string; version?: string; cfg?: { feedUrl?: string; autoDownload?: boolean } }) => {
+  const launcher = fromLauncher(e);
+  const from = senderOrigin(e);
+  if (!launcher && !ours(from)) throw new Error('不允许访问更新器');
+  if (a.op === 'status') return updater.status();
+  if (a.op === 'check') return updater.check(true);
+  if (a.op === 'download') return updater.download();
+  if (a.op === 'cancel') return updater.cancel();
+  if (a.op === 'skip') return updater.skip(a.version);
+  if (a.op === 'setConfig') return updater.setConfig(a.cfg ?? {});
+  if (a.op === 'openRelease') { updater.openReleasePage(); return; }
+  if (a.op === 'install') { await updater.installAndRelaunch(relaunchApp); return; }
+  throw new Error(`未知的更新操作：${String(a?.op ?? '')}`);
+});
+
 // ---- start ----
 
 app.on('second-instance', (_e, argv) => { if (!deepLink(argv)) show(); });
@@ -554,7 +660,14 @@ app.on('second-instance', (_e, argv) => { if (!deepLink(argv)) show(); });
 let earlyLink: string | null = null;
 app.on('open-url', (e, link) => { e.preventDefault(); if (appReady) openLink(link); else earlyLink = link; });
 app.on('activate', () => { if (appReady) show(); });   // macOS: clicking the Dock icon
-app.on('before-quit', () => { quitting = true; monitor?.stop(); nodes.stopAll(); local?.proc.kill(); });
+app.on('before-quit', () => {
+  quitting = true;
+  updater.prepareQuitActivation();
+  updater.stop();
+  monitor?.stop();
+  nodes.stopAll();
+  local?.proc.kill();
+});
 app.on('window-all-closed', () => { /* stay in the tray */ });
 
 if (first) app.whenReady().then(() => {
@@ -570,6 +683,8 @@ if (first) app.whenReady().then(() => {
   tray.on('click', show);
   onNodesChanged(refreshTray);
   onDaemonModelsChanged(notifyLocalModelsChanged);
+  updater.onChange(notifyUpdaterChanged);
+  updater.start();
   refreshTray();
   nodes.startAll(settings.get().spaces.map(s => s.origin));
   monitor = new SpaceMonitor({
@@ -591,6 +706,16 @@ if (first) app.whenReady().then(() => {
   monitor.start();
   const linked = earlyLink ? openLink(earlyLink) : deepLink(process.argv);
   if (linked) return;
+  if (RESTORE_LAST_SPACE) {
+    const last = settings.get().last;
+    if (last === null || knownHub(last)) {
+      const seq = ++navSeq;
+      void open(last, '/', undefined, { seq }).then(err => {
+        if (err && seq === navSeq) showLauncher({ error: err, ...(last ? { hub: last } : {}) });
+      });
+      return;
+    }
+  }
   if (HIDDEN) {
     // Autostarted in tray: only warm up local server if user used it last and it is already initialized.
     if (settings.get().last === null && localDbExists()) void ensureLocal().catch(() => {});

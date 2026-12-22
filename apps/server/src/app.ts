@@ -139,9 +139,20 @@ export async function buildApp(opts: AppOptions) {
     probe: opts.detectRuntimes ?? !opts.adapters,
     extraClaudeDirs: () => [...new Set(store.allGroupIds().flatMap(gid => groupProjectDirs(gid)))].slice(0, 50),
   });
+  const userDataDir = process.env.AGENTCHAT_USER_DATA ? resolve(process.env.AGENTCHAT_USER_DATA) : null;
   const protectedPaths = [
     ...(opts.dbFile === ':memory:' ? [] : ['', '-wal', '-shm', '-journal'].map(s => resolve(opts.dbFile) + s)),
     join(dataDir, 'api-sessions'),
+    join(dataDir, 'updates'),
+    join(dataDir, 'updater.json'),
+    join(dataDir, 'nodes'),
+    join(dataDir, 'spaces.json'),
+    ...(userDataDir ? [
+      join(userDataDir, 'updates'),
+      join(userDataDir, 'updater.json'),
+      join(userDataDir, 'nodes'),
+      join(userDataDir, 'spaces.json'),
+    ] : []),
   ];
   // AIs run on this computer, or on their owner's (a paired node).
   const nodes = new NodeRegistry(store);

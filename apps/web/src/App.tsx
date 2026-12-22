@@ -3,6 +3,8 @@ import type { JoinMode, SetupInfo, User } from '@agentchat/shared';
 import { api, ApiError, connect, SIGNED_OUT } from './api.ts';
 import { actions, getState, useStore } from './store.ts';
 import { AuthScreen, type AuthMode } from './Auth.tsx';
+import { Modal } from './Modals.tsx';
+import { UpdatePane } from './Settings.tsx';
 import { Shell } from './Shell.tsx';
 import { ThemeProvider } from './theme/ThemeProvider.tsx';
 import { desktop } from './desktop.ts';
@@ -11,7 +13,14 @@ export function App() {
   const me = useStore(s => s.me);
   const [mode, setMode] = useState<AuthMode | null>(null);
   const [bootTick, setBootTick] = useState(0);
+  const [authUpdateOpen, setAuthUpdateOpen] = useState(false);
   const joinModeRef = useRef<JoinMode>('open');
+
+  // Allow opening the update panel from the tray even while on the login screen.
+  useEffect(() => {
+    if (me) { setAuthUpdateOpen(false); return; }
+    return desktop?.onOpenUpdate?.(() => setAuthUpdateOpen(true));
+  }, [me]);
 
   const refreshSetupJoinMode = () => {
     api<SetupInfo>('GET', '/api/setup')
@@ -156,6 +165,12 @@ export function App() {
             onRetry={() => { setMode(null); setBootTick(t => t + 1); }}
             onSwitchToLogin={switchToLogin}
           />}
+      {!me && authUpdateOpen && (
+        <Modal title="检查更新" onClose={() => setAuthUpdateOpen(false)} wide>
+          <UpdatePane />
+          <div className="modal-foot"><button className="btn primary" onClick={() => setAuthUpdateOpen(false)}>完成</button></div>
+        </Modal>
+      )}
     </>
   );
 }

@@ -15,11 +15,15 @@ const out = join(desk, 'build');
 const version = JSON.parse(readFileSync(join(desk, 'package.json'), 'utf8')).version;
 mkdirSync(out, { recursive: true });
 
-const common = { bundle: true, platform: 'node', target: 'node22', sourcemap: 'linked', logLevel: 'warning', legalComments: 'none' };
+const common = { bundle: true, minify: true, platform: 'node', target: 'node22', sourcemap: 'linked', logLevel: 'warning', legalComments: 'none' };
 
 await build({
   ...common, format: 'cjs', external: ['electron'],
-  entryPoints: { main: join(desk, 'src/main.ts'), preload: join(desk, 'src/preload.ts') },
+  entryPoints: {
+    boot: join(desk, 'src/boot.ts'),
+    main: join(desk, 'src/main.ts'),
+    preload: join(desk, 'src/preload.ts'),
+  },
   outdir: out, outExtension: { '.js': '.cjs' },
   define: { 'process.env.AGENTCHAT_DESKTOP_VERSION': JSON.stringify(version) },
 });

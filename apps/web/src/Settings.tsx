@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { DEFAULT_THEME, type ColorMode, type EnvStatus, type Scheme, type ThemeChoice, type ThemeInfo, type ThemeList, type ThemeManifest, type ToolCheck } from '@agentchat/shared';
+import { DEFAULT_THEME, type ColorMode, type EnvStatus, type Scheme, type ThemeChoice, type ThemeInfo, type ThemeList, type ThemeManifest, type ToolCheck, type UpdateStatus } from '@agentchat/shared';
 import { api } from './api.ts';
 import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
@@ -152,12 +152,186 @@ function LocalEnvPane({ isOwner, myId }: { isOwner: boolean; myId: string }) {
   );
 }
 
-export function SettingsModal({ initialTab = 'appearance', onClose }: { initialTab?: 'appearance' | 'env'; onClose: () => void }) {
+const fmtSize = (n?: number) => (!n ? '' : n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+export function UpdatePane() {
+  const [st, setSt] = useState<UpdateStatus | null>(null);
+  const [feedInput, setFeedInput] = useState('');
+  const [feedDirty, setFeedDirty] = useState(false);
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+
+  useEffect(() => {
+    const u = desktop?.updater;
+    if (!u) return;
+    let live = true;
+    u.status().then(s => {
+      if (!live) return;
+      setSt(s);
+      setFeedInput(s.feedUrl);
+    }).catch(() => {});
+    const unsub = u.onChanged(s => {
+      if (!live) return;
+      setSt(s);
+      if (!feedDirty) setFeedInput(s.feedUrl);
+    });
+    return () => { live = false; unsub(); };
+  }, [feedDirty]);
+
+  const u = desktop?.updater;
+  if (!u) return <div className="empty-note">当前在浏览器中运行，自动更新仅适用于 AgentChat 桌面客户端。</div>;
+  if (!st) return <div className="muted small">读取版本信息中…</div>;
+
+  const run = async (fn: () => Promise<unknown>) => {
+    setError(''); setNote('');
+    try { await fn(); } catch (e) { setError((e as Error).message); }
+  };
+
+  const saveFeed = (url: string) => run(async () => {
+    const next = await u.setConfig({ feedUrl: url });
+    setSt(next);
+    setFeedInput(next.feedUrl);
+    setFeedDirty(false);
+    setNote(next.feedUrl ? '已保存自定义更新源，点「检查更新」立即测试。' : '已恢复默认 GitHub Releases 更新源。');
+  });
+
+  const toggleAuto = () => run(async () => {
+    const next = await u.setConfig({ autoDownload: !st.autoDownload });
+    setSt(next);
+  });
+
+  const checkNow = () => run(async () => {
+    // Auto-save an edited feed URL before checking so the check immediately uses what the user typed.
+    if (feedDirty) {
+      const saved = await u.setConfig({ feedUrl: feedInput });
+      setSt(saved);
+      setFeedInput(saved.feedUrl);
+      setFeedDirty(false);
+    }
+    await u.check();
+  });
+
+  return (
+    <div className="upd-pane">
+      <div className="upd-ver">
+        <div>
+          <b>AgentChat v{st.currentVersion}</b>
+          <div className="upd-tags">
+            <span className="tag">{st.usingOta ? '增量热更包' : '安装包内置'}</span>
+            <span className="tag">{st.portable ? '绿色便携版' : '安装版'}</span>
+            <span className="tag">外壳 v{st.shellVersion}</span>
+            {st.checkedAt && <span className="muted small">上次检查：{fmtClock(st.checkedAt)}</span>}
+          </div>
+        </div>
+        <button className="btn ghost sm" disabled={st.phase === 'checking' || st.phase === 'downloading'} onClick={() => void checkNow()}>
+          {st.phase === 'checking' ? '检查中…' : '检查更新'}
+        </button>
+      </div>
+
+      {!st.supported && (
+        <div className="warn-box">当前为开发运行模式，打包后的桌面客户端会自动启用约 2 MB 增量包热更新。</div>
+      )}
+      {st.rolledBackFrom && (
+        <div className="warn-box">此前尝试启动 v{st.rolledBackFrom} 时发生异常，已自动回退到当前稳定版本。</div>
+      )}
+
+      {st.phase === 'ready' && st.availableVersion && (
+        <div className="upd-card ok">
+          <div className="upd-card-head">
+            <b>新版本 v{st.availableVersion} 已下载并校验通过</b>
+            {st.totalBytes && <small>{fmtSize(st.totalBytes)}</small>}
+          </div>
+          <p className="muted small">已完成 SHA-256 校验，点击下方按钮将立即原地重启（约 1–2 秒）并切换到新版；你也可以继续当前对话，下次重启时会自动生效。</p>
+          {st.notes && <pre className="upd-notes">{st.notes}</pre>}
+          <div className="row">
+            <button className="btn primary" onClick={() => void run(() => u.install())}>立即重新加载并更新到 v{st.availableVersion}</button>
+            <button className="btn ghost" onClick={() => void run(() => u.skip(st.availableVersion))}>跳过此版本</button>
+          </div>
+        </div>
+      )}
+
+      {st.phase === 'downloading' && (
+        <div className="upd-card">
+          <div className="upd-card-head">
+            <b>正在下载 v{st.availableVersion} 增量包…</b>
+            <small>{st.progress ?? 0}%{st.totalBytes ? ` · ${fmtSize(st.downloadedBytes)} / ${fmtSize(st.totalBytes)}` : ''}</small>
+          </div>
+          <div className="upd-bar"><i style={{ width: `${Math.min(100, Math.max(2, st.progress ?? 0))}%` }} /></div>
+          <div className="row">
+            <button className="btn ghost sm" onClick={() => void run(() => u.cancel())}>取消下载</button>
+          </div>
+        </div>
+      )}
+
+      {st.phase === 'available' && st.availableVersion && (
+        <div className="upd-card">
+          <div className="upd-card-head">
+            <b>发现新版本 v{st.availableVersion}</b>
+            {st.totalBytes && <small>增量包约 {fmtSize(st.totalBytes)}</small>}
+          </div>
+          {st.notes && <pre className="upd-notes">{st.notes}</pre>}
+          <div className="row">
+            <button className="btn primary" onClick={() => void run(() => u.download())}>下载增量包</button>
+            <button className="btn ghost" onClick={() => void run(() => u.skip(st.availableVersion))}>跳过此版本</button>
+          </div>
+        </div>
+      )}
+
+      {st.phase === 'shell-required' && st.availableVersion && (
+        <div className="upd-card warn">
+          <div className="upd-card-head">
+            <b>发现新版本 v{st.availableVersion}（需更新底层安装包）</b>
+          </div>
+          <p className="muted small">该版本升级了 Electron 底层运行壳，无法通过增量包直接切换，请下载一次完整安装包覆盖安装（本地数据完全保留）。</p>
+          {st.notes && <pre className="upd-notes">{st.notes}</pre>}
+          <div className="row">
+            <button className="btn primary" onClick={() => void run(() => u.openRelease())}>前往下载完整安装包</button>
+            <button className="btn ghost" onClick={() => void run(() => u.skip(st.availableVersion))}>跳过此版本</button>
+          </div>
+        </div>
+      )}
+
+      {st.phase === 'up-to-date' && (
+        <div className="ok-box">当前 v{st.currentVersion} 已是最新版本。</div>
+      )}
+
+      {(st.phase === 'error' || error) && (
+        <div className="error">{error || st.error}</div>
+      )}
+      {note && <div className="ok-box">{note}</div>}
+
+      <section className="upd-prefs">
+        <h4>更新设置</h4>
+        <label className="owner-use">
+          <button type="button" className={`switch ${st.autoDownload ? 'on' : ''}`} onClick={toggleAuto}><i /></button>
+          <span>发现新版本时后台自动静默下载增量包（约 2 MB，不打断当前对话）</span>
+        </label>
+        <div className="field">
+          <label>自定义更新源（可选，留空默认 GitHub Releases）</label>
+          <div className="row">
+            <input
+              value={feedInput}
+              placeholder={st.defaultFeedUrl}
+              maxLength={500}
+              onChange={e => { setFeedInput(e.target.value); setFeedDirty(true); }}
+            />
+            <button type="button" className="btn" disabled={!feedDirty} onClick={() => void saveFeed(feedInput)}>保存</button>
+            {st.feedUrl && <button type="button" className="btn ghost" onClick={() => void saveFeed('')}>恢复默认</button>}
+          </div>
+          <small className="muted">公司内网可指向自建静态目录的 <code>latest.json</code>，团队全员秒速增量更新。</small>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export function SettingsModal({ initialTab = 'appearance', onClose }: { initialTab?: 'appearance' | 'env' | 'update'; onClose: () => void }) {
   const me = useStore(s => s.me)!;
   const themes = useStore(s => s.themes);
   const picked = useStore(s => s.myTheme);
   const def = useStore(s => s.defaultTheme);
   const isOwner = me.role === 'owner';
+  const hasUpdater = !!desktop?.updater;
   const useLocalThemes = !!desktop?.local?.installTheme && !!desktop?.local?.removeTheme;
   const [isLocalServer, setIsLocalServer] = useState(!desktop);
   useEffect(() => {
@@ -168,8 +342,9 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
   }, []);
   const canManageThemes = useLocalThemes || isOwner;
   const canSetHubDefault = isOwner && (!useLocalThemes || isLocalServer);
-  const [tab, setTab] = useState<'appearance' | 'env'>(initialTab === 'env' ? 'env' : 'appearance');
-  useEffect(() => { setTab(initialTab === 'env' ? 'env' : 'appearance'); }, [initialTab]);
+  const resolveTab = (t: 'appearance' | 'env' | 'update') => (t === 'update' && !hasUpdater ? 'appearance' : t);
+  const [tab, setTab] = useState<'appearance' | 'env' | 'update'>(() => resolveTab(initialTab));
+  useEffect(() => { setTab(resolveTab(initialTab)); }, [initialTab, hasUpdater]);
   const { choice } = resolveTheme(themes, picked, def);
   const mode = useStore(s => s.colorMode);
   const system = useSystemScheme();
@@ -240,10 +415,11 @@ export function SettingsModal({ initialTab = 'appearance', onClose }: { initialT
       <nav className="settings-tabs">
         <button className={tab === 'appearance' ? 'on' : ''} onClick={() => setTab('appearance')}><Icon name="palette" />外观</button>
         <button className={tab === 'env' ? 'on' : ''} onClick={() => setTab('env')}><Icon name="terminal" />本机工具</button>
+        {hasUpdater && <button className={tab === 'update' ? 'on' : ''} onClick={() => setTab('update')}><Icon name="download" />检查更新</button>}
         <button onClick={() => actions.openModal('account')}><Icon name="key" />账号与密码</button>
       </nav>
 
-      {tab === 'env' ? <LocalEnvPane isOwner={isOwner} myId={me.id} /> : <>
+      {tab === 'env' ? <LocalEnvPane isOwner={isOwner} myId={me.id} /> : tab === 'update' ? <UpdatePane /> : <>
       <div className="mode-row">
         <h4>颜色模式</h4>
         <div className="seg mode-seg" role="radiogroup" aria-label="颜色模式">

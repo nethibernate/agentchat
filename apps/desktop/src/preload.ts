@@ -12,6 +12,26 @@ contextBridge.exposeInMainWorld('agentchat', {
   getAutoStart: () => ipcRenderer.invoke('autostart', null),
   setAutoStart: (on: boolean) => ipcRenderer.invoke('autostart', on),
   onOpen: (cb: (groupId: string) => void) => { ipcRenderer.on('open-group', (_e, id: string) => cb(id)); },
+  onOpenUpdate: (cb: () => void) => {
+    const fn = () => cb();
+    ipcRenderer.on('open-update', fn);
+    return () => { ipcRenderer.removeListener('open-update', fn); };
+  },
+  updater: {
+    status: () => ipcRenderer.invoke('updater', { op: 'status' }),
+    check: () => ipcRenderer.invoke('updater', { op: 'check' }),
+    download: () => ipcRenderer.invoke('updater', { op: 'download' }),
+    cancel: () => ipcRenderer.invoke('updater', { op: 'cancel' }),
+    install: () => ipcRenderer.invoke('updater', { op: 'install' }),
+    skip: (version?: string) => ipcRenderer.invoke('updater', { op: 'skip', version }),
+    setConfig: (cfg: { feedUrl?: string; autoDownload?: boolean }) => ipcRenderer.invoke('updater', { op: 'setConfig', cfg }),
+    openRelease: () => ipcRenderer.invoke('updater', { op: 'openRelease' }),
+    onChanged: (cb: (status: unknown) => void) => {
+      const fn = (_e: unknown, s: unknown) => cb(s);
+      ipcRenderer.on('updater-changed', fn);
+      return () => { ipcRenderer.removeListener('updater-changed', fn); };
+    },
+  },
   node: {
     status: () => ipcRenderer.invoke('node', { op: 'status' }),
     pair: (code: string, userId?: string) => ipcRenderer.invoke('node', { op: 'pair', code, userId }),

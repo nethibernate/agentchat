@@ -2,7 +2,7 @@
 // script. In a plain browser `desktop` is undefined and the page works as before.
 import type {
   ClaudeSubagentCandidate, ColorMode, EnvStatus, LarkFetchResult,
-  ListenModelState, LocalModelsResult, LocalThemesResult, ThemeChoice, ThemeInfo, ThemeManifest,
+  ListenModelState, LocalModelsResult, LocalThemesResult, ThemeChoice, ThemeInfo, ThemeManifest, UpdateStatus,
 } from '@agentchat/shared';
 
 export interface DesktopNodeStatus {
@@ -34,6 +34,19 @@ export interface DesktopBridge {
   // The dot on the taskbar: things waiting for me.
   setBadge(count: number): void;
   onOpen(cb: (groupId: string) => void): void;
+  onOpenUpdate?(cb: () => void): () => void;
+  // Incremental OTA bundle updater (~2 MB cross-platform payload).
+  updater?: {
+    status(): Promise<UpdateStatus>;
+    check(): Promise<UpdateStatus>;
+    download(): Promise<UpdateStatus>;
+    cancel(): Promise<UpdateStatus>;
+    install(): Promise<void>;
+    skip(version?: string): Promise<UpdateStatus>;
+    setConfig(cfg: { feedUrl?: string; autoDownload?: boolean }): Promise<UpdateStatus>;
+    openRelease(): Promise<void>;
+    onChanged(cb: (status: UpdateStatus) => void): () => void;
+  };
   // Identity of the server this window is currently viewing.
   serverInfo?(): Promise<DesktopServerInfo | null>;
   // Switch back to the in-window server launcher (pick local or another server).

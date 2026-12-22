@@ -198,3 +198,65 @@ if (bridge?.local?.onModelsChanged) {
     if (envOpen || envLoaded) void loadEnv(false, true);
   });
 }
+
+// ---- incremental OTA update bar on launcher ----
+let updState = null;
+
+function renderUpdater(st) {
+  if (!st) return;
+  updState = st;
+  $('upd-ver').textContent = `AgentChat v${st.currentVersion}${st.usingOta ? ' · 增量热更' : ''}`;
+  const checkBtn = $('btn-upd-check');
+  checkBtn.disabled = st.phase === 'checking' || st.phase === 'downloading';
+  checkBtn.textContent = st.phase === 'checking' ? '检查中…' : st.phase === 'downloading' ? `下载中 ${st.progress || 0}%` : '检查更新';
+
+  const banner = $('upd-banner');
+  const text = $('upd-text');
+  const actBtn = $('btn-upd-act');
+  banner.className = 'upd-bar-wrap';
+
+  if (st.phase === 'ready' && st.availableVersion) {
+    banner.hidden = false;
+    banner.classList.add('ready');
+    text.replaceChildren(el('b', { textContent: `v${st.availableVersion} 已就绪` }), '增量更新包已校验通过，点击重新加载即刻生效');
+    actBtn.hidden = false;
+    actBtn.textContent = '重新加载更新';
+    actBtn.onclick = () => { void bridge.updater.install().catch(e => showErr(String(e?.message || e))); };
+  } else if (st.phase === 'downloading' && st.availableVersion) {
+    banner.hidden = false;
+    text.replaceChildren(el('b', { textContent: `正在下载 v${st.availableVersion}` }), `进度 ${st.progress || 0}%…`);
+    actBtn.hidden = true;
+  } else if (st.phase === 'available' && st.availableVersion) {
+    banner.hidden = false;
+    text.replaceChildren(el('b', { textContent: `发现新版本 v${st.availableVersion}` }), '可下载增量更新包');
+    actBtn.hidden = false;
+    actBtn.textContent = '下载更新';
+    actBtn.onclick = () => { void bridge.updater.download(); };
+  } else if (st.phase === 'shell-required' && st.availableVersion) {
+    banner.hidden = false;
+    text.replaceChildren(el('b', { textContent: `发现新版本 v${st.availableVersion}` }), '底层运行壳已升级，需下载完整安装包');
+    actBtn.hidden = false;
+    actBtn.textContent = '前往下载';
+    actBtn.onclick = () => { void bridge.updater.openRelease(); };
+  } else if (st.phase === 'error' && st.error) {
+    banner.hidden = false;
+    text.replaceChildren(el('b', { textContent: '更新失败' }), st.error);
+    actBtn.hidden = true;
+  } else if (st.phase === 'up-to-date') {
+    banner.hidden = false;
+    text.replaceChildren(el('b', { textContent: '已是最新版本' }), `当前 v${st.currentVersion}`);
+    actBtn.hidden = true;
+  } else {
+    banner.hidden = true;
+  }
+}
+
+$('btn-upd-check').addEventListener('click', () => {
+  if (!bridge?.updater?.check) return;
+  void bridge.updater.check().then(renderUpdater).catch(e => showErr(String(e?.message || e)));
+});
+
+if (bridge?.updater) {
+  bridge.updater.status().then(renderUpdater).catch(() => {});
+  bridge.updater.onChanged(renderUpdater);
+}

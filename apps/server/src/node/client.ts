@@ -120,7 +120,22 @@ export class NodeAgent {
   constructor(private opts: NodeOptions) {
     this.defsDir = resolve(opts.defsDir ?? join(opts.dataDir, 'defs'));
     this.records = new NodeRecords(save => this.peer?.notify('worktree.save', { save }));
-    this.host = new LocalHost(this.records, opts.adapters, opts.dataDir, { worktreeRoot: opts.worktreeRoot, mcp: opts.mcp, restrictOutside: true });
+    const userDataDir = process.env.AGENTCHAT_USER_DATA ? resolve(process.env.AGENTCHAT_USER_DATA) : null;
+    const protectedPaths = [
+      join(opts.dataDir, 'node.json'),
+      join(opts.dataDir, 'api-sessions'),
+      join(opts.dataDir, 'updates'),
+      join(opts.dataDir, 'updater.json'),
+      ...(userDataDir ? [
+        join(userDataDir, 'updates'),
+        join(userDataDir, 'updater.json'),
+        join(userDataDir, 'nodes'),
+        join(userDataDir, 'spaces.json'),
+      ] : []),
+    ];
+    this.host = new LocalHost(this.records, opts.adapters, opts.dataDir, {
+      worktreeRoot: opts.worktreeRoot, mcp: opts.mcp, restrictOutside: true, protectedPaths,
+    });
     if (opts.catalog) this.bindCatalog(opts.catalog);
   }
 

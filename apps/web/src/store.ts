@@ -7,7 +7,7 @@ import { desktop } from './desktop.ts';
 
 export type { UserInfo } from '@agentchat/shared';
 
-export type ModalKind = 'folder-new' | 'folder-edit' | 'move-folder' | 'group' | 'team' | 'settings' | 'env' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'computers';
+export type ModalKind = 'folder-new' | 'folder-edit' | 'move-folder' | 'group' | 'team' | 'settings' | 'env' | 'update' | 'account' | 'members' | 'permissions' | 'library' | 'models' | 'budget' | 'computers';
 // The side panel next to the chat: a turn's steps, a member's turns, a merge's changes, or message search.
 export type SideView = ProcessView | DiffView | { kind: 'search' };
 
@@ -539,6 +539,9 @@ if (desktop) {
   desktop.onOpen(id => {
     if (state.groups.some(g => g.id === id)) { pendingOpenGroup = null; void actions.openGroup(id); }
     else pendingOpenGroup = id;
+  });
+  desktop.onOpenUpdate?.(() => {
+    if (state.me) actions.openModal('update');
   });
 }
 

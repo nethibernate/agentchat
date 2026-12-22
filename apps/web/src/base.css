@@ -1566,3 +1566,19 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .dir-chip em { font-style: normal; font-size: 10.5px; color: var(--ac-ink-3); padding-left: 3px; border-left: 1px solid var(--ac-line); }
 .dir-chip.ref { border-style: dashed; }
 .dir-chip.worktree em, .dir-chip.branch em { color: var(--ac-accent-ink); }
+.rail-settings { position: relative; }
+.upd-pane { display: flex; flex-direction: column; gap: 14px; }
+.upd-ver { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid var(--ac-line); border-radius: var(--ac-radius); background: var(--ac-sunk); }
+.upd-ver b { font-size: 15px; }
+.upd-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.upd-card { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--ac-line); border-radius: var(--ac-radius); background: var(--ac-sunk); }
+.upd-card.ok { border-color: var(--ac-ok); background: var(--ac-ok-soft); }
+.upd-card.warn { border-color: var(--ac-attn); background: var(--ac-attn-soft); }
+.upd-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.upd-card-head small { color: var(--ac-ink-2); }
+.upd-notes { margin: 0; padding: 8px 10px; border-radius: var(--ac-radius-sm); background: var(--ac-raised); border: 1px solid var(--ac-line); font: inherit; font-size: 12.5px; white-space: pre-wrap; max-height: 150px; overflow: auto; }
+.upd-bar { height: 7px; border-radius: 999px; background: var(--ac-line); overflow: hidden; }
+.upd-bar i { display: block; height: 100%; background: var(--ac-accent); transition: width .15s; }
+.upd-prefs { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--ac-line); }
+.upd-prefs h4 { margin: 0; font-size: 13px; color: var(--ac-ink-2); }
+.upd-prefs .field { margin-bottom: 0; }

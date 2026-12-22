@@ -9,6 +9,7 @@ export const resourceEnv = (): Record<string, string> => ({
   AGENTCHAT_WEB_DIST: paths.web,
   AGENTCHAT_THEMES_DIR: paths.themes,
   AGENTCHAT_BUILTIN_DIR: paths.builtin,
+  AGENTCHAT_USER_DATA: paths.data(),
 });
 
 export interface LocalServer {

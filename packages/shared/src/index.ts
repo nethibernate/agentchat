@@ -768,6 +768,39 @@ export interface LarkFetchResult {
   body: string;
 }
 
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'shell-required'
+  | 'error';
+
+export interface UpdateStatus {
+  supported: boolean;
+  currentVersion: string;
+  bundledVersion: string;
+  shellVersion: number;
+  usingOta: boolean;
+  portable: boolean;
+  phase: UpdatePhase;
+  availableVersion?: string;
+  notes?: string;
+  releaseDate?: string;
+  releasePage?: string;
+  progress?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  error?: string;
+  rolledBackFrom?: string;
+  checkedAt?: number;
+  feedUrl: string;
+  defaultFeedUrl: string;
+  autoDownload: boolean;
+}
+
 export interface ClaudeSubagentCandidate {
   source: string;
   id: string;

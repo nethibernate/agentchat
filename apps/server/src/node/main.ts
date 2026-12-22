@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { PermissionTier } from '@agentchat/shared';
 import { ModelCatalog } from '../agents/catalog.ts';
 import { createLocalOps } from '../agents/local-ops.ts';
@@ -57,12 +57,31 @@ async function pair(hubArg: string | undefined, code: string | undefined) {
   console.log(`已配对为「${body.node!.name}」。${old?.allowedDirs.length ? '' : '接着用 npm run node -- allow <目录> 允许 AI 使用你的代码目录，'}然后运行 npm run node 连上 Hub。`);
 }
 
+function overlapsPath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    let r = resolve(p);
+    try { r = realpathSync(r); } catch { /* fall back to resolve */ }
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  const x = norm(a);
+  const y = norm(b);
+  const xp = x.endsWith(sep) ? x : x + sep;
+  const yp = y.endsWith(sep) ? y : y + sep;
+  return x === y || x.startsWith(yp) || y.startsWith(xp);
+}
+
 function allow(dir: string | undefined, on: boolean) {
   const c = need();
   if (!dir) fail(`用法：npm run node -- ${on ? 'allow' : 'disallow'} <绝对路径>`);
   if (!isAbsolute(dir!)) fail(`不是绝对路径：${dir}`);
   const abs = resolve(dir!);
   if (on && !(existsSync(abs) && statSync(abs).isDirectory())) fail(`目录不存在：${abs}`);
+  if (on) {
+    const guarded = [home, nodeHomeDir(), ...(process.env.AGENTCHAT_USER_DATA ? [resolve(process.env.AGENTCHAT_USER_DATA)] : [])];
+    if (guarded.some(g => overlapsPath(abs, g))) {
+      fail(`不能放行与 AgentChat 数据目录重叠的路径：${abs}（请选择具体的项目代码目录）`);
+    }
+  }
   const same = (x: string) => (process.platform === 'win32' ? x.toLowerCase() === abs.toLowerCase() : x === abs);
   c.allowedDirs = on ? [...c.allowedDirs.filter(x => !same(x)), abs] : c.allowedDirs.filter(x => !same(x));
   save(c);

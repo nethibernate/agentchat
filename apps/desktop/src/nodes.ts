@@ -1,7 +1,7 @@
 import { utilityProcess, type UtilityProcess } from 'electron';
-import { existsSync, rmSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { readJson, writeJson } from './config.ts';
 import { paths } from './paths.ts';
 import { resourceEnv } from './server.ts';
@@ -231,16 +231,31 @@ export const nodes = {
   },
 
   // Only from the system folder picker (the person chose it) or the tray.
-  allow(origin: string, dir: string) {
+  // Refuse authorizing AgentChat's own userData folder (or any parent/child
+  // overlapping it) so remote AIs can never tamper with OTA bundles or tokens.
+  allow(origin: string, dir: string): boolean {
     const f = read(origin);
-    if (!f) return;
+    if (!f) return false;
     const abs = resolve(dir);
-    if (!(existsSync(abs) && statSync(abs).isDirectory())) return;
+    if (!(existsSync(abs) && statSync(abs).isDirectory())) return false;
+    const norm = (p: string) => {
+      let r = resolve(p);
+      try { r = realpathSync(r); } catch { /* fall back to resolve */ }
+      return process.platform === 'win32' ? r.toLowerCase() : r;
+    };
+    const cand = norm(abs);
+    const userData = norm(paths.data());
+    const candPref = cand.endsWith(sep) ? cand : cand + sep;
+    const dataPref = userData.endsWith(sep) ? userData : userData + sep;
+    if (cand === userData || cand.startsWith(dataPref) || userData.startsWith(candPref)) {
+      return false;
+    }
     const same = (x: string) => (process.platform === 'win32' ? x.toLowerCase() === abs.toLowerCase() : x === abs);
-    if (f.allowedDirs.some(same)) return;
+    if (f.allowedDirs.some(same)) return true;
     f.allowedDirs.push(abs);
     writeJson(file(origin), f);   // the node reads the list again each turn
     changed();
+    return true;
   },
 
   disallow(origin: string, dir: string) {

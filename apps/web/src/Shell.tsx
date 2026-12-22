@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from 'react';
-import { MAX_AGENT_ROUNDS, PERMISSION_TIERS } from '@agentchat/shared';
+import { MAX_AGENT_ROUNDS, PERMISSION_TIERS, type UpdateStatus } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
 import { Chat } from './Chat.tsx';
@@ -40,6 +40,8 @@ export function Shell() {
   const allUnread = groups.some(g => g.unread > 0 || g.state === 'need-user');
   const close = actions.closeModal;
   const [listW, setListW] = useListWidth();
+  const update = useDesktopUpdate();
+  const hasUpdate = update?.phase === 'ready' || update?.phase === 'available' || update?.phase === 'shell-required';
 
   const askNotify = () => {
     if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -68,7 +70,9 @@ export function Shell() {
           <button className="rail-btn" title="我的电脑：配对本机节点、管理放行目录与默认安全防护" onClick={() => actions.openModal('computers')}><Icon name="monitor" /><span>我的电脑</span></button>
           <button className="rail-btn" title="模型标签：当前电脑的可用模型、标签、群主可用范围与旁听判断模型" onClick={() => actions.openModal('models')}><Icon name="tag" /><span>模型</span></button>
           {isOwner && <button className="rail-btn" title="团队：邀请同事、管理账号、局域网共享" onClick={() => actions.openModal('team')}><Icon name="users" /><span>团队</span></button>}
-          <button className="rail-btn" title="设置：外观主题、本机工具、账号" onClick={() => actions.openModal('settings')}><Icon name="sliders" /><span>设置</span></button>
+          <button className="rail-btn rail-settings" title={hasUpdate && update?.availableVersion ? `设置（发现新版本 v${update.availableVersion}）` : '设置：外观主题、本机工具、检查更新、账号'} onClick={() => actions.openModal(hasUpdate ? 'update' : 'settings')}>
+            <Icon name="sliders" />{hasUpdate && <i className="srv-dot on" />}<span>设置</span>
+          </button>
           {desktop?.openConnect && <ServerButton />}
           <MeButton />
         </div>
@@ -116,6 +120,7 @@ export function Shell() {
       {modal === 'account' && <AccountModal onClose={close} />}
       {modal === 'settings' && <SettingsModal onClose={close} />}
       {modal === 'env' && <SettingsModal initialTab="env" onClose={close} />}
+      {modal === 'update' && <SettingsModal initialTab="update" onClose={close} />}
       {modal === 'members' && activeGroup && <MembersModal groupId={activeGroup} onClose={close} onLibrary={() => actions.openModal('library')} />}
       {modal === 'library' && <LibraryModal groupId={activeGroup ?? undefined} onClose={close} />}
       {modal === 'computers' && <ComputersModal onClose={close} />}
@@ -175,6 +180,35 @@ function ListResizer({ width, onChange }: { width: number | null; onChange: (w: 
       aria-valuemin={LIST_MIN} aria-valuemax={LIST_MAX} aria-valuenow={Math.round(current())} tabIndex={0}
       title="拖动调整宽度，双击恢复默认" onPointerDown={onPointerDown} onDoubleClick={() => onChange(null)} onKeyDown={onKeyDown} />
   );
+}
+
+function useDesktopUpdate() {
+  const [st, setSt] = useState<UpdateStatus | null>(null);
+  const toasted = useRef('');
+  useEffect(() => {
+    const u = desktop?.updater;
+    if (!u) return;
+    let live = true;
+    const handle = (s: UpdateStatus) => {
+      if (!live) return;
+      setSt(s);
+      if ((s.phase === 'ready' || s.phase === 'shell-required') && s.availableVersion && toasted.current !== `${s.phase}:${s.availableVersion}`) {
+        toasted.current = `${s.phase}:${s.availableVersion}`;
+        actions.toast({
+          kind: s.phase === 'ready' ? 'ok' : 'info',
+          modal: 'update',
+          title: s.phase === 'ready' ? `新版本 v${s.availableVersion} 已就绪` : `发现新版本 v${s.availableVersion}`,
+          body: s.phase === 'ready'
+            ? '增量包已下载并校验完成，点此随时一键重新加载生效。'
+            : '该版本升级了底层运行壳，点此查看并下载完整安装包。',
+        });
+      }
+    };
+    u.status().then(handle).catch(() => {});
+    const unsub = u.onChanged(handle);
+    return () => { live = false; unsub(); };
+  }, []);
+  return st;
 }
 
 function useDesktopServer() {
@@ -241,6 +275,7 @@ function MeButton() {
           </div>
           <button onClick={() => { setOpen(false); actions.openModal('settings'); }}><Icon name="palette" />外观与主题</button>
           <button onClick={() => { setOpen(false); actions.openModal('env'); }}><Icon name="terminal" />本机工具检测</button>
+          {desktop?.updater && <button onClick={() => { setOpen(false); actions.openModal('update'); }}><Icon name="download" />检查更新{desktop.version ? `（v${desktop.version}）` : ''}</button>}
           <button onClick={() => { setOpen(false); actions.openModal('account'); }}><Icon name="key" />账号与密码</button>
           {desktop?.openConnect && <button title={`现在连着 ${info?.origin ?? location.origin}`} onClick={() => { setOpen(false); desktop!.openConnect!(); }}><Icon name="monitor" />切换服务器…</button>}
           <button onClick={async () => { await api('POST', '/api/logout'); location.reload(); }}><Icon name="logout" />退出登录</button>

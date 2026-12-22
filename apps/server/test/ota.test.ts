@@ -142,12 +142,18 @@ test('validateDownloadUrl & parseFeedManifest enforce strict protocol, host, and
     'objects.githubusercontent.com',
   );
   assert.throws(() => validateDownloadUrl('https://evil.example/bundle.zip', { isBundle: true }), /不受信任/);
+  assert.throws(() => validateDownloadUrl('https://evil.example/latest.json', { isBundle: false }), /不受信任/);
   assert.throws(() => validateDownloadUrl('https://127.0.0.1:8787/bundle.zip', { isBundle: true }), /回环/);
+  assert.throws(() => validateDownloadUrl('https://[::ffff:127.0.0.1]:8443/secret', { customFeedUrl: 'https://ota.company.com/latest.json' }), /回环/);
+  assert.throws(() => validateDownloadUrl('https://sub.localhost:8443/secret', { customFeedUrl: 'https://ota.company.com/latest.json' }), /回环/);
+  assert.throws(() => validateDownloadUrl('https://localhost.:8443/secret', { customFeedUrl: 'https://ota.company.com/latest.json' }), /回环/);
+  assert.throws(() => validateDownloadUrl('https://[::]:8443/secret', { customFeedUrl: 'https://ota.company.com/latest.json' }), /回环/);
   assert.throws(() => validateDownloadUrl('http://github.com/a.zip', { isBundle: true }), /http/);
   assert.throws(() => validateDownloadUrl('file:///C:/Windows/win.ini'), /http\(s\)/);
 
-  // Explicit custom LAN HTTP feed allows HTTP ONLY on that exact origin, and rejects HTTP redirects elsewhere.
+  // Explicit custom LAN HTTP feed allows HTTP ONLY on that exact origin, supports relative bundle resolution, and rejects HTTP redirects elsewhere.
   const lanFeed = 'http://192.168.1.10:8080/ota/latest.json';
+  assert.equal(validateDownloadUrl(new URL('./agentchat-bundle-0.3.1.zip', lanFeed).href, { customFeedUrl: lanFeed, isBundle: true }).href, 'http://192.168.1.10:8080/ota/agentchat-bundle-0.3.1.zip');
   assert.equal(validateDownloadUrl('http://192.168.1.10:8080/ota/agentchat-bundle-0.3.1.zip', { customFeedUrl: lanFeed, isBundle: true }).hostname, '192.168.1.10');
   assert.throws(() => validateDownloadUrl('http://127.0.0.1:8787/api/setup', { customFeedUrl: lanFeed, isBundle: true }), /仅自定义更新源本身/);
 

@@ -50,9 +50,13 @@ function saveConfig(patch: Partial<UpdaterConfig>) {
   writeJson(configFile(), next);
 }
 
-// Fetch bytes with strict per-hop URL validation, manual redirect following
-// (max 5 hops, zero cookies sent), timeout, cancellation, and size capping.
-async function safeFetchBytes(
+// Fetch bytes using Electron's `net.request` (inherits system proxy, sends zero
+// cookies, bypasses our custom protocol handler) with synchronous per-hop
+// redirect validation (`redirect: 'manual'` + `req.followRedirect()`).
+// Note: Electron's `net.fetch(..., { redirect: 'manual' })` cancels redirects
+// unconditionally without exposing the 302 Location header, so `net.request` is
+// required for GitHub Releases multi-hop downloads.
+function safeFetchBytes(
   initialUrl: string,
   opts: {
     customFeedUrl?: string;
@@ -63,79 +67,109 @@ async function safeFetchBytes(
     onProgress?: (loaded: number, total?: number) => void;
   },
 ): Promise<Uint8Array> {
-  let currentUrl = validateDownloadUrl(initialUrl, { customFeedUrl: opts.customFeedUrl, isBundle: opts.isBundle }).href;
-  const timeoutCtrl = new AbortController();
-  const timer = setTimeout(() => timeoutCtrl.abort(new Error('下载超时，请检查网络或配置镜像地址')), opts.timeoutMs);
-  const onAbort = () => timeoutCtrl.abort(opts.signal?.reason ?? new Error('已取消'));
-  opts.signal?.addEventListener('abort', onAbort, { once: true });
+  const startUrl = validateDownloadUrl(initialUrl, { customFeedUrl: opts.customFeedUrl, isBundle: opts.isBundle }).href;
+  return new Promise<Uint8Array>((resolve, reject) => {
+    let settled = false;
+    let hops = 0;
+    let currentUrl = startUrl;
 
-  try {
-    let res: Response | null = null;
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      const r = await net.fetch(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        cache: 'no-store',
-        credentials: 'omit',
-        bypassCustomProtocolHandlers: true,
-        signal: timeoutCtrl.signal,
+    const req = net.request({
+      url: startUrl,
+      method: 'GET',
+      redirect: 'manual',
+      credentials: 'omit',
+      bypassCustomProtocolHandlers: true,
+      cache: 'no-store',
+      ...(!opts.isBundle ? { headers: { 'cache-control': 'no-cache' } } : {}),
+    });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+    const done = (v: Uint8Array) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(v);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { req.abort(); } catch { /* ignore */ }
+      reject(err);
+    };
+
+    const timer = setTimeout(() => fail(new Error('下载超时，请检查网络或配置镜像地址')), opts.timeoutMs);
+    const onAbort = () => fail(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error('已取消'));
+    if (opts.signal?.aborted) { onAbort(); return; }
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    req.on('redirect', (_statusCode, _method, redirectUrl) => {
+      if (settled) return;
+      if (++hops > MAX_REDIRECTS) { fail(new Error('重定向次数过多')); return; }
+      try {
+        const nextHref = new URL(redirectUrl, currentUrl).href;
+        currentUrl = validateDownloadUrl(nextHref, { customFeedUrl: opts.customFeedUrl, isBundle: opts.isBundle }).href;
+        req.followRedirect();
+      } catch (e) {
+        fail(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+
+    req.on('response', res => {
+      if (settled) return;
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        fail(new Error(`服务器返回 HTTP ${res.statusCode}`));
+        return;
+      }
+      const rawLen = res.headers['content-length'];
+      const lenNum = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen ?? 0);
+      const encoded = !!res.headers['content-encoding'];
+      const total = !encoded && Number.isFinite(lenNum) && lenNum > 0 ? lenNum : undefined;
+      if (total && total > opts.maxBytes) {
+        fail(new Error(`文件体积超过上限（${Math.round(opts.maxBytes / 1024 / 1024)} MB）`));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let loaded = 0;
+      let lastEmit = 0;
+      // Register `end` / `aborted` / `error` before `data` per Electron IncomingMessage contract.
+      res.on('end', () => {
+        if (settled) return;
+        if (total && loaded < total) {
+          fail(new Error('下载内容不完整，连接提前断开'));
+          return;
+        }
+        const buf = Buffer.concat(chunks, loaded);
+        opts.onProgress?.(loaded, total ?? loaded);
+        done(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
       });
-      if (r.status >= 300 && r.status < 400) {
-        const loc = r.headers.get('location');
-        if (!loc) throw new Error(`服务器返回了无效重定向（HTTP ${r.status}）`);
-        if (hop === MAX_REDIRECTS) throw new Error('重定向次数过多');
-        const nextUrl = new URL(loc, currentUrl).href;
-        currentUrl = validateDownloadUrl(nextUrl, { customFeedUrl: opts.customFeedUrl, isBundle: opts.isBundle }).href;
-        continue;
-      }
-      res = r;
-      break;
-    }
-    if (!res) throw new Error('未收到服务器响应');
-    if (!res.ok) throw new Error(`服务器返回 HTTP ${res.status}`);
+      res.on('aborted', () => fail(new Error('下载连接意外中断')));
+      res.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
+      (res as unknown as NodeJS.EventEmitter).on('close', () => { if (!settled) fail(new Error('下载连接意外关闭')); });
+      res.on('data', (chunk: Buffer) => {
+        if (settled || !chunk.length) return;
+        loaded += chunk.length;
+        if (loaded > opts.maxBytes) {
+          fail(new Error(`文件体积超过上限（${Math.round(opts.maxBytes / 1024 / 1024)} MB）`));
+          return;
+        }
+        chunks.push(chunk);
+        const now = Date.now();
+        if (opts.onProgress && (now - lastEmit >= 120 || (total && loaded >= total))) {
+          lastEmit = now;
+          opts.onProgress(loaded, total);
+        }
+      });
+    });
 
-    const lenHeader = Number(res.headers.get('content-length') ?? 0);
-    const total = Number.isFinite(lenHeader) && lenHeader > 0 ? lenHeader : undefined;
-    if (total && total > opts.maxBytes) {
-      throw new Error(`文件体积超过上限（${Math.round(opts.maxBytes / 1024 / 1024)} MB）`);
-    }
-
-    if (!res.body) {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.length > opts.maxBytes) throw new Error('文件体积超过上限');
-      opts.onProgress?.(buf.length, buf.length);
-      return buf;
-    }
-
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loaded = 0;
-    let lastEmit = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.length) continue;
-      loaded += value.length;
-      if (loaded > opts.maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`文件体积超过上限（${Math.round(opts.maxBytes / 1024 / 1024)} MB）`);
-      }
-      chunks.push(value);
-      const now = Date.now();
-      if (opts.onProgress && (now - lastEmit >= 120 || (total && loaded >= total))) {
-        lastEmit = now;
-        opts.onProgress(loaded, total);
-      }
-    }
-    const out = new Uint8Array(loaded);
-    let off = 0;
-    for (const c of chunks) { out.set(c, off); off += c.length; }
-    opts.onProgress?.(loaded, total ?? loaded);
-    return out;
-  } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener('abort', onAbort);
-  }
+    req.on('abort', () => fail(new Error('请求已中止')));
+    req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))));
+    req.end();
+  });
 }
 
 export class DesktopUpdater {
@@ -405,7 +439,9 @@ export class DesktopUpdater {
     });
 
     try {
-      const bytes = await safeFetchBytes(feed.bundle.url, {
+      // Allow self-hosted mirrors to specify relative bundle paths (e.g. "./agentchat-bundle-0.3.1.zip").
+      const bundleUrl = new URL(feed.bundle.url, cfg.feedUrl || DEFAULT_FEED_URL).href;
+      const bytes = await safeFetchBytes(bundleUrl, {
         customFeedUrl: cfg.feedUrl || undefined,
         isBundle: true,
         maxBytes: MAX_BUNDLE_ZIP_BYTES,

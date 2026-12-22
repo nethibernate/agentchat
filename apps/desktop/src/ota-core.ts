@@ -480,21 +480,27 @@ export function parseFeedManifest(raw: unknown): OtaFeedManifest {
   return { version, minShellVersion, ...(notes ? { notes } : {}), ...(releaseDate ? { releaseDate } : {}), ...(releasePage ? { releasePage } : {}), ...(bundle ? { bundle } : {}) };
 }
 
-const DEFAULT_ALLOWED_BUNDLE_HOSTS = new Set([
-  'github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-  'raw.githubusercontent.com',
-]);
+const normalizeHost = (hostname: string) => hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+
+const isGithubAssetHost = (host: string) => {
+  const h = normalizeHost(host);
+  return h === 'github.com' || h.endsWith('.githubusercontent.com');
+};
 
 export function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return h === 'localhost' || h === '::1' || h === '0.0.0.0' || /^127\./.test(h);
+  const h = normalizeHost(hostname);
+  return h === 'localhost'
+    || h.endsWith('.localhost')
+    || h === '::1'
+    || h === '::'
+    || h === '0.0.0.0'
+    || /^127\./.test(h)
+    || /^::ffff:(?:7f[0-9a-f]{2}:|127\.)/i.test(h);
 }
 
 // Validate a feed or bundle download URL:
 //   - Always requires http(s)://
-//   - Default GitHub feed allows ONLY https:// on GitHub hosts (no loopback / arbitrary host)
+//   - Default GitHub feed allows ONLY https:// on GitHub hosts (both feed & bundle, no loopback)
 //   - Custom feed allows https:// (or http:// ONLY on the custom feed's own origin),
 //     and blocks loopback targets unless the custom feed itself is explicitly on loopback.
 export function validateDownloadUrl(rawUrl: string, opts: { customFeedUrl?: string; isBundle?: boolean } = {}): URL {
@@ -518,8 +524,8 @@ export function validateDownloadUrl(rawUrl: string, opts: { customFeedUrl?: stri
   if (isLoopbackHost(u.hostname) && !customIsLoopback) {
     throw new Error('拒绝访问本机回环地址');
   }
-  if (!customOrigin && opts.isBundle && !DEFAULT_ALLOWED_BUNDLE_HOSTS.has(u.hostname.toLowerCase())) {
-    throw new Error(`不受信任的更新包下载地址：${u.hostname}`);
+  if (!customOrigin && !isGithubAssetHost(u.hostname)) {
+    throw new Error(`不受信任的更新下载地址：${u.hostname}`);
   }
   return u;
 }

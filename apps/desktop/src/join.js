@@ -213,6 +213,7 @@ function renderUpdater(st) {
   const banner = $('upd-banner');
   const text = $('upd-text');
   const actBtn = $('btn-upd-act');
+  actBtn.disabled = false;
   banner.className = 'upd-bar-wrap';
 
   if (st.phase === 'ready' && st.availableVersion) {
@@ -220,8 +221,17 @@ function renderUpdater(st) {
     banner.classList.add('ready');
     text.replaceChildren(el('b', { textContent: `v${st.availableVersion} 已就绪` }), '增量更新包已校验通过，点击重新加载即刻生效');
     actBtn.hidden = false;
+    actBtn.disabled = false;
     actBtn.textContent = '重新加载更新';
-    actBtn.onclick = () => { void bridge.updater.install().catch(e => showErr(String(e?.message || e))); };
+    actBtn.onclick = () => {
+      actBtn.disabled = true;
+      actBtn.textContent = '正在重启…';
+      void bridge.updater.install().catch(e => {
+        actBtn.disabled = false;
+        actBtn.textContent = '重新加载更新';
+        showErr(String(e?.message || e));
+      });
+    };
   } else if (st.phase === 'downloading' && st.availableVersion) {
     banner.hidden = false;
     text.replaceChildren(el('b', { textContent: `正在下载 v${st.availableVersion}` }), `进度 ${st.progress || 0}%…`);

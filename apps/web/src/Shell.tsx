@@ -225,58 +225,61 @@ export function Shell() {
       )}
 
       <aside className="sidebar">
-        <header className="side-head">
-          {isTree ? (
-            <>
-              <div className="ws-switch">
-                <span className="ws-mark"><Icon name="chat" /></span>
-                <span className="ws-text"><b>全部群聊</b><small>{groups.length ? `${groups.length} 个群聊` : '随时建群，按 AI 绑定目录'}</small></span>
+        {isTree ? (
+          <>
+            <header className="side-head side-head-tree">
+              <div className="tree-filter">
+                <Icon name="search" />
+                <input value={treeQuery} placeholder="搜索分组或群聊…" aria-label="搜索分组或群聊"
+                  onChange={e => setTreeQuery(e.target.value)} />
+                {treeQuery && (
+                  <button type="button" className="tree-filter-x" aria-label="清空筛选" onClick={() => setTreeQuery('')}><Icon name="x" /></button>
+                )}
               </div>
+              <NotificationBell />
+            </header>
+            <div className="side-actions">
+              <button className="new-group" onClick={() => openNewGroup(null)}><Icon name="plus" />新建群聊</button>
               <button type="button" className="side-add-folder" title="新建分组" onClick={() => actions.openModal('folder-new')}>
                 <Icon name="plus" /><span>分组</span>
               </button>
-            </>
-          ) : isAll ? (
-            <div className="ws-switch">
-              <span className="ws-mark"><Icon name="chat" /></span>
-              <span className="ws-text"><b>全部群聊</b><small>{groups.length ? `${groups.length} 个群聊` : '随时建群，按 AI 绑定目录'}</small></span>
             </div>
-          ) : (
-            <button className="ws-switch" title="点击编辑或删除分组"
-              onClick={() => openFolderEdit(folder)}>
-              <span className={`ws-mark ws-folder-mark fc-${folderColors.get(folder.id) ?? 'blue'}`}>
-                {folder.icon || folderCodes.get(folder.id) || folder.name.slice(0, 1)}
-              </span>
-              <span className="ws-text"><b>{folder.name}</b><small>{shownGroups.length} 个群聊</small></span>
-              <Icon name="sliders" />
-            </button>
-          )}
-          <NotificationBell />
-        </header>
+          </>
+        ) : (
+          <>
+            <header className="side-head">
+              {isAll ? (
+                <div className="ws-switch">
+                  <span className="ws-mark"><Icon name="chat" /></span>
+                  <span className="ws-text"><b>全部群聊</b><small>{groups.length ? `${groups.length} 个群聊` : '暂无群聊'}</small></span>
+                </div>
+              ) : (
+                <button className="ws-switch" title="点击编辑或删除分组"
+                  onClick={() => openFolderEdit(folder)}>
+                  <span className={`ws-mark ws-folder-mark fc-${folderColors.get(folder.id) ?? 'blue'}`}>
+                    {folder.icon || folderCodes.get(folder.id) || folder.name.slice(0, 1)}
+                  </span>
+                  <span className="ws-text"><b>{folder.name}</b><small>{shownGroups.length} 个群聊</small></span>
+                  <Icon name="sliders" />
+                </button>
+              )}
+              <NotificationBell />
+            </header>
 
-        {!isTree && folders.length > 0 && (
-          <div className="mobile-folder-bar">
-            <select aria-label="切换分组" value={folder?.id ?? ALL_FOLDERS}
-              onChange={e => actions.selectFolder(e.target.value)}>
-              <option value={ALL_FOLDERS}>全部群聊（{groups.length}）</option>
-              {folders.map(f => <option key={f.id} value={f.id}>{f.icon ? `${f.icon} ` : ''}{f.name}</option>)}
-            </select>
-            <button type="button" className="icon-btn" title="新建分组" onClick={() => actions.openModal('folder-new')}><Icon name="plus" /></button>
-          </div>
-        )}
-
-        {isTree && (folders.length > 0 || groups.length >= 4) && (
-          <div className="tree-filter">
-            <Icon name="search" />
-            <input value={treeQuery} placeholder="筛选分组或群聊…" aria-label="筛选分组或群聊"
-              onChange={e => setTreeQuery(e.target.value)} />
-            {treeQuery && (
-              <button type="button" className="tree-filter-x" aria-label="清空筛选" onClick={() => setTreeQuery('')}><Icon name="x" /></button>
+            {folders.length > 0 && (
+              <div className="mobile-folder-bar">
+                <select aria-label="切换分组" value={folder?.id ?? ALL_FOLDERS}
+                  onChange={e => actions.selectFolder(e.target.value)}>
+                  <option value={ALL_FOLDERS}>全部群聊（{groups.length}）</option>
+                  {folders.map(f => <option key={f.id} value={f.id}>{f.icon ? `${f.icon} ` : ''}{f.name}</option>)}
+                </select>
+                <button type="button" className="icon-btn" title="新建分组" onClick={() => actions.openModal('folder-new')}><Icon name="plus" /></button>
+              </div>
             )}
-          </div>
-        )}
 
-        <button className="new-group" onClick={() => openNewGroup(isTree ? null : (folder?.id ?? null))}><Icon name="plus" />新建群聊</button>
+            <button className="new-group" onClick={() => openNewGroup(folder?.id ?? null)}><Icon name="plus" />新建群聊</button>
+          </>
+        )}
 
         {isTree && folders.length > 0 ? (
           <FolderTreeGroupList

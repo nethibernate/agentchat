@@ -16,6 +16,7 @@ jobs:
   ota:
     name: OTA bundle (~2 MB)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,22 +49,10 @@ jobs:
             apps/desktop/dist/latest.json
           if-no-files-found: error
 
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            script: dist
-            files: |
-              apps/desktop/dist/*-setup.exe
-              apps/desktop/dist/*-portable.zip
-          - os: macos-latest
-            script: dist:mac
-            files: |
-              apps/desktop/dist/*.dmg
-              apps/desktop/dist/*-portable.zip
-    runs-on: ${{ matrix.os }}
+  build-win:
+    name: Build Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -76,39 +65,132 @@ jobs:
 
       - name: Build
         working-directory: apps/desktop
-        run: npm run ${{ matrix.script }}
+        run: npm run dist
         env:
-          # No signing certificate here: Windows builds are unsigned, macOS ones
-          # are ad-hoc signed (see "identity" in apps/desktop/package.json).
+          # No signing certificate here: Windows builds are unsigned.
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentChat-${{ runner.os }}
-          path: ${{ matrix.files }}
+          name: AgentChat-Windows
+          path: |
+            apps/desktop/dist/*-setup.exe
+            apps/desktop/dist/*-portable.zip
           if-no-files-found: error
 
+  # Primary macOS build on macos-latest. Runs independently of the core
+  # (OTA + Windows) release so macOS runner queue spikes never block releases.
+  build-mac:
+    name: Build macOS (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run dist:mac
+        env:
+          # Ad-hoc signed on macOS (see "identity": "-" in apps/desktop/package.json).
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-macOS
+          path: |
+            apps/desktop/dist/*.dmg
+            apps/desktop/dist/*-portable.zip
+          if-no-files-found: error
+
+  # Automatic fallback to the separate macos-15 pool if macos-latest fails
+  # runner acquisition (cancelled after 15 min) or hits a transient build error.
+  build-mac-fallback:
+    name: Build macOS (fallback macos-15)
+    needs: build-mac
+    if: ${{ !cancelled() && (needs.build-mac.result == 'failure' || needs.build-mac.result == 'cancelled') }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-macOS-fallback
+          path: |
+            apps/desktop/dist/*.dmg
+            apps/desktop/dist/*-portable.zip
+          if-no-files-found: error
+
+  # Publish OTA (~2 MB cross-platform hot-update) + Windows installers right away
+  # without waiting on macOS runners.
   release:
-    name: Publish GitHub Release
-    needs: [ota, build]
+    name: Publish GitHub Release (OTA + Windows)
+    needs: [ota, build-win]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: AgentChat-OTA
           path: release-assets
-          merge-multiple: true
 
-      - name: Attach installers & OTA bundle zip
+      - uses: actions/download-artifact@v4
+        with:
+          name: AgentChat-Windows
+          path: release-assets
+
+      - name: Attach Windows installers & OTA bundle zip
         uses: softprops/action-gh-release@v2
         with:
           files: |
             release-assets/*-setup.exe
-            release-assets/*.dmg
             release-assets/*-portable.zip
             release-assets/agentchat-bundle-*.zip
 
-      - name: Publish latest.json after all release assets are live
+      - name: Publish latest.json after core release assets are live
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/latest.json
+
+  # Attach macOS full installers (.dmg + portable zip) to the same Release as soon
+  # as either macos-latest or the macos-15 fallback finishes.
+  release-mac:
+    name: Attach macOS to GitHub Release
+    needs: [release, build-mac, build-mac-fallback]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && (needs.build-mac.result == 'success' || needs.build-mac-fallback.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: AgentChat-macOS*
+          path: mac-assets
+          merge-multiple: true
+
+      - name: Attach macOS installers & portable zips
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            mac-assets/*.dmg
+            mac-assets/*-portable.zip

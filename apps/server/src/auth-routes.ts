@@ -28,10 +28,11 @@ export interface AuthRouteCtx {
   setSession: (reply: FastifyReply, user: User) => void;
   requireUser: (req: FastifyRequest) => User;
   requireOwner: (req: FastifyRequest) => User;
+  onUserProfileChanged?: (userId: string) => void;
 }
 
 export function registerAuthRoutes(app: FastifyInstance, ctx: AuthRouteCtx) {
-  const { auth, hub, share, throttle, cookieName, serverId, localIp, checkThrottle, setSession, requireUser, requireOwner } = ctx;
+  const { auth, hub, share, throttle, cookieName, serverId, localIp, checkThrottle, setSession, requireUser, requireOwner, onUserProfileChanged } = ctx;
   const regOkThrottle = new Throttle(REG_OK_THROTTLE);
 
   // ---- auth ----
@@ -159,6 +160,16 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AuthRouteCtx) {
     return { user: { ...user, theme: auth.getTheme(user.id), colorMode: auth.getColorMode(user.id) } };
   });
 
+  // Update the signed-in user's account-level default role/specialty description.
+  app.patch('/api/me/profile', async req => {
+    const user = requireUser(req);
+    const body = z.object({ description: z.string().trim().max(200) }).parse(req.body);
+    const description = auth.setDescription(user.id, body.description);
+    hub.broadcast({ type: 'users.changed' });
+    onUserProfileChanged?.(user.id);
+    return { user: { ...user, description, theme: auth.getTheme(user.id), colorMode: auth.getColorMode(user.id) } };
+  });
+
   app.post('/api/me/password', async req => {
     const user = requireUser(req);
     const body = z.object({ oldPassword: z.string(), newPassword: password }).parse(req.body);
@@ -231,12 +242,23 @@ export function registerAuthRoutes(app: FastifyInstance, ctx: AuthRouteCtx) {
   app.patch('/api/users/:id', async req => {
     const owner = requireOwner(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
-    const { disabled } = z.object({ disabled: z.boolean() }).parse(req.body);
+    const body = z.object({
+      disabled: z.boolean().optional(),
+      description: z.string().trim().max(200).optional(),
+    }).refine(b => b.disabled !== undefined || b.description !== undefined, '至少修改一项').parse(req.body);
     const target = auth.getUser(id);
     if (!target) throw new HttpError(404, '用户不存在');
-    if (target.role === 'owner' || id === owner.id) throw new HttpError(400, '不能停用创建者');
-    auth.setDisabled(id, disabled);
-    if (disabled) hub.kick(id);
+    if (body.disabled !== undefined && (target.role === 'owner' || id === owner.id)) {
+      throw new HttpError(400, '不能停用创建者');
+    }
+    if (body.disabled !== undefined) {
+      auth.setDisabled(id, body.disabled);
+      if (body.disabled) hub.kick(id);
+    }
+    if (body.description !== undefined) {
+      auth.setDescription(id, body.description);
+      onUserProfileChanged?.(id);
+    }
     hub.broadcast({ type: 'users.changed' });
     return { users: auth.listUsersInfo(hub.online()) };
   });

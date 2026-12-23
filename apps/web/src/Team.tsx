@@ -3,7 +3,10 @@ import type { InviteInfo, JoinMode, JoinPolicy, ShareState, UserInfo } from '@ag
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { Avatar } from './parts.tsx';
+import { cleanOneLineDesc } from './member-draft.ts';
 import { Modal, useSubmit } from './Modals.tsx';
+
+export const ROLE_DESC_PRESETS = ['策划', '服务器开发', '客户端开发', '前端开发', '测试 / QA', '美术', '项目经理'] as const;
 
 const ago = (ts: number) => {
   const s = (Date.now() - ts) / 1000;
@@ -27,6 +30,10 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
   const [links, setLinks] = useState<InviteInfo[]>([]);
   const [fresh, setFresh] = useState<{ code: string; kind: 'join' | 'reset'; userId?: string } | null>(null);
   const [base, setBase] = useState('');
+  const [editUserId, setEditUserId] = useState<string | null>(null);
+  const [editDesc, setEditDesc] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const [editErr, setEditErr] = useState('');
   const users = useStore(s => s.users);
   const me = useStore(s => s.me)!;
 
@@ -73,6 +80,23 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
     await api('PATCH', `/api/users/${u.id}`, { disabled });
     await actions.loadUsers();
   });
+  const startEditDesc = (u: UserInfo) => {
+    setEditUserId(u.id);
+    setEditDesc(u.description ?? '');
+    setEditErr('');
+  };
+  const saveUserDesc = async (u: UserInfo) => {
+    setEditBusy(true); setEditErr('');
+    try {
+      await api('PATCH', `/api/users/${u.id}`, { description: editDesc.trim() });
+      await actions.loadUsers();
+      setEditUserId(null);
+    } catch (e) {
+      setEditErr((e as Error).message);
+    } finally {
+      setEditBusy(false);
+    }
+  };
   const revoke = (code: string) => act(async () => {
     await api('DELETE', `/api/invites/${code}`);
     if (fresh?.code === code) setFresh(null);
@@ -174,23 +198,53 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
       <section className="team-sec">
         <div className="team-head"><h4>账号 <small>{users.length} 人</small></h4></div>
         <ul className="people">
-          {users.map(u => (
-            <li key={u.id} className={u.disabled ? 'off' : ''}>
-              <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.disabled ? undefined : u.online} />
-              <div className="p-info">
-                <b>{u.name}{u.id === me.id && '（你）'}{u.role === 'owner' && <span className="tag owner">创建者</span>}</b>
-                <small>{u.disabled ? '已停用' : u.online ? '在线' : u.lastSeenAt ? `${ago(u.lastSeenAt)}在线` : '还没登录过'} · {new Date(u.createdAt).toLocaleDateString('zh-CN')} 加入</small>
-              </div>
-              {u.role !== 'owner' && (
-                <div className="p-act">
-                  {!u.disabled && <button className="btn ghost sm" onClick={() => resetLink(u)}>重置密码</button>}
-                  <button className={`btn ghost sm ${u.disabled ? '' : 'danger'}`} onClick={() => setDisabled(u, !u.disabled)}>{u.disabled ? '启用' : '停用'}</button>
+          {users.map(u => {
+            const editing = editUserId === u.id;
+            return (
+              <li key={u.id} className={`${u.disabled ? 'off' : ''} ${editing ? 'editing' : ''}`}>
+                <div className="p-row">
+                  <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.disabled ? undefined : u.online} />
+                  <div className="p-info">
+                    <b>{u.name}{u.id === me.id && '（你）'}{u.role === 'owner' && <span className="tag owner">创建者</span>}</b>
+                    {u.description && <div className="p-desc" title={u.description}>{u.description}</div>}
+                    <small>{u.disabled ? '已停用' : u.online ? '在线' : u.lastSeenAt ? `${ago(u.lastSeenAt)}在线` : '还没登录过'} · {new Date(u.createdAt).toLocaleDateString('zh-CN')} 加入</small>
+                  </div>
+                  <div className="p-act">
+                    <button type="button" className="btn ghost sm" onClick={() => (editing ? setEditUserId(null) : startEditDesc(u))}>
+                      {editing ? '收起' : '职能'}
+                    </button>
+                    {u.role !== 'owner' && (
+                      <>
+                        {!u.disabled && <button className="btn ghost sm" onClick={() => resetLink(u)}>重置密码</button>}
+                        <button className={`btn ghost sm ${u.disabled ? '' : 'danger'}`} onClick={() => setDisabled(u, !u.disabled)}>{u.disabled ? '启用' : '停用'}</button>
+                      </>
+                    )}
+                  </div>
                 </div>
-              )}
-            </li>
-          ))}
+                {editing && (
+                  <div className="p-edit-box">
+                    <div className="p-edit-row">
+                      <input type="text" maxLength={200} value={editDesc}
+                        placeholder="默认职能说明，如：游戏策划（需求与配置表）"
+                        onChange={e => setEditDesc(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !editBusy) void saveUserDesc(u); }} />
+                      <button type="button" className="btn primary sm" disabled={editBusy} onClick={() => void saveUserDesc(u)}>保存</button>
+                      <button type="button" className="btn ghost sm" disabled={editBusy} onClick={() => setEditUserId(null)}>取消</button>
+                    </div>
+                    <div className="role-chips">
+                      {ROLE_DESC_PRESETS.map(p => (
+                        <button key={p} type="button" className={`chip-btn ${editDesc.trim() === p ? 'primary-chip' : ''}`}
+                          onClick={() => setEditDesc(p)}>{p}</button>
+                      ))}
+                    </div>
+                    {editErr && <div className="error">{editErr}</div>}
+                  </div>
+                )}
+              </li>
+            );
+          })}
         </ul>
-        <div className="muted small">「重置密码」生成一个一次性链接发给对方，对方设置新密码后，旧的登录全部失效。</div>
+        <div className="muted small">设置默认职能后，成员进任何群都会自动带给群主和 AI（帮群主精准分辨谁是策划、谁是程序）。「重置密码」生成一个一次性链接发给对方。</div>
       </section>
 
       <div className="modal-foot"><button className="btn primary" onClick={onClose}>完成</button></div>
@@ -198,12 +252,26 @@ export function TeamModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-// Everyone: change password, sign out elsewhere, sign out.
+// Everyone: profile role/specialty description, change password, sign out elsewhere, sign out.
 export function AccountPane() {
+  const me = useStore(s => s.me);
+  const [profileDesc, setProfileDesc] = useState(() => me?.description ?? '');
+  const [profileNote, setProfileNote] = useState('');
   const [oldPassword, setOld] = useState('');
   const [newPassword, setNew] = useState('');
   const [confirm2, setConfirm] = useState('');
   const [note, setNote] = useState('');
+
+  useEffect(() => {
+    setProfileDesc(me?.description ?? '');
+  }, [me?.description]);
+
+  const saveProfile = useSubmit(async () => {
+    setProfileNote('');
+    const u = await actions.updateMyProfile(cleanOneLineDesc(profileDesc));
+    setProfileDesc(u.description ?? '');
+    setProfileNote('已保存，进任何群都会自动带给群主与 AI。');
+  });
   const change = useSubmit(async () => {
     if (newPassword !== confirm2) throw new Error('两次输入的新密码不一样');
     await api('POST', '/api/me/password', { oldPassword, newPassword });
@@ -218,15 +286,41 @@ export function AccountPane() {
     await api('POST', '/api/logout');
     location.reload();
   });
+  const profileDirty = cleanOneLineDesc(profileDesc) !== cleanOneLineDesc(me?.description ?? '');
   return (
     <div className="account-pane">
-      <form className="form" onSubmit={e => { e.preventDefault(); void change.run(); }}>
-        <label>当前密码<input type="password" value={oldPassword} autoComplete="current-password" onChange={e => setOld(e.target.value)} /></label>
-        <label>新密码<input type="password" value={newPassword} autoComplete="new-password" onChange={e => setNew(e.target.value)} placeholder="至少 8 位" /></label>
-        <label>确认新密码<input type="password" value={confirm2} autoComplete="new-password" onChange={e => setConfirm(e.target.value)} /></label>
-        {change.error && <div className="error">{change.error}</div>}
-        <button className="btn primary" disabled={change.busy || !oldPassword || !newPassword || !confirm2}>修改密码</button>
-      </form>
+      <section className="profile-box">
+        <h4>个人职能与介绍{me ? <small className="muted"> · {me.name}</small> : null}</h4>
+        <p className="muted small">填一次，进所有群时群主和 AI 都能看到你的职能（如策划、服务端、客户端），在单个群里也可以随时改群昵称或覆写说明。</p>
+        <form className="profile-form" onSubmit={e => { e.preventDefault(); void saveProfile.run(); }}>
+          <div className="p-edit-row">
+            <input type="text" maxLength={200} value={profileDesc}
+              placeholder="例如：游戏策划，负责玩法需求与配置表"
+              onChange={e => { setProfileDesc(e.target.value); setProfileNote(''); }}
+              onKeyDown={e => { if (e.key === 'Enter' && e.nativeEvent.isComposing) e.preventDefault(); }} />
+            <button className="btn primary" disabled={saveProfile.busy || !profileDirty}>保存职能</button>
+          </div>
+          <div className="role-chips">
+            {ROLE_DESC_PRESETS.map(p => (
+              <button key={p} type="button" className={`chip-btn ${profileDesc.trim() === p ? 'primary-chip' : ''}`}
+                onClick={() => { setProfileDesc(p); setProfileNote(''); }}>{p}</button>
+            ))}
+          </div>
+          {saveProfile.error && <div className="error">{saveProfile.error}</div>}
+          {profileNote && <div className="ok-box">{profileNote}</div>}
+        </form>
+      </section>
+
+      <section className="account-sec">
+        <h4>修改密码</h4>
+        <form className="form" onSubmit={e => { e.preventDefault(); void change.run(); }}>
+          <label>当前密码<input type="password" value={oldPassword} autoComplete="current-password" onChange={e => setOld(e.target.value)} /></label>
+          <label>新密码<input type="password" value={newPassword} autoComplete="new-password" onChange={e => setNew(e.target.value)} placeholder="至少 8 位" /></label>
+          <label>确认新密码<input type="password" value={confirm2} autoComplete="new-password" onChange={e => setConfirm(e.target.value)} /></label>
+          {change.error && <div className="error">{change.error}</div>}
+          <button className="btn primary" disabled={change.busy || !oldPassword || !newPassword || !confirm2}>修改密码</button>
+        </form>
+      </section>
       {note && <div className="ok-box">{note}</div>}
       {(others.error || signOut.error) && <div className="error">{others.error || signOut.error}</div>}
       <section className="account-sessions">

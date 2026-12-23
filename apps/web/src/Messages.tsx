@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import type { Group, Member, Message } from '@agentchat/shared';
+import { memberDescription, type Group, type Member, type Message } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, clientOf, useStore } from './store.ts';
 import { RichText } from './RichText.tsx';
@@ -292,10 +292,11 @@ export function Composer({ group }: { group: Group }) {
     el.scrollTop = el.scrollHeight;
   }, [focusSeq]);
   const others = group.members.filter(m => m.userId !== me.id);
-  const showAll = query !== null && others.length > 1 && (['all', '所有人'].some(w => w.startsWith(query.toLowerCase())));
+  const mq = query?.toLowerCase() ?? '';
+  const showAll = query !== null && others.length > 1 && (['all', '所有人'].some(w => w.startsWith(mq)));
   const candidates: (Member | typeof ALL_OPTION)[] = query === null ? [] : [
     ...(showAll ? [ALL_OPTION] : []),
-    ...others.filter(m => m.name.toLowerCase().includes(query.toLowerCase())),
+    ...others.filter(m => m.name.toLowerCase().includes(mq) || memberDescription(m).toLowerCase().includes(mq)),
   ];
 
   const updateQuery = (el: HTMLTextAreaElement) => {
@@ -363,7 +364,10 @@ export function Composer({ group }: { group: Group }) {
           ) : (
             <div key={m.id} className={`m-opt ${i === idx ? 'on' : ''}`} onMouseDown={e => { e.preventDefault(); pick(m); }}>
               <Avatar m={m} size="sm" />
-              <div><b>{m.name}</b><small>{m.kind === 'agent' ? modelLine(m) : '人类'}</small></div>
+              <div>
+                <b>{m.name}</b>
+                <small>{m.kind === 'agent' ? modelLine(m) : (memberDescription(m) ? `人类 · ${memberDescription(m)}` : '人类')}</small>
+              </div>
               {m.kind === 'agent' && (() => {
                 const st = memberStatus(m, group);
                 return <span className={`m-opt-st ${st.cls}`}>{m.state === 'busy' && <span className="spin" />}{st.text}</span>;

@@ -23,6 +23,14 @@ export interface GuardrailDraft {
   budget: string;
 }
 
+export interface PendingHumanDraft {
+  userId: string;
+  accountName: string;
+  name: string;               // editable per-group display name (defaults to accountName)
+  baseDescription: string;    // account-level default description
+  description: string;        // editable per-group description (pre-filled with baseDescription)
+}
+
 export interface PendingAgentDraft {
   uid: string;
   kind: 'role' | 'model';
@@ -153,6 +161,7 @@ export function validatePendingAgentDetailed(
   item: Pick<PendingAgentDraft, 'uid' | 'name' | 'nodeId'> & Partial<Pick<PendingAgentDraft, 'kind' | 'sourceId' | 'defModel' | 'defModelWanted' | 'defModelProblem' | 'modelId' | 'description'>>,
   opts: {
     existingMemberNames: ReadonlySet<string>;
+    creatorName?: string;
     selectedHumanNames: ReadonlySet<string>;
     allItems: ReadonlyArray<Pick<PendingAgentDraft, 'uid' | 'name'>>;
     onlineNodeIds?: ReadonlySet<string>;
@@ -188,6 +197,8 @@ export function validatePendingAgentDetailed(
     nameError = '名称 1–32 个字符，不能包含空格或 @';
   } else if (isReservedName(nm)) {
     nameError = '「all」和「所有人」用于 @所有人，不能作为名字';
+  } else if (opts.creatorName && nm === opts.creatorName) {
+    nameError = `与你的本群昵称「${opts.creatorName}」重名`;
   } else if (opts.existingMemberNames.has(nm)) {
     nameError = `群里已经有叫「${nm}」的成员`;
   } else if (opts.selectedHumanNames.has(nm)) {
@@ -205,10 +216,43 @@ export function validatePendingAgentDetailed(
   return { errors, nodeError, modelError, nameError, descError };
 }
 
+export function validatePendingHuman(
+  human: Pick<PendingHumanDraft, 'userId' | 'name' | 'description'>,
+  opts: {
+    existingMemberNames: ReadonlySet<string>;
+    creatorName?: string;
+    allHumans: ReadonlyArray<Pick<PendingHumanDraft, 'userId' | 'name'>>;
+    allItems: ReadonlyArray<Pick<PendingAgentDraft, 'uid' | 'name'>>;
+  },
+): string[] {
+  const errs: string[] = [];
+  const nm = human.name.trim();
+  if (!nm) {
+    errs.push('群内昵称不能为空');
+  } else if (!NAME_RULE.test(nm)) {
+    errs.push('名称 1–32 个字符，不能包含空格或 @');
+  } else if (isReservedName(nm)) {
+    errs.push('「all」和「所有人」用于 @所有人，不能作为名字');
+  } else if (opts.creatorName && nm === opts.creatorName) {
+    errs.push(`与你的本群昵称「${opts.creatorName}」重名`);
+  } else if (opts.existingMemberNames.has(nm)) {
+    errs.push(`群里已经有叫「${nm}」的成员`);
+  } else if (opts.allHumans.some(x => x.userId !== human.userId && x.name.trim() === nm)) {
+    errs.push(`待邀请同事里已有同名「${nm}」`);
+  } else if (opts.allItems.some(x => x.name.trim() === nm)) {
+    errs.push(`与待加入 AI「${nm}」重名`);
+  }
+  if (cleanOneLineDesc(human.description).length > 200) {
+    errs.push('成员说明不能超过 200 字');
+  }
+  return errs;
+}
+
 export function validatePendingAgent(
   item: Pick<PendingAgentDraft, 'uid' | 'name' | 'nodeId'> & Partial<Pick<PendingAgentDraft, 'kind' | 'sourceId' | 'defModel' | 'defModelWanted' | 'defModelProblem' | 'modelId' | 'description'>>,
   opts: {
     existingMemberNames: ReadonlySet<string>;
+    creatorName?: string;
     selectedHumanNames: ReadonlySet<string>;
     allItems: ReadonlyArray<Pick<PendingAgentDraft, 'uid' | 'name'>>;
     onlineNodeIds?: ReadonlySet<string>;
@@ -229,59 +273,89 @@ export function copyDirsForRole(dirs: DirDraft[], targetAccess: 'read' | 'write'
   }));
 }
 
-export function buildMembersPayload(items: PendingAgentDraft[], userIds: string[]) {
-  return {
-    userIds,
-    agents: items.map(it => {
-      const customName = it.name.trim();
-      const trimmedDesc = cleanOneLineDesc(it.description ?? '');
-      const baseDesc = cleanOneLineDesc(it.baseDescription ?? '');
-      const descPatch = it.kind === 'role'
-        ? (trimmedDesc !== baseDesc ? { description: trimmedDesc } : {})
-        : (trimmedDesc ? { description: trimmedDesc } : {});
-      const serializedDirs = serializeDirDrafts(it.dirs);
-      const guardPatch = it.guardDirty
-        ? {
-          ceiling: it.guard.ceiling,
-          shareDiff: it.guard.shareDiff,
-          groupBudgetUsd: Math.max(0, Number(it.guard.budget) || 0),
-        }
-        : {};
-      if (it.kind === 'role') {
-        return {
-          def: it.sourceId,
-          ...(customName ? { name: customName } : {}),
-          ...descPatch,
-          ...(it.nodeId ? { nodeId: it.nodeId } : {}),
-          ...(it.modelId ? { modelId: it.modelId } : {}),
-          ...(it.effort ? { effort: it.effort } : {}),
-          ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
-          ...guardPatch,
-        };
+const serializeHumanDrafts = (humans: readonly PendingHumanDraft[]) =>
+  humans.map(h => {
+    const nm = h.name.trim();
+    const desc = cleanOneLineDesc(h.description);
+    const baseDesc = cleanOneLineDesc(h.baseDescription);
+    const descPatch = baseDesc
+      ? (desc !== baseDesc ? { description: desc } : {})
+      : (desc ? { description: desc } : {});
+    return {
+      userId: h.userId,
+      ...(nm && nm !== h.accountName ? { name: nm } : {}),
+      ...descPatch,
+    };
+  });
+
+const isHumanDraftList = (arr: readonly (string | PendingHumanDraft)[]): arr is readonly PendingHumanDraft[] =>
+  arr.length > 0 && typeof arr[0] !== 'string';
+
+export function buildMembersPayload(items: PendingAgentDraft[], users: string[] | PendingHumanDraft[]) {
+  const agents = items.map(it => {
+    const customName = it.name.trim();
+    const trimmedDesc = cleanOneLineDesc(it.description ?? '');
+    const baseDesc = cleanOneLineDesc(it.baseDescription ?? '');
+    const descPatch = it.kind === 'role'
+      ? (trimmedDesc !== baseDesc ? { description: trimmedDesc } : {})
+      : (trimmedDesc ? { description: trimmedDesc } : {});
+    const serializedDirs = serializeDirDrafts(it.dirs);
+    const guardPatch = it.guardDirty
+      ? {
+        ceiling: it.guard.ceiling,
+        shareDiff: it.guard.shareDiff,
+        groupBudgetUsd: Math.max(0, Number(it.guard.budget) || 0),
       }
+      : {};
+    if (it.kind === 'role') {
       return {
-        id: it.modelId || it.sourceId,
+        def: it.sourceId,
         ...(customName ? { name: customName } : {}),
         ...descPatch,
         ...(it.nodeId ? { nodeId: it.nodeId } : {}),
+        ...(it.modelId ? { modelId: it.modelId } : {}),
         ...(it.effort ? { effort: it.effort } : {}),
         ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
         ...guardPatch,
       };
-    }),
-  };
+    }
+    return {
+      id: it.modelId || it.sourceId,
+      ...(customName ? { name: customName } : {}),
+      ...descPatch,
+      ...(it.nodeId ? { nodeId: it.nodeId } : {}),
+      ...(it.effort ? { effort: it.effort } : {}),
+      ...(serializedDirs.length ? { dirs: serializedDirs } : {}),
+      ...guardPatch,
+    };
+  });
+  if (isHumanDraftList(users)) {
+    return { userIds: [] as string[], humans: serializeHumanDrafts(users), agents };
+  }
+  return { userIds: users as string[], agents };
 }
 
 export function buildCreateGroupMembersPayload(
   items: PendingAgentDraft[],
-  userIds: string[],
+  users: string[] | PendingHumanDraft[],
   ownerUid: string | null,
+  creator?: { accountName: string; name: string; baseDescription: string; description: string },
 ) {
-  const { agents } = buildMembersPayload(items, userIds);
+  const built = buildMembersPayload(items, users);
   const ownerIndex = ownerUid ? items.findIndex(it => it.uid === ownerUid) : -1;
+  const creatorPatch: { creatorName?: string; creatorDescription?: string } = {};
+  if (creator) {
+    const cn = creator.name.trim();
+    if (cn && cn !== creator.accountName) creatorPatch.creatorName = cn;
+    const cd = cleanOneLineDesc(creator.description);
+    const cb = cleanOneLineDesc(creator.baseDescription);
+    if (cb ? cd !== cb : !!cd) creatorPatch.creatorDescription = cd;
+  }
   return {
-    ...(userIds.length ? { userIds } : {}),
-    ...(agents.length ? { agents } : {}),
+    ...(built.userIds.length ? { userIds: built.userIds } : {}),
+    ...('humans' in built && built.humans?.length ? { humans: built.humans } : {}),
+    ...(built.agents.length ? { agents: built.agents } : {}),
     ...(ownerIndex >= 0 ? { ownerIndex } : {}),
+    ...creatorPatch,
   };
 }

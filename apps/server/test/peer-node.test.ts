@@ -370,6 +370,7 @@ function describePeerHubTests() {
       ALTER TABLE groups DROP COLUMN budget_custom;
       ALTER TABLE groups DROP COLUMN turn_budget_custom;
       ALTER TABLE members DROP COLUMN description;
+      ALTER TABLE users DROP COLUMN description;
       CREATE TABLE group_folders_v30 (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -395,6 +396,8 @@ function describePeerHubTests() {
     assert.deepEqual({ ...gLegacy }, { budget_custom: 0, turn_budget_custom: 0, max_rounds: null });
     const gCustom = upgraded.prepare('SELECT budget_custom, turn_budget_custom, max_rounds FROM groups WHERE id = ?').get('g-custom') as { budget_custom: number; turn_budget_custom: number; max_rounds: number | null };
     assert.deepEqual({ ...gCustom }, { budget_custom: 1, turn_budget_custom: 1, max_rounds: null });
+    const uRow = upgraded.prepare('SELECT description FROM users WHERE id = ?').get('u-owner') as { description: string };
+    assert.equal(uRow.description, '');
     const fk = upgraded.prepare('PRAGMA foreign_key_check').all();
     assert.equal(fk.length, 0);
     upgraded.close();

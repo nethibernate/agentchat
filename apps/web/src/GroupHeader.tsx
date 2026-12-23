@@ -237,7 +237,8 @@ function CrewHeader({ g, messages }: { g: Group; messages: Message[] | undefined
         <div className="crew-card humans">
           {humans.map(h => {
             const u = users.find(x => x.id === h.userId);
-            return <div key={h.id} className="human-row"><Avatar m={h} size="xs" /><span>{h.name}</span><i className={`presence ${u?.online ? 'on' : ''}`} /></div>;
+            const desc = memberDescription(h);
+            return <div key={h.id} className="human-row" title={desc ? `${h.name}：${desc}` : h.name}><Avatar m={h} size="xs" /><span>{h.name}</span><i className={`presence ${u?.online ? 'on' : ''}`} /></div>;
           })}
           <button className="crew-add" onClick={() => actions.openModal('members')}><Icon name="userplus" />{canManage ? '添加成员' : '拉 AI 进群'}</button>
         </div>

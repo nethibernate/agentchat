@@ -511,3 +511,139 @@ test('roles with missing default model join via modelId override across scopes, 
   assert.match(strictDef.modelProblem, /missing-on-hub-999/);
   assert.deepEqual(strictDef.fileProblems, []);
 });
+
+test('human role descriptions (account default + per-group override) and per-group nicknames propagate to AI prompts', async () => {
+  // Register two colleagues (planner & client dev).
+  const addUser = async (name: string) => {
+    const { code } = (await h.owner.req('POST', '/api/invites')).data;
+    const c = h.srv.client();
+    const r = await c.req('POST', `/api/invites/${code}/redeem`, { name, password: 'password123' });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    return { c, id: r.data.user.id as string, name };
+  };
+  const planner = await addUser(`planner-${Date.now() % 100000}`);
+  const clientDev = await addUser(`client-${Date.now() % 100000}`);
+
+  // 1. Account-level default description via PATCH /api/me/profile (collapses newlines; >200 rejected).
+  assert.equal((await planner.c.req('PATCH', '/api/me/profile', { description: 'x'.repeat(201) })).status, 400);
+  const pMe = await planner.c.req('PATCH', '/api/me/profile', { description: '游戏策划\r\n负责玩法与表' });
+  assert.equal(pMe.status, 200);
+  assert.equal(pMe.data.user.description, '游戏策划 负责玩法与表');
+  assert.equal((await planner.c.req('GET', '/api/me')).data.user.description, '游戏策划 负责玩法与表');
+
+  // 2. Hub owner can set default description for colleagues and self via PATCH /api/users/:id; non-owner gets 403.
+  assert.equal((await planner.c.req('PATCH', `/api/users/${clientDev.id}`, { description: '越权' })).status, 403);
+  const pSetClient = await h.owner.req('PATCH', `/api/users/${clientDev.id}`, { description: '客户端开发（Unity）' });
+  assert.equal(pSetClient.status, 200);
+  assert.equal(pSetClient.data.users.find((u: any) => u.id === clientDev.id).description, '客户端开发（Unity）');
+  const meId = (await h.owner.req('GET', '/api/me')).data.user.id;
+  const pSetOwner = await h.owner.req('PATCH', `/api/users/${meId}`, { description: '服务端主程' });
+  assert.equal(pSetOwner.status, 200);
+  assert.equal(pSetOwner.data.users.find((u: any) => u.id === meId).description, '服务端主程');
+
+  // 3. Create group with creator nickname + per-group override, plus colleague custom nickname & override.
+  //    Collision between creatorName and colleague nickname must return 409 without creating an orphan group.
+  const collide = await h.owner.req('POST', '/api/groups', {
+    name: '撞名群',
+    creatorName: '撞名测试',
+    humans: [{ userId: planner.id, name: '撞名测试' }],
+  });
+  assert.equal(collide.status, 409);
+
+  const created = await h.owner.req('POST', '/api/groups', {
+    name: '策划联调群',
+    creatorName: '胖虫-服务端',
+    creatorDescription: '负责后端接口与合表',
+    humans: [{ userId: planner.id, name: '策划A', description: '负责战斗数值与配置表' }],
+    agents: [{ def: 'captain', name: 'Captain' }],
+    ownerIndex: 0,
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  const g = created.data.group;
+  const ownerMem = g.members.find((m: any) => m.userId === meId);
+  const plannerMem = g.members.find((m: any) => m.userId === planner.id);
+  assert.equal(ownerMem.name, '胖虫-服务端');
+  assert.equal(ownerMem.description, '负责后端接口与合表');
+  assert.equal(ownerMem.userDescription, '服务端主程');
+  assert.equal(plannerMem.name, '策划A');
+  assert.equal(plannerMem.description, '负责战斗数值与配置表');
+  assert.equal(plannerMem.userDescription, '游戏策划 负责玩法与表');
+
+  // 4. Invite another colleague via POST /api/groups/:id/members with `humans` (inheriting account default).
+  const dupAdd = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    humans: [{ userId: clientDev.id, name: '策划A' }],
+  });
+  assert.equal(dupAdd.status, 409);
+  const added = await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    humans: [{ userId: clientDev.id, name: '客户端B' }],
+  });
+  assert.equal(added.status, 200, JSON.stringify(added.data));
+  const clientMem = added.data.group.members.find((m: any) => m.userId === clientDev.id);
+  assert.equal(clientMem.name, '客户端B');
+  assert.equal(clientMem.description, null);
+  assert.equal(clientMem.userDescription, '客户端开发（Unity）');
+
+  // 5. Login still uses the account's original login name, NOT the per-group nickname.
+  const checkLogin = h.srv.client();
+  assert.equal((await checkLogin.req('POST', '/api/login', { name: planner.name, password: 'password123' })).status, 200);
+  assert.equal((await checkLogin.req('POST', '/api/login', { name: '策划A', password: 'password123' })).status, 401);
+
+  // 6. Owner AI's prompt roster includes all human nicknames + effective descriptions (per-group or account default).
+  await h.say(g.id, '有个配置表字段需求不明确，应该找谁确认？');
+  await h.idle(g.id);
+  const captainPrompt = turnOf('Captain').prompt;
+  assert.match(captainPrompt, /- 胖虫-服务端（人类）：负责后端接口与合表/);
+  assert.match(captainPrompt, /- 策划A（人类）：负责战斗数值与配置表/);
+  assert.match(captainPrompt, /- 客户端B（人类）：客户端开发（Unity）/);
+
+  // 7. Confirming a shared doc under nickname '策划A' stays unconfirmable after renaming to '主策A'.
+  assert.equal((await planner.c.req('PUT', `/api/groups/${g.id}/doc`, { path: '需求.md', body: '初版需求' })).status, 200);
+  const confRes = await planner.c.req('POST', `/api/groups/${g.id}/doc/confirm`, { path: '需求.md', confirm: true });
+  assert.equal(confRes.status, 200);
+  assert.equal(confRes.data.doc.confirmedBy, '策划A');
+
+  // 8. Post-join PATCH on human members: self & group admin can rename/edit; unrelated colleague gets 403.
+  assert.equal((await clientDev.c.req('PATCH', `/api/groups/${g.id}/members/${plannerMem.id}`, { name: '乱改' })).status, 403);
+  // Reject AI-only fields on human, >200 desc, duplicate nickname, and renaming an AI member.
+  assert.equal((await planner.c.req('PATCH', `/api/groups/${g.id}/members/${plannerMem.id}`, { effort: 'high' })).status, 400);
+  assert.equal((await planner.c.req('PATCH', `/api/groups/${g.id}/members/${plannerMem.id}`, { description: 'a'.repeat(201) })).status, 400);
+  assert.equal((await planner.c.req('PATCH', `/api/groups/${g.id}/members/${plannerMem.id}`, { name: '客户端B' })).status, 409);
+  const captainMem = g.members.find((m: any) => m.name === 'Captain');
+  assert.equal((await h.owner.req('PATCH', `/api/groups/${g.id}/members/${captainMem.id}`, { name: '新群主名' })).status, 400);
+
+  // Self renames & resets per-group description back to null (inherits account default).
+  const selfPatch = await planner.c.req('PATCH', `/api/groups/${g.id}/members/${plannerMem.id}`, {
+    name: '主策A', description: null,
+  });
+  assert.equal(selfPatch.status, 200, JSON.stringify(selfPatch.data));
+  const updatedPlanner = selfPatch.data.group.members.find((m: any) => m.id === plannerMem.id);
+  assert.equal(updatedPlanner.name, '主策A');
+  assert.equal(updatedPlanner.description, null);
+  assert.equal(updatedPlanner.userDescription, '游戏策划 负责玩法与表');
+  // Confirmed doc attribution updated to '主策A', so planner can unconfirm it cleanly (not 403).
+  assert.equal(selfPatch.data.group.docs.find((d: any) => d.path === '需求.md').confirmedBy, '主策A');
+  assert.equal((await planner.c.req('POST', `/api/groups/${g.id}/doc/confirm`, { path: '需求.md', confirm: false })).status, 200);
+
+  // Group admin/owner can rename another human member & set custom description.
+  const adminPatch = await h.owner.req('PATCH', `/api/groups/${g.id}/members/${clientMem.id}`, {
+    name: '前端客户端B', description: '负责 UI 与协议联调',
+  });
+  assert.equal(adminPatch.status, 200, JSON.stringify(adminPatch.data));
+  const sysBodies = (await h.messages(g.id)).filter(m => m.kind === 'system').map(m => m.body as string);
+  assert.ok(sysBodies.some(b => b.includes('策划A 将自己在本群的名称改为「主策A」')), JSON.stringify(sysBodies));
+  assert.ok(sysBodies.some(b => b.includes('胖虫-服务端 将 客户端B 在本群的名称改为「前端客户端B」')), JSON.stringify(sysBodies));
+
+  // Subsequent AI prompt sees updated nicknames & inherited account default.
+  h.reset(); h.setScript(() => reply('ok'));
+  await h.say(g.id, '再确认一下成员分工');
+  await h.idle(g.id);
+  const captainPrompt2 = turnOf('Captain').prompt;
+  assert.match(captainPrompt2, /- 主策A（人类）：游戏策划 负责玩法与表/);
+  assert.match(captainPrompt2, /- 前端客户端B（人类）：负责 UI 与协议联调/);
+
+  // 9. Password reset link login preserves user.description on returned user payload.
+  const resetCode = (await h.owner.req('POST', `/api/users/${planner.id}/reset-link`)).data.code;
+  const resetRes = await h.srv.client().req('POST', `/api/reset/${resetCode}`, { password: 'new-password-456' });
+  assert.equal(resetRes.status, 200);
+  assert.equal(resetRes.data.user.description, '游戏策划 负责玩法与表');
+});

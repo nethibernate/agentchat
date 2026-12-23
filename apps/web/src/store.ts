@@ -343,8 +343,11 @@ export const actions = {
     const keepId = state.activeGroup && g.groups.some(x => x.id === state.activeGroup) ? state.activeGroup : null;
     const messages = keepId && state.messages[keepId] ? { [keepId]: state.messages[keepId]! } : {};
     const hasMore = keepId && state.hasMore[keepId] !== undefined ? { [keepId]: state.hasMore[keepId]! } : {};
+    const curMe = state.me;
+    const selfUser = curMe ? u.users.find(x => x.id === curMe.id) : undefined;
     set({
       folders: f.folders, foldersLoaded: true, recentDirs: rd.dirs, groups: g.groups, users: u.users, activeFolder,
+      ...(curMe && selfUser && selfUser.description !== curMe.description ? { me: { ...curMe, description: selfUser.description } } : {}),
       messages, hasMore, loadingOlder: {}, notifications: n.notifications, unreadNotes: n.unread,
       ...(gl?.limits ? { groupLimits: gl.limits } : {}),
     });
@@ -475,7 +478,22 @@ export const actions = {
   },
 
   async loadUsers() {
-    set({ users: (await api<{ users: UserInfo[] }>('GET', '/api/users')).users });
+    const { users } = await api<{ users: UserInfo[] }>('GET', '/api/users');
+    const me = state.me;
+    const self = me ? users.find(u => u.id === me.id) : undefined;
+    set({
+      users,
+      ...(me && self && self.description !== me.description ? { me: { ...me, description: self.description } } : {}),
+    });
+  },
+
+  async updateMyProfile(description: string) {
+    const { user } = await api<{ user: User }>('PATCH', '/api/me/profile', { description });
+    set({
+      me: state.me ? { ...state.me, description: user.description ?? '' } : user,
+      users: state.users.map(u => (u.id === user.id ? { ...u, description: user.description ?? '' } : u)),
+    });
+    return user;
   },
 
   async loadNodes(): Promise<NodeInfo[]> {

@@ -29,8 +29,9 @@ export function verifyPassword(pw: string, stored: string): boolean {
 
 // Session tokens are stored only as SHA-256 hashes.
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+const cleanProfileDesc = (s: string) => s.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim().slice(0, 200);
 
-type UserRow = { id: string; name: string; role: Role; password_hash: string | null; disabled_at: number | null };
+type UserRow = { id: string; name: string; role: Role; description?: string | null; password_hash: string | null; disabled_at: number | null };
 type LinkRow = { code: string; kind: 'join' | 'reset'; user_id: string | null; used_by: string | null; revoked: number; expires_at: number };
 
 export class Auth {
@@ -44,15 +45,15 @@ export class Auth {
     const id = randomUUID();
     this.db.prepare('INSERT INTO users (id, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, name, role, password ? hashPassword(password) : null, Date.now());
-    return { id, name, role };
+    return { id, name, role, description: '' };
   }
 
   // 'disabled' only once the password is right, so it reveals nothing to a guesser.
   login(name: string, password: string): User | 'disabled' | null {
-    const row = this.db.prepare('SELECT id, name, role, password_hash, disabled_at FROM users WHERE name = ?').get(name) as UserRow | undefined;
+    const row = this.db.prepare('SELECT id, name, role, description, password_hash, disabled_at FROM users WHERE name = ?').get(name) as UserRow | undefined;
     if (!row?.password_hash || !verifyPassword(password, row.password_hash)) return null;
     if (row.disabled_at) return 'disabled';
-    return { id: row.id, name: row.name, role: row.role };
+    return { id: row.id, name: row.name, role: row.role, description: String(row.description ?? '') };
   }
 
   createSession(userId: string): string {
@@ -65,10 +66,10 @@ export class Auth {
   userForToken(token: string | undefined): User | null {
     if (!token) return null;
     const row = this.db.prepare(
-      `SELECT u.id, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+      `SELECT u.id, u.name, u.role, u.description FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled_at IS NULL`,
-    ).get(sha256(token), Date.now()) as User | undefined;
-    return row ? { id: row.id, name: row.name, role: row.role } : null;
+    ).get(sha256(token), Date.now()) as (User & { description?: string | null }) | undefined;
+    return row ? { id: row.id, name: row.name, role: row.role, description: String(row.description ?? '') } : null;
   }
 
   deleteSession(token: string): void {
@@ -99,9 +100,16 @@ export class Auth {
     this.db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(Date.now(), userId);
   }
 
+  // Account-level default role/specialty description (e.g. "游戏策划，负责需求与配置表").
+  setDescription(userId: string, description: string): string {
+    const cleaned = cleanProfileDesc(description);
+    this.db.prepare('UPDATE users SET description = ? WHERE id = ?').run(cleaned, userId);
+    return cleaned;
+  }
+
   getUser(userId: string): (User & { disabled: boolean }) | null {
-    const r = this.db.prepare('SELECT id, name, role, disabled_at FROM users WHERE id = ?').get(userId) as UserRow | undefined;
-    return r ? { id: r.id, name: r.name, role: r.role, disabled: !!r.disabled_at } : null;
+    const r = this.db.prepare('SELECT id, name, role, description, disabled_at FROM users WHERE id = ?').get(userId) as UserRow | undefined;
+    return r ? { id: r.id, name: r.name, role: r.role, description: String(r.description ?? ''), disabled: !!r.disabled_at } : null;
   }
 
   // ---- links: invites to join, and password resets for existing members ----
@@ -159,7 +167,7 @@ export class Auth {
     if (res.changes !== 1) return null;
     this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), user.id);
     this.deleteSessions(user.id);
-    return { id: user.id, name: user.name, role: user.role };
+    return { id: user.id, name: user.name, role: user.role, description: user.description };
   }
 
   listLinks(): InviteInfo[] {
@@ -175,15 +183,15 @@ export class Auth {
   }
 
   listUsers(): User[] {
-    return this.listUsersInfo([]).map(({ id, name, role }) => ({ id, name, role }));
+    return this.listUsersInfo([]).map(({ id, name, role, description }) => ({ id, name, role, description }));
   }
 
   listUsersInfo(online: string[]): UserInfo[] {
     const on = new Set(online);
-    const rows = this.db.prepare('SELECT id, name, role, disabled_at, last_seen_at, created_at FROM users ORDER BY created_at').all() as
+    const rows = this.db.prepare('SELECT id, name, role, description, disabled_at, last_seen_at, created_at FROM users ORDER BY created_at').all() as
       (UserRow & { last_seen_at: number | null; created_at: number })[];
     return rows.map(r => ({
-      id: r.id, name: r.name, role: r.role, online: on.has(r.id),
+      id: r.id, name: r.name, role: r.role, description: String(r.description ?? ''), online: on.has(r.id),
       disabled: !!r.disabled_at, lastSeenAt: r.last_seen_at, createdAt: r.created_at,
     }));
   }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Group, GroupDoc, GroupDocInfo, GroupDocRev } from '@agentchat/shared';
-import { DOC_LIMITS, DOC_PATH } from '@agentchat/shared';
+import { canManageGroup, DOC_LIMITS, DOC_PATH } from '@agentchat/shared';
 import { api } from './api.ts';
 import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
@@ -183,7 +183,9 @@ function DocModal({ g, path, onClose, onPath }: { g: Group; path: string | null;
   }
 
   const latest = !rev || rev === info?.rev;
-  const mine = info?.confirmedBy === me.name || me.role === 'owner';
+  const myMember = g.members.find(m => m.userId === me.id);
+  const canManage = canManageGroup(g, me);
+  const mine = info?.confirmedBy === (myMember?.name ?? me.name) || canManage;
   return (
     <Modal title={path!} wide onClose={onClose}
       sub={info ? `v${info.rev} · ${info.by} · ${ago(info.updatedAt)}${info.confirmedRev ? ` · ${info.confirmedBy} 确认了 v${info.confirmedRev}` : ''}` : undefined}>
@@ -206,11 +208,11 @@ function DocModal({ g, path, onClose, onPath }: { g: Group; path: string | null;
       </div>
       {!latest && <div className="warn-box">你在看旧版本 v{rev}。「按这个版本恢复」会把它另存成一个新版本。</div>}
       <div className="modal-foot">
-        <button className="btn ghost danger" disabled={!!info?.confirmedRev && me.role !== 'owner'}
-          title={info?.confirmedRev && me.role !== 'owner' ? '已确认的资料只有创建者能删除，可以先取消确认' : undefined} onClick={remove}>删除</button>
+        <button className="btn ghost danger" disabled={!!info?.confirmedRev && !canManage}
+          title={info?.confirmedRev && !canManage ? '已确认的资料只有群管理员能删除，可以先取消确认' : undefined} onClick={remove}>删除</button>
         <span className="grow" />
         {latest && info && (info.confirmedRev === info.rev
-          ? <button className="btn" disabled={!mine} title={mine ? undefined : `${info.confirmedBy} 确认的，只有他们或创建者能取消`} onClick={() => confirmDoc(false)}>取消确认</button>
+          ? <button className="btn" disabled={!mine} title={mine ? undefined : `${info.confirmedBy} 确认的，只有他们或群管理员能取消`} onClick={() => confirmDoc(false)}>取消确认</button>
           : <button className="btn" title="确认后，AI 要改它得先问过人" onClick={() => confirmDoc(true)}><Icon name="pin" />确认 v{info.rev}</button>)}
         {latest
           ? <button className="btn primary" disabled={!doc} onClick={() => setEdit({ path: path!, body: doc!.body, note: '', base: info!.rev })}>编辑</button>

@@ -42,6 +42,7 @@ const toMessage = (r: Row): Message => ({
 });
 
 const MEMBER_COLS = 'id, kind, user_id, node_id, added_by, ceiling, share_diff, group_budget_usd, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, description, avatar';
+const MEMBER_COLS_M = `${MEMBER_COLS.split(', ').map(c => 'm.' + c).join(', ')}, u.description AS user_description`;
 
 // Approval requests are stored as messages but are not part of the chat: the
 // message list, unread counts and what AI members read leave them out.
@@ -84,8 +85,10 @@ const toMember = (r: Row): Member => {
       ceiling: (r.ceiling as PermissionTier | null) ?? null,
       shareDiff: r.share_diff == null ? !nodeId : Number(r.share_diff) === 1,
       groupBudgetUsd: Number(r.group_budget_usd ?? 0),
-      description: r.description == null ? null : String(r.description),
-    } : {}),
+    } : {
+      userDescription: String(r.user_description ?? ''),
+    }),
+    description: r.description == null ? null : String(r.description),
     name: String(r.name),
     model: (r.model as string | null) ?? null,
     runtime: (r.runtime as Member['runtime']) ?? null,
@@ -438,7 +441,7 @@ export class Store {
       });
       dirsByMember.set(mid, list);
     }
-    return (this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? ORDER BY rowid`).all(groupId) as Row[])
+    return (this.db.prepare(`SELECT ${MEMBER_COLS_M} FROM members m LEFT JOIN users u ON u.id = m.user_id WHERE m.group_id = ? ORDER BY m.rowid`).all(groupId) as Row[])
       .map(toMember).map(m => {
         if (m.kind !== 'agent') return m;
         const o = nodeMeta.get(m.id);
@@ -452,15 +455,19 @@ export class Store {
   }
 
   memberForUser(groupId: string, userId: string): Member | null {
-    const r = this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? AND user_id = ?`)
+    const r = this.db.prepare(`SELECT ${MEMBER_COLS_M} FROM members m LEFT JOIN users u ON u.id = m.user_id WHERE m.group_id = ? AND m.user_id = ?`)
       .get(groupId, userId) as Row | undefined;
     return r ? toMember(r) : null;
   }
 
   getMember(groupId: string, memberId: string): Member {
-    const r = this.db.prepare(`SELECT ${MEMBER_COLS} FROM members WHERE group_id = ? AND id = ?`).get(groupId, memberId) as Row | undefined;
+    const r = this.db.prepare(`SELECT ${MEMBER_COLS_M} FROM members m LEFT JOIN users u ON u.id = m.user_id WHERE m.group_id = ? AND m.id = ?`).get(groupId, memberId) as Row | undefined;
     if (!r) throw new HttpError(404, '成员不存在');
     return toMember(r);
+  }
+
+  groupIdsForUser(userId: string): string[] {
+    return (this.db.prepare('SELECT group_id FROM members WHERE user_id = ?').all(userId) as Row[]).map(r => String(r.group_id));
   }
 
   // Viewer-independent snapshot of a group; Hub computes this once per
@@ -585,7 +592,7 @@ export class Store {
   // People who administer this group (instance owners, or the group's creator).
   creatorMembers(groupId: string): Member[] {
     return (this.db.prepare(
-      `SELECT ${MEMBER_COLS.split(', ').map(c => 'm.' + c).join(', ')} FROM members m JOIN users u ON u.id = m.user_id
+      `SELECT ${MEMBER_COLS_M} FROM members m JOIN users u ON u.id = m.user_id
        WHERE m.group_id = ? AND (u.role = 'owner' OR u.id = (SELECT created_by FROM groups WHERE id = m.group_id))`,
     ).all(groupId) as Row[]).map(toMember);
   }
@@ -639,14 +646,37 @@ export class Store {
     this.db.prepare('UPDATE members SET duty = ? WHERE group_id = ? AND id = ?').run(duty, groupId, memberId);
   }
 
-  // Per-group specialty description override for an AI member (role-based or bare model).
-  // null clears the override so a role-based AI follows its definition file again.
+  // Per-group specialty description override for any member (AI or human).
+  // null clears the override so a role-based AI follows its .md file or a human follows their account default.
   setMemberDescription(groupId: string, memberId: string, description: string | null): void {
     const m = this.getMember(groupId, memberId);
-    if (m.kind !== 'agent') throw new HttpError(400, '只能修改 AI 成员的专长说明');
     const cleaned = description === null ? null : cleanDesc(description);
-    const stored = cleaned === null ? null : (m.def ? cleaned : (cleaned || null));
+    const defaultDesc = m.kind === 'agent' ? (m.def ? cleanDesc(m.def.description) : '') : cleanDesc(m.userDescription ?? '');
+    const hasDefault = m.kind === 'agent' ? !!m.def : !!defaultDesc;
+    const stored = cleaned === null
+      ? null
+      : (hasDefault ? (cleaned === defaultDesc ? null : cleaned) : (cleaned || null));
     this.db.prepare('UPDATE members SET description = ? WHERE group_id = ? AND id = ?').run(stored, groupId, memberId);
+  }
+
+  // Rename a human member's display name inside this group (never touches their login username).
+  renameHumanMember(groupId: string, memberId: string, newName: string, actor: Member): Message | null {
+    const m = this.getMember(groupId, memberId);
+    if (m.kind !== 'human') throw new HttpError(400, '只能修改人类成员的群内昵称');
+    const next = newName.trim();
+    if (next === m.name) return null;
+    if (this.members(groupId).some(x => x.id !== memberId && x.name === next)) {
+      throw new HttpError(409, `群里已经有叫 ${next} 的成员`);
+    }
+    return tx(this.db, () => {
+      this.db.prepare('UPDATE members SET name = ? WHERE group_id = ? AND id = ?').run(next, groupId, memberId);
+      // Keep confirmed doc attribution in sync so renaming never locks the confirmer out of unconfirming.
+      this.db.prepare('UPDATE group_docs SET confirmed_by = ? WHERE group_id = ? AND confirmed_by = ?').run(next, groupId, m.name);
+      const notice = actor.id === memberId
+        ? `${m.name} 将自己在本群的名称改为「${next}」`
+        : `${actor.name} 将 ${m.name} 在本群的名称改为「${next}」`;
+      return this.systemMessage(groupId, actor, notice);
+    });
   }
 
   // ---- global default limits (inherited by groups without explicit per-group overrides) ----
@@ -971,7 +1001,7 @@ export class Store {
   }
 
   createGroup(input: { folderId?: string | null; name: string; permission?: PermissionTier; featureBranch?: string; collabFlow?: boolean },
-    creator: { id: string; name: string }): string {
+    creator: { id: string; name: string; displayName?: string; description?: string | null; userDescription?: string }): string {
     const folderId = input.folderId ?? null;
     if (folderId) this.getFolder(creator.id, folderId);
     const id = randomUUID();
@@ -982,8 +1012,8 @@ export class Store {
       if (folderId) {
         this.db.prepare('INSERT INTO user_group_folders (user_id, group_id, folder_id) VALUES (?, ?, ?)').run(creator.id, id, folderId);
       }
-      const m = this.insertHuman(id, creator);
-      this.systemMessage(id, m, `${creator.name} 创建了群聊`);
+      const m = this.insertHuman(id, { id: creator.id, name: creator.displayName?.trim() || creator.name, description: creator.description, userDescription: creator.userDescription });
+      this.systemMessage(id, m, `${m.name} 创建了群聊`);
     });
     return id;
   }
@@ -1024,15 +1054,20 @@ export class Store {
   }
 
   // New members start "caught up": history from before they joined is not unread.
-  private insertHuman(groupId: string, user: { id: string; name: string }): Member {
+  private insertHuman(groupId: string, user: { id: string; name: string; description?: string | null; userDescription?: string }): Member {
     const id = randomUUID();
     const last = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE group_id = ?').get(groupId) as Row;
-    this.db.prepare('INSERT INTO members (id, group_id, kind, user_id, name, last_read_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, groupId, 'human', user.id, user.name, Number(last.m));
+    const cleaned = user.description === undefined || user.description === null ? null : cleanDesc(user.description);
+    const acctDesc = cleanDesc(user.userDescription ?? '');
+    const storedDesc = cleaned === null
+      ? null
+      : (acctDesc ? (cleaned === acctDesc ? null : cleaned) : (cleaned || null));
+    this.db.prepare('INSERT INTO members (id, group_id, kind, user_id, name, description, last_read_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, groupId, 'human', user.id, user.name, storedDesc, Number(last.m));
     return this.getMember(groupId, id);
   }
 
-  addHumans(groupId: string, users: { id: string; name: string }[], actor: Member): Message[] {
+  addHumans(groupId: string, users: { id: string; name: string; description?: string | null; userDescription?: string }[], actor: Member): Message[] {
     return tx(this.db, () => users.filter(u => !this.memberForUser(groupId, u.id)).map(u => {
       this.insertHuman(groupId, u);
       return this.systemMessage(groupId, actor, `${actor.name} 邀请 ${u.name} 加入了群聊`);

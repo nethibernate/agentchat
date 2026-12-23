@@ -585,6 +585,11 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE members ADD COLUMN description TEXT;
   `,
+  // v34 → v35: account-level default role/specialty description for human users
+  // (inherited into every group unless overridden in members.description).
+  `
+  ALTER TABLE users ADD COLUMN description TEXT NOT NULL DEFAULT '';
+  `,
 ];
 
 export function openDb(file: string): DB {

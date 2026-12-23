@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { BranchOpResult, DefLibrary, Group, GroupBranch, Member, Message, RecentDir, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
-import { canManageGroup, DEF_SCOPE_LABEL, memberDescription } from '@agentchat/shared';
+import { canManageGroup, DEF_SCOPE_LABEL, isReservedName, memberDescription, NAME_RULE } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
 import { GoalSection, PhaseSection, memberStatus } from './Collab.tsx';
@@ -9,6 +9,7 @@ import { liveStep } from './Process.tsx';
 import { DrawerList, itemsOf } from './Attention.tsx';
 import { Avatar, ContextLine, ago, hasEfforts, modelLine, repoName, setEffort, stopAgent, working } from './parts.tsx';
 import { cleanOneLineDesc } from './member-draft.ts';
+import { ROLE_DESC_PRESETS } from './Team.tsx';
 import { DirListEditor, GuardrailsEditor, Modal, serializeDirDrafts, toDirDrafts, useSubmit, type DirDraft, type GuardrailDraft } from './Modals.tsx';
 import { desktop } from './desktop.ts';
 import { Icon } from './Icon.tsx';
@@ -162,6 +163,7 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
   const isOwner = me.role === 'owner';
   const [saving, setSaving] = useState<Member | null>(null);
   const [editingDirs, setEditingDirs] = useState<Member | null>(null);
+  const [editingHuman, setEditingHuman] = useState<Member | null>(null);
   // Load catalog for my own online remote nodes present in this group so their
   // remote-only models show effort controls in the member list.
   const myRemoteNodeIds = [...new Set(
@@ -209,9 +211,10 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
           const live = m.kind === 'agent' && m.state === 'busy' ? liveStep(working(messages, m.id), (g.approvals ?? []).find(a => a.memberId === m.id)) : null;
           const canEditEffort = m.kind === 'agent' && (isOwner || m.agentOwnerId === me.id);
           const canEditDirs = m.kind === 'agent' && (m.nodeId ? m.agentOwnerId === me.id : isOwner);
+          const canEditHuman = m.kind === 'human' && (m.userId === me.id || canManage);
           const canRemove = m.kind === 'agent' && m.state !== 'busy' && (canManage || m.agentOwnerId === me.id || (g.ownerBy === me.id && m.id === g.ownerId) || m.def?.addedBy === me.id);
           const dirs = m.dirs ?? [];
-          const desc = m.kind === 'agent' ? memberDescription(m) : '';
+          const desc = memberDescription(m);
           return (
             <li key={m.id} className={`member ${m.kind}`}>
               <Avatar m={m} owner={m.id === g.ownerId} online={m.kind === 'human' ? !!m.userId && online.has(m.userId) : undefined} />
@@ -224,7 +227,7 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
                   {m.def?.scope === 'group' && (m.nodeId ? m.agentOwnerId === me.id : isOwner) && <button className="link-btn" onClick={() => setSaving(m)}>保存…</button>}
                 </div>
                 {m.duty && <div className="m-duty" title={`本群职责（群主写下）：${m.duty}`}>{m.duty}</div>}
-                {desc && desc !== m.duty && <div className="m-desc" title={`本群专长说明：${desc}`}>{desc}</div>}
+                {desc && desc !== m.duty && <div className="m-desc" title={`${m.kind === 'human' ? '本群职能说明' : '本群专长说明'}：${desc}`}>{desc}</div>}
                 {m.kind === 'agent' ? (
                   <>
                     <div className="m-sub">
@@ -257,7 +260,12 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
                     </div>
                   </>
                 ) : (
-                  <div className="m-sub">{users.find(u => u.id === m.userId)?.disabled ? '已停用' : m.userId && online.has(m.userId) ? '在线' : '离线'}</div>
+                  <div className="m-sub">
+                    {users.find(u => u.id === m.userId)?.disabled ? '已停用' : m.userId && online.has(m.userId) ? '在线' : '离线'}
+                    {canEditHuman && (
+                      <>{' · '}<button className="link-btn" title={`修改 ${m.name} 的群内昵称和本群职能说明`} onClick={() => setEditingHuman(m)}>设置</button></>
+                    )}
+                  </div>
                 )}
                 {live && <div className={`m-live ${live.startsWith('等待批准') ? 'waiting' : ''}`} title={live}>{live}</div>}
                 {m.kind === 'agent' && <ContextLine g={g} m={m} canEdit={canEditEffort} />}
@@ -284,7 +292,118 @@ function Members({ g, messages }: { g: Group; messages: Message[] | undefined })
       </p>
       {saving && <SaveMemberModal g={g} m={saving} onClose={() => setSaving(null)} />}
       {editingDirs && <MemberSettingsModal key={`${g.id}:${editingDirs.id}`} g={g} m={editingDirs} onClose={() => setEditingDirs(null)} />}
+      {editingHuman && <HumanSettingsModal key={`${g.id}:${editingHuman.id}`} g={g} m={editingHuman} onClose={() => setEditingHuman(null)} />}
     </>
+  );
+}
+
+// Edit one human member's per-group display name (nickname) and per-group role/specialty description.
+function HumanSettingsModal({ g, m, onClose }: { g: Group; m: Member; onClose: () => void }) {
+  const me = useStore(s => s.me)!;
+  const users = useStore(s => s.users);
+  const liveMember = g.members.find(x => x.id === m.id);
+  const liveM = liveMember ?? m;
+  const isSelf = liveM.userId === me.id;
+  const accountUser = users.find(u => u.id === liveM.userId);
+  const accountName = accountUser?.name ?? (isSelf ? me.name : '');
+  const accountDefaultDesc = cleanOneLineDesc(liveM.userDescription ?? accountUser?.description ?? '');
+  const [nick, setNick] = useState(m.name);
+  const [customDesc, setCustomDesc] = useState<string | null>(() => m.description ?? null);
+
+  useEffect(() => {
+    if (!liveMember) onClose();
+  }, [liveMember, onClose]);
+
+  const shownDesc = customDesc !== null ? customDesc : accountDefaultDesc;
+  const normShownDesc = cleanOneLineDesc(shownDesc);
+  const trimmedNick = nick.trim();
+  const nickErr = !trimmedNick ? '群内昵称不能为空'
+    : !NAME_RULE.test(trimmedNick) ? '名称 1–32 个字符，不能包含空格或 @'
+    : isReservedName(trimmedNick) ? '「all」和「所有人」用于 @所有人，不能作为名字'
+    : g.members.some(x => x.id !== liveM.id && x.name === trimmedNick) ? `群里已经有叫「${trimmedNick}」的成员`
+    : '';
+
+  const { busy, error, run } = useSubmit(async () => {
+    if (nickErr) throw new Error(nickErr);
+    const cleaned = customDesc === null ? null : cleanOneLineDesc(customDesc);
+    const nextDesc = cleaned === null
+      ? null
+      : accountDefaultDesc
+        ? (cleaned === accountDefaultDesc ? null : cleaned)
+        : (cleaned || null);
+    const nameChanged = trimmedNick !== liveM.name;
+    const descChanged = nextDesc !== (liveM.description ?? null);
+    const patch: Record<string, unknown> = {
+      ...(nameChanged ? { name: trimmedNick } : {}),
+      ...(descChanged ? { description: nextDesc } : {}),
+    };
+    if (!Object.keys(patch).length) {
+      onClose();
+      return;
+    }
+    const r = await api<{ group: Group }>('PATCH', `/api/groups/${g.id}/members/${liveM.id}`, patch);
+    actions.onEvent({ type: 'group.upserted', group: r.group });
+    onClose();
+  });
+
+  if (!liveMember) return null;
+
+  const onInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing && !busy && !nickErr) {
+      e.preventDefault();
+      void run();
+    }
+  };
+
+  return (
+    <Modal title={`${liveM.name} · 群内资料`} size="md" onClose={onClose}
+      sub="仅在当前群聊生效，不影响登录账号名与账号默认职能；群主和所有 AI 下一轮即可据此准确识别和 @ 对应角色。">
+      <div className="field">
+        <div className="field-label">
+          <span>群内昵称</span>
+          {accountName && trimmedNick !== accountName ? (
+            <button type="button" className="link-btn" onClick={() => setNick(accountName)}>恢复账号名（{accountName}）</button>
+          ) : (
+            <span className="opt">例如：策划A、服务端-胖虫（改名会通知本群）</span>
+          )}
+        </div>
+        <input type="text" maxLength={32} value={nick} placeholder={accountName || liveM.name}
+          onChange={e => setNick(e.target.value)} onKeyDown={onInputKeyDown} />
+        {nickErr && <small className="error">{nickErr}</small>}
+      </div>
+      <div className="field">
+        <div className="field-label">
+          <span>本群职能说明（群主据此分辨谁负责什么）</span>
+          {accountDefaultDesc && normShownDesc !== accountDefaultDesc ? (
+            <button type="button" className="link-btn" onClick={() => setCustomDesc(null)}>恢复账号默认</button>
+          ) : !accountDefaultDesc && normShownDesc ? (
+            <button type="button" className="link-btn" onClick={() => setCustomDesc(null)}>清空</button>
+          ) : (
+            <span className="opt">{accountDefaultDesc ? `当前跟随账号默认：${accountDefaultDesc}` : '选填，仅本群生效'}</span>
+          )}
+        </div>
+        <input type="text" maxLength={200} value={shownDesc}
+          placeholder={accountDefaultDesc || '例如：游戏策划，负责需求确认与配置表'}
+          onChange={e => setCustomDesc(e.target.value)} onKeyDown={onInputKeyDown} />
+        <div className="role-chips" style={{ marginTop: 7 }}>
+          {ROLE_DESC_PRESETS.map(p => (
+            <button key={p} type="button" className={`chip-btn ${normShownDesc === p ? 'primary-chip' : ''}`}
+              onClick={() => setCustomDesc(p)}>{p}</button>
+          ))}
+        </div>
+      </div>
+      {isSelf && (
+        <div className="muted small" style={{ marginBottom: 8 }}>
+          想在所有群里都自动带上你的职能？
+          <button type="button" className="link-btn" onClick={() => { onClose(); actions.openModal('account'); }}>去修改我的账号默认职能…</button>
+        </div>
+      )}
+      {error && <div className="error">{error}</div>}
+      <div className="modal-foot">
+        <button type="button" className="btn ghost" onClick={onClose}>取消</button>
+        <button type="button" className="btn primary" disabled={busy || !!nickErr} onClick={run}>保存</button>
+      </div>
+    </Modal>
   );
 }
 

@@ -121,13 +121,13 @@ export function registerDocRoutes(app: FastifyInstance, ctx: DocRouteCtx) {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
     const { memberIds } = z.object({ memberIds: z.array(z.string()).max(200).optional() }).parse(req.body ?? {});
-    requireMember(id, user);
+    const actor = requireMember(id, user);
     const mine = (m: Member) => user.role === 'owner' || m.agentOwnerId === user.id;
     const agents = store.members(id).filter(m => m.kind === 'agent' && (!memberIds || memberIds.includes(m.id)));
     const allowed = agents.filter(mine).map(m => m.id);
     if (memberIds && allowed.length < agents.length) throw new HttpError(403, '只能清理你自己的 AI 的工作副本');
     if (!allowed.length) return { results: [] };
-    const results = await runner.cleanTrees(id, allowed, user.name);
+    const results = await runner.cleanTrees(id, allowed, actor.name);
     hub.groupChanged(id);
     return { results };
   });

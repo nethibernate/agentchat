@@ -209,7 +209,7 @@ export function renderPrompt(c: PromptContext): string {
   // The duty the owner wrote for this group follows the member's specialty.
   const roster = c.members.map(m => {
     const tags = [m.kind === 'agent' ? 'AI' : '人类', ...(m.id === c.ownerId ? ['群主'] : []), ...(m.def?.access === 'read' ? ['只读'] : [])];
-    const desc = m.kind === 'agent' ? oneLine(memberDescription(m)) : '';
+    const desc = oneLine(memberDescription(m));
     const where = isOwner ? c.where?.get(m.id) : undefined;
     return `- ${m.name}（${tags.join('，')}）${desc ? '：' + desc : ''}${m.duty ? `【本群职责：${m.duty}】` : ''}${where ? `【${where}】` : ''}${m.id === c.me.id ? ' ← 你' : ''}`;
   });

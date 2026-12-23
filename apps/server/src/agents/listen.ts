@@ -75,7 +75,10 @@ export class ListenScheduler {
     const input: TriageInput = {
       groupName: group.name,
       ownerName: owner.name,
-      people: members.filter(m => m.kind === 'human').map(m => m.name),
+      people: members.filter(m => m.kind === 'human').map(m => {
+        const d = memberDescription(m).replace(/\s+/g, ' ').trim().slice(0, 40);
+        return d ? `${m.name}（${d}）` : m.name;
+      }),
       agents: members.filter(m => m.kind === 'agent' && m.id !== owner.id).map(m => ({
         name: m.name,
         about: (memberDescription(m) || m.model || '').replace(/\s+/g, ' ').trim().slice(0, 200),

@@ -6,6 +6,7 @@ export interface User {
   id: string;
   name: string;
   role: Role;
+  description?: string;       // account-level default role/specialty (e.g. "游戏策划，负责需求与配置表")
   theme?: ThemeChoice | null; // only on /api/me: the look this person picked (null = the default)
   colorMode?: ColorMode;      // only on /api/me
 }
@@ -224,14 +225,15 @@ export interface Member {
   def: MemberDef | null;  // agents added from an AI member definition file
   context: ContextUse | null; // agents: how full the session was after its last turn
   duty: string;           // what this member is responsible for in this group (set by the owner, '' = not said)
-  description?: string | null; // agents: optional per-group specialty override (works for roles & bare models; null = follow role default)
+  description?: string | null; // optional per-group specialty override (works for both AIs & humans; null = follow role / account default)
+  userDescription?: string;    // humans only: account-level default description (from users.description)
   avatar: string;         // agents: what their face shows — a library avatar id (see AVATARS), a short text or emoji, or '' for initials
 }
 
-// Effective specialty description for an AI member inside a group:
-// explicit per-group override wins over the role definition's default.
-export const memberDescription = (m: Pick<Member, 'description' | 'def'>): string =>
-  (m.description !== undefined && m.description !== null ? m.description : (m.def?.description ?? ''));
+// Effective specialty description for any member (AI or human) inside a group:
+// explicit per-group override wins over the role definition's or account's default.
+export const memberDescription = (m: Pick<Member, 'description' | 'def' | 'userDescription'>): string =>
+  (m.description !== undefined && m.description !== null ? m.description : (m.def?.description ?? m.userDescription ?? ''));
 
 // window 100 means the runtime only reports a percentage (Kiro).
 export interface ContextUse { used: number; window: number; at: number }

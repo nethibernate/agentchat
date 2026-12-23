@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, FolderColor, Group, GroupFolder, Member, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
-import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, FOLDER_COLORS, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
+import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, FOLDER_COLORS, isReservedName, NAME_RULE, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
 import { assignFolderColors, computeFolderCodes, FOLDER_COLOR_LABELS, FOLDER_EMOJIS } from './folder-ui.ts';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
@@ -9,10 +9,12 @@ import { Avatar, repoName } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { desktop } from './desktop.ts';
 import { TagChips } from './Models.tsx';
+import { ROLE_DESC_PRESETS } from './Team.tsx';
 import {
   buildCreateGroupMembersPayload, buildMembersPayload, cleanOneLineDesc, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
   roleFileProblems, roleModelIssue, sameDirPath, serializeDirDrafts, suggestMemberName, toDirDrafts,
-  validatePendingAgentDetailed, type DirDraft, type GuardrailDraft, type PendingAgentDraft, type PendingAgentValidation,
+  validatePendingAgentDetailed, validatePendingHuman,
+  type DirDraft, type GuardrailDraft, type PendingAgentDraft, type PendingAgentValidation, type PendingHumanDraft,
 } from './member-draft.ts';
 export { serializeDirDrafts, toDirDrafts, type DirDraft, type GuardrailDraft } from './member-draft.ts';
 
@@ -357,7 +359,12 @@ interface MemberWorkbenchProps {
   header?: ReactNode;
   onLibrary?: () => void;
   onClose: () => void;
-  onSubmit: (res: { items: PendingAgentDraft[]; userIds: string[]; ownerUid: string | null }) => Promise<void>;
+  onSubmit: (res: {
+    items: PendingAgentDraft[];
+    humans: PendingHumanDraft[];
+    ownerUid: string | null;
+    creator?: { accountName: string; name: string; baseDescription: string; description: string };
+  }) => Promise<void>;
   submitTriggerRef?: MutableRefObject<(() => void) | null>;
 }
 
@@ -386,11 +393,21 @@ function MemberWorkbench({
   const [items, setItems] = useState<PendingAgentDraft[]>([]);
   const [activeUid, setActiveUid] = useState<string | null>(null);
   const [ownerUid, setOwnerUid] = useState<string | null>(null);
-  const [selUsers, setSelUsers] = useState<string[]>([]);
+  const [selHumans, setSelHumans] = useState<PendingHumanDraft[]>([]);
+  const [activeHumanId, setActiveHumanId] = useState<string | null>(null);
+  const [showCreatorEdit, setShowCreatorEdit] = useState(false);
+  const [creatorName, setCreatorName] = useState(me.name);
+  const [creatorDesc, setCreatorDesc] = useState(() => cleanOneLineDesc(me.description ?? ''));
+  const creatorDescTouched = useRef(false);
   const [localError, setLocalError] = useState('');
   const uidSeq = useRef(1);
   const autoSeedSig = useRef<string | null>(null);
   const cartTouched = useRef(false);
+
+  // Sync creator's default account description if loadUsers updates it before editing.
+  useEffect(() => {
+    if (!creatorDescTouched.current) setCreatorDesc(cleanOneLineDesc(me.description ?? ''));
+  }, [me.description]);
 
   // Discover paired computer nodes once on open.
   useEffect(() => {
@@ -465,10 +482,11 @@ function MemberWorkbench({
   const members = groupMembers ?? [];
   const inGroup = new Set(mode === 'add' ? members.map(m => m.userId) : [me.id]);
   const candidates = users.filter(u => !inGroup.has(u.id) && !u.disabled);
-  const activeSelUsers = canManage ? selUsers.filter(id => candidates.some(c => c.id === id)) : [];
-  const existingMemberNames = new Set(mode === 'add' ? members.map(m => m.name) : [me.name]);
+  const activeSelHumans = canManage ? selHumans.filter(h => candidates.some(c => c.id === h.userId)) : [];
+  const effCreatorName = mode === 'create' ? (creatorName.trim() || me.name) : me.name;
+  const existingMemberNames = new Set(mode === 'add' ? members.map(m => m.name) : []);
   const selectedHumanNames = new Set(
-    activeSelUsers.map(uid => candidates.find(u => u.id === uid)?.name).filter((x): x is string => !!x),
+    activeSelHumans.map(h => h.name.trim()).filter(Boolean),
   );
   const onlineNodes = nodes.filter(n => n.online);
   const onlineNodeIds = new Set(onlineNodes.map(n => n.id));
@@ -546,13 +564,13 @@ function MemberWorkbench({
     if (autoSeedSig.current === sig) return;
     const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
     const uid = `ag-${uidSeq.current++}`;
-    const taken = new Set<string>([me.name]);
+    const taken = new Set<string>([effCreatorName]);
     const draft: PendingAgentDraft = {
       uid,
       kind: 'role',
       sourceId: captain.id,
       nodeId: targetNodeId,
-      name: suggestMemberName(captain.name, me.name, taken),
+      name: suggestMemberName(captain.name, effCreatorName, taken),
       baseName: captain.name,
       baseDescription: cleanOneLineDesc(captain.description),
       description: cleanOneLineDesc(captain.description),
@@ -575,7 +593,7 @@ function MemberWorkbench({
     setItems([draft]);
     setOwnerUid(uid);
     setActiveUid(uid);
-  }, [mode, nodeInitDone, canAddAi, targetKey, targetNodeId, currentDefs, me.name, nodes, activeAvailKey]);
+  }, [mode, nodeInitDone, canAddAi, targetKey, targetNodeId, currentDefs, effCreatorName, nodes, activeAvailKey]);
 
   // Keep activeUid & ownerUid valid whenever items are removed.
   useEffect(() => {
@@ -623,13 +641,13 @@ function MemberWorkbench({
       ? [{ path: d.dir, access: (d.access === 'read' ? 'read' : 'write') as DirAccess, mode: 'direct' as DirMode, branch: '', sparse: '' }]
       : [];
     setItems(prev => {
-      const taken = new Set([...existingMemberNames, ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
+      const taken = new Set([...existingMemberNames, ...(mode === 'create' ? [effCreatorName] : []), ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
       const draft: PendingAgentDraft = {
         uid,
         kind: 'role',
         sourceId: d.id,
         nodeId: targetNodeId,
-        name: suggestMemberName(d.name, me.name, taken),
+        name: suggestMemberName(d.name, effCreatorName, taken),
         baseName: d.name,
         baseDescription: cleanOneLineDesc(d.description),
         description: cleanOneLineDesc(d.description),
@@ -660,13 +678,13 @@ function MemberWorkbench({
     const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
     const uid = `ag-${uidSeq.current++}`;
     setItems(prev => {
-      const taken = new Set([...existingMemberNames, ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
+      const taken = new Set([...existingMemberNames, ...(mode === 'create' ? [effCreatorName] : []), ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
       const draft: PendingAgentDraft = {
         uid,
         kind: 'model',
         sourceId: m.id,
         nodeId: targetNodeId,
-        name: suggestMemberName(m.id, me.name, taken),
+        name: suggestMemberName(m.id, effCreatorName, taken),
         baseName: m.id,
         baseDescription: '',
         description: '',
@@ -705,7 +723,23 @@ function MemberWorkbench({
 
   const toggleUser = (uid: string) => {
     cartTouched.current = true;
-    setSelUsers(prev => (prev.includes(uid) ? prev.filter(x => x !== uid) : [...prev, uid]));
+    setLocalError('');
+    setSelHumans(prev => {
+      if (prev.some(h => h.userId === uid)) {
+        if (activeHumanId === uid) setActiveHumanId(null);
+        return prev.filter(h => h.userId !== uid);
+      }
+      const u = candidates.find(c => c.id === uid);
+      if (!u) return prev;
+      const baseDesc = cleanOneLineDesc(u.description ?? '');
+      return [...prev, { userId: u.id, accountName: u.name, name: u.name, baseDescription: baseDesc, description: baseDesc }];
+    });
+  };
+
+  const patchHuman = (uid: string, patch: Partial<Pick<PendingHumanDraft, 'name' | 'description'>>) => {
+    cartTouched.current = true;
+    setLocalError('');
+    setSelHumans(prev => prev.map(h => (h.userId === uid ? { ...h, ...patch } : h)));
   };
 
   const toggleDir = (it: PendingAgentDraft, path: string) => {
@@ -792,6 +826,27 @@ function MemberWorkbench({
     return { effDefModel: issue ? '' : (liveDef.model ?? ''), effDefProblem: issue ?? '', itAvailIds };
   };
 
+  const creatorErrors: string[] = [];
+  if (mode === 'create') {
+    const cn = creatorName.trim();
+    if (!cn) creatorErrors.push('你的群内昵称不能为空');
+    else if (!NAME_RULE.test(cn)) creatorErrors.push('名称 1–32 个字符，不能包含空格或 @');
+    else if (isReservedName(cn)) creatorErrors.push('「all」和「所有人」用于 @所有人，不能作为名字');
+    else if (activeSelHumans.some(h => h.name.trim() === cn)) creatorErrors.push(`与待邀请同事「${cn}」重名`);
+    else if (items.some(x => x.name.trim() === cn)) creatorErrors.push(`与待加入 AI「${cn}」重名`);
+    if (cleanOneLineDesc(creatorDesc).length > 200) creatorErrors.push('个人说明不能超过 200 字');
+  }
+
+  const humanErrorsById = new Map<string, string[]>();
+  for (const h of activeSelHumans) {
+    humanErrorsById.set(h.userId, validatePendingHuman(h, {
+      existingMemberNames,
+      creatorName: mode === 'create' ? effCreatorName : undefined,
+      allHumans: activeSelHumans,
+      allItems: items,
+    }));
+  }
+
   const validationByUid = new Map<string, PendingAgentValidation>();
   for (const it of items) {
     const { effDefModel, effDefProblem, itAvailIds } = liveRoleMeta(it);
@@ -799,6 +854,7 @@ function MemberWorkbench({
       { ...it, defModel: effDefModel, defModelProblem: effDefProblem },
       {
         existingMemberNames,
+        creatorName: mode === 'create' ? effCreatorName : undefined,
         selectedHumanNames,
         allItems: items,
         onlineNodeIds,
@@ -807,9 +863,25 @@ function MemberWorkbench({
       },
     ));
   }
-  const errorCount = [...validationByUid.values()].filter(v => v.errors.length > 0).length;
+  const errorCount = (creatorErrors.length > 0 ? 1 : 0)
+    + [...humanErrorsById.values()].filter(e => e.length > 0).length
+    + [...validationByUid.values()].filter(v => v.errors.length > 0).length;
 
   const { busy, error, run } = useSubmit(async () => {
+    if (creatorErrors.length > 0) {
+      setShowCreatorEdit(true);
+      setNarrowTab('cart');
+      setLocalError(`请先修正你的群内资料：${creatorErrors[0]}`);
+      return;
+    }
+    const firstBadHuman = activeSelHumans.find(h => (humanErrorsById.get(h.userId)?.length ?? 0) > 0);
+    if (firstBadHuman) {
+      const msg = humanErrorsById.get(firstBadHuman.userId)![0]!;
+      setActiveHumanId(firstBadHuman.userId);
+      setNarrowTab('cart');
+      setLocalError(`请先修正同事「${firstBadHuman.name.trim() || firstBadHuman.accountName}」：${msg}`);
+      return;
+    }
     const firstBad = items.find(x => (validationByUid.get(x.uid)?.errors.length ?? 0) > 0);
     if (firstBad) {
       const msg = validationByUid.get(firstBad.uid)!.errors[0]!;
@@ -820,10 +892,22 @@ function MemberWorkbench({
       return;
     }
     setLocalError('');
-    await onSubmit({ items, userIds: activeSelUsers, ownerUid: mode === 'create' ? ownerUid : null });
+    await onSubmit({
+      items,
+      humans: activeSelHumans,
+      ownerUid: mode === 'create' ? ownerUid : null,
+      ...(mode === 'create' ? {
+        creator: {
+          accountName: me.name,
+          name: creatorName,
+          baseDescription: cleanOneLineDesc(me.description ?? ''),
+          description: creatorDesc,
+        },
+      } : {}),
+    });
   });
 
-  const count = activeSelUsers.length + items.length;
+  const count = activeSelHumans.length + items.length;
   const initialLoading = mode === 'create' && (!nodeInitDone || (canAddAi && currentDefs === null && !cartTouched.current));
   const submitBtnDisabled = busy || submitDisabled || initialLoading || (!allowEmptySubmit && !count);
 
@@ -1005,14 +1089,14 @@ function MemberWorkbench({
             {leftTab === 'users' && canManage && (
               <div className="wb-pick-list">
                 {candidates.map(u => {
-                  const on = selUsers.includes(u.id);
+                  const on = activeSelHumans.some(h => h.userId === u.id);
                   return (
                     <div key={u.id} className={`wb-pick-item click ${on ? 'picked' : ''}`}
                       onClick={() => toggleUser(u.id)}>
                       <Avatar m={{ ...u, kind: 'human' }} size="sm" online={u.online} />
                       <div className="wb-pick-info">
                         <div className="wb-pick-title"><b>{u.name}</b></div>
-                        <small>{u.online ? '在线' : '离线'}</small>
+                        <small>{u.online ? '在线' : '离线'}{u.description ? ` · ${u.description}` : ''}</small>
                       </div>
                       <span className={`wb-pick-check ${on ? 'on' : ''}`}>{on ? '✓ 已选' : '＋邀请'}</span>
                     </div>
@@ -1032,7 +1116,7 @@ function MemberWorkbench({
               <small className="muted">
                 {items.length
                   ? ` · ${items.length} 位 AI${mode === 'create' ? '（可指定一位群主）' : '（点击切换展开）'}`
-                  : activeSelUsers.length ? ` · ${activeSelUsers.length} 位同事` : ' · 每位 AI 独立绑目录与防护'}
+                  : activeSelHumans.length ? ` · ${activeSelHumans.length} 位同事` : ' · 每位 AI 独立绑目录与防护'}
               </small>
             </span>
             {canCopyToPeers && (
@@ -1044,30 +1128,127 @@ function MemberWorkbench({
           </div>
 
           <div className="wb-scroll wb-right-list">
-            {/* Colleague pill strip */}
-            {activeSelUsers.length > 0 && (
-              <div className="wb-users-card">
-                <div className="wb-users-head">
-                  <b>邀请同事加入群聊（{activeSelUsers.length}）</b>
-                  <span className="muted small">进群后可在各自电脑拉自己的 AI</span>
+            {/* Creator's own in-group identity in create mode (compact 1-line bar, click to customize nickname/role) */}
+            {mode === 'create' && (
+              <div className={`wb-me-card ${creatorErrors.length ? 'has-err' : ''}`}>
+                <div className="wb-me-head" onClick={() => setShowCreatorEdit(v => !v)}>
+                  <Avatar m={{ name: effCreatorName, kind: 'human' }} size="xs" online />
+                  <span className="wb-me-sum">
+                    <b>{effCreatorName}</b>
+                    <span className="muted">（你）</span>
+                    {cleanOneLineDesc(creatorDesc) && <span className="wb-me-desc"> · {cleanOneLineDesc(creatorDesc)}</span>}
+                    {creatorErrors.length > 0 && <span className="tag err">⚠ {creatorErrors[0]}</span>}
+                  </span>
+                  <button type="button" className="link-btn muted-link" onClick={e => { e.stopPropagation(); setShowCreatorEdit(v => !v); }}>
+                    {showCreatorEdit ? '收起' : '改群昵称/说明'}
+                  </button>
                 </div>
-                <div className="wb-user-pills">
-                  {activeSelUsers.map(uid => {
-                    const u = candidates.find(x => x.id === uid);
-                    if (!u) return null;
-                    return (
-                      <span key={uid} className="wb-user-pill">
-                        {u.name}
-                        <button type="button" aria-label={`移除 ${u.name}`} onClick={() => toggleUser(uid)}>✕</button>
-                      </span>
-                    );
-                  })}
-                </div>
+                {showCreatorEdit && (
+                  <div className="wb-human-edit">
+                    <div className="wb-grid-2">
+                      <label className="wb-field">
+                        <span>我在本群的昵称</span>
+                        <input value={creatorName} maxLength={32} placeholder={me.name}
+                          className={creatorErrors.some(e => !e.includes('说明')) ? 'err-in' : ''}
+                          onChange={e => { setCreatorName(e.target.value); setLocalError(''); }} />
+                      </label>
+                      <div className="wb-field">
+                        <div className="wb-field-head">
+                          <span>我在本群的职能说明</span>
+                          {cleanOneLineDesc(creatorDesc) !== cleanOneLineDesc(me.description ?? '') && (
+                            <button type="button" className="link-btn muted-link"
+                              onClick={() => { creatorDescTouched.current = false; setCreatorDesc(cleanOneLineDesc(me.description ?? '')); }}>
+                              恢复账号默认
+                            </button>
+                          )}
+                        </div>
+                        <input value={creatorDesc} maxLength={200}
+                          className={creatorErrors.some(e => e.includes('说明')) ? 'err-in' : ''}
+                          placeholder={me.description || '如：服务器开发，负责后端接口与部署'}
+                          onChange={e => { creatorDescTouched.current = true; setCreatorDesc(e.target.value); setLocalError(''); }} />
+                      </div>
+                    </div>
+                    <div className="role-chips">
+                      {ROLE_DESC_PRESETS.map(p => (
+                        <button key={p} type="button" className={`chip-btn ${cleanOneLineDesc(creatorDesc) === p ? 'primary-chip' : ''}`}
+                          onClick={() => { creatorDescTouched.current = true; setCreatorDesc(p); }}>{p}</button>
+                      ))}
+                    </div>
+                    {creatorErrors.length > 0 && <div className="error wb-card-err">{creatorErrors.join('；')}</div>}
+                  </div>
+                )}
               </div>
             )}
 
+            {/* Colleague pill strip with inline per-group nickname & description editing */}
+            {activeSelHumans.length > 0 && (() => {
+              const editingH = activeSelHumans.find(h => h.userId === activeHumanId) ?? null;
+              const editingHErrs = editingH ? (humanErrorsById.get(editingH.userId) ?? []) : [];
+              return (
+                <div className={`wb-users-card ${activeSelHumans.some(h => (humanErrorsById.get(h.userId)?.length ?? 0) > 0) ? 'has-err' : ''}`}>
+                  <div className="wb-users-head">
+                    <b>邀请同事加入群聊（{activeSelHumans.length}）</b>
+                    <span className="muted small">点击名字可改群昵称和本群职能（如「策划A」）</span>
+                  </div>
+                  <div className="wb-user-pills">
+                    {activeSelHumans.map(h => {
+                      const hErrs = humanErrorsById.get(h.userId) ?? [];
+                      const isEdit = activeHumanId === h.userId;
+                      const hDesc = cleanOneLineDesc(h.description);
+                      const renamed = h.name.trim() && h.name.trim() !== h.accountName;
+                      return (
+                        <span key={h.userId}
+                          className={`wb-user-pill ${isEdit ? 'editing' : ''} ${hErrs.length ? 'err' : ''}`}
+                          title={hErrs.length ? hErrs.join('；') : `${h.name.trim() || h.accountName}${renamed ? `（原名 ${h.accountName}）` : ''}${hDesc ? `：${hDesc}` : ''}\n点击修改本群昵称或说明`}>
+                          <button type="button" className="wb-pill-lbl" onClick={() => setActiveHumanId(isEdit ? null : h.userId)}>
+                            {hErrs.length > 0 && '⚠ '}
+                            {h.name.trim() || h.accountName}
+                            {hDesc && <em className="wb-pill-desc">· {hDesc}</em>}
+                          </button>
+                          <button type="button" aria-label={`移除 ${h.accountName}`} onClick={() => toggleUser(h.userId)}>✕</button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                  {editingH && (
+                    <div className="wb-human-edit">
+                      <div className="wb-grid-2">
+                        <label className="wb-field">
+                          <span>群内昵称 <small className="muted">（账号：{editingH.accountName}）</small></span>
+                          <input value={editingH.name} maxLength={32} placeholder={editingH.accountName}
+                            className={editingHErrs.some(e => !e.includes('说明')) ? 'err-in' : ''}
+                            onChange={e => patchHuman(editingH.userId, { name: e.target.value })} />
+                        </label>
+                        <div className="wb-field">
+                          <div className="wb-field-head">
+                            <span>本群职能说明 <small className="muted">（群主据此分辨角色）</small></span>
+                            {cleanOneLineDesc(editingH.description) !== cleanOneLineDesc(editingH.baseDescription) && (
+                              <button type="button" className="link-btn muted-link"
+                                onClick={() => patchHuman(editingH.userId, { description: editingH.baseDescription })}>
+                                恢复账号默认
+                              </button>
+                            )}
+                          </div>
+                          <input value={editingH.description} maxLength={200}
+                            placeholder={editingH.baseDescription || '如：游戏策划，负责需求确认与配置表'}
+                            onChange={e => patchHuman(editingH.userId, { description: e.target.value })} />
+                        </div>
+                      </div>
+                      <div className="role-chips">
+                        {ROLE_DESC_PRESETS.map(p => (
+                          <button key={p} type="button" className={`chip-btn ${cleanOneLineDesc(editingH.description) === p ? 'primary-chip' : ''}`}
+                            onClick={() => patchHuman(editingH.userId, { description: p })}>{p}</button>
+                        ))}
+                      </div>
+                      {editingHErrs.length > 0 && <div className="error wb-card-err">{editingHErrs.join('；')}</div>}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Empty placeholder ONLY when 0 AIs AND 0 colleagues */}
-            {items.length === 0 && activeSelUsers.length === 0 && (
+            {items.length === 0 && activeSelHumans.length === 0 && (
               <div className="wb-empty-cart">
                 <b>{emptyCartTitle}</b>
                 <p>{emptyCartDesc}</p>
@@ -1406,18 +1587,18 @@ function MemberWorkbench({
                     已选 <b>{items.length}</b> 位 AI
                     {draftOwner
                       ? <>（群主：<b>{draftOwner.name.trim() || draftOwner.baseName}</b>）</>
-                      : items.length === 1 && activeSelUsers.length === 0
+                      : items.length === 1 && activeSelHumans.length === 0
                         ? '（无群主 · 单 AI 自动回复）'
                         : '（暂不设群主）'}
                   </>
                 )}
-                {items.length > 0 && activeSelUsers.length > 0 ? ' · ' : ''}
-                {activeSelUsers.length > 0 && <><b>{activeSelUsers.length}</b> 位同事</>}
+                {items.length > 0 && activeSelHumans.length > 0 ? ' · ' : ''}
+                {activeSelHumans.length > 0 && <><b>{activeSelHumans.length}</b> 位同事</>}
               </span>
             )
           ) : (
             <span>
-              已选 <b>{items.length}</b> 位 AI{activeSelUsers.length > 0 ? <>、<b>{activeSelUsers.length}</b> 位同事</> : null}
+              已选 <b>{items.length}</b> 位 AI{activeSelHumans.length > 0 ? <>、<b>{activeSelHumans.length}</b> 位同事</> : null}
             </span>
           )}
           {errorCount > 0 && <span className="tag err">{errorCount} 项需修正</span>}
@@ -1578,8 +1759,8 @@ export function GroupModal({ folderId: initialFolderId, onClose, onLibrary }: { 
       onLibrary={onLibrary}
       onClose={onClose}
       submitTriggerRef={submitTriggerRef}
-      onSubmit={async ({ items, userIds, ownerUid }) => {
-        const membersPayload = buildCreateGroupMembersPayload(items, userIds, ownerUid);
+      onSubmit={async ({ items, humans, ownerUid, creator }) => {
+        const membersPayload = buildCreateGroupMembersPayload(items, humans, ownerUid, creator);
         const { group } = await api<{ group: Group }>('POST', '/api/groups', {
           name: name.trim(),
           folderId: effectiveFolderId || null,
@@ -1622,8 +1803,8 @@ export function MembersModal({ groupId, onClose, onLibrary }: { groupId: string;
       emptyCartDesc="点「＋加入」后会立刻在这里展开配置卡，点一下常用目录即可完成绑定。"
       onLibrary={onLibrary}
       onClose={onClose}
-      onSubmit={async ({ items, userIds }) => {
-        const payload = buildMembersPayload(items, userIds);
+      onSubmit={async ({ items, humans }) => {
+        const payload = buildMembersPayload(items, humans);
         await api('POST', `/api/groups/${groupId}/members`, payload);
         if (items.some(it => !it.nodeId && it.dirs.some(d => d.path.trim()))) void actions.loadRecentDirs();
         onClose();

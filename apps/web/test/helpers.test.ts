@@ -22,7 +22,7 @@ const { preview, sortGroups } = await import('../src/GroupList.tsx');
 const {
   buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
   roleFileProblems, roleModelIssue, sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
-  validatePendingAgentDetailed,
+  validatePendingAgentDetailed, validatePendingHuman,
 } = await import('../src/member-draft.ts');
 const { assignFolderColors, computeFolderCodes } = await import('../src/folder-ui.ts');
 
@@ -374,6 +374,67 @@ test('member-draft: decoupled role model validation, file vs model problems, and
   assert.equal(memberDescription({ description: '', def: { id: 'git', scope: 'builtin', modelId: 'm', description: '默认说明', access: 'write', avatar: '' } }), '');
   assert.equal(memberDescription({ description: '裸模型说明', def: null }), '裸模型说明');
   assert.equal(memberDescription({ description: null, def: null }), '');
+  // Human members: per-group override wins over account-level userDescription; explicit '' hides it.
+  assert.equal(memberDescription({ description: null, userDescription: '游戏策划', def: null }), '游戏策划');
+  assert.equal(memberDescription({ description: '本群负责战斗表', userDescription: '游戏策划', def: null }), '本群负责战斗表');
+  assert.equal(memberDescription({ description: '', userDescription: '游戏策划', def: null }), '');
+});
+
+test('member-draft: human nicknames, per-group descriptions, validation, and payload serialization', () => {
+  const humanA = { userId: 'u-a', accountName: 'A', name: '策划A', baseDescription: '游戏策划', description: '负责战斗与配置表' };
+  const humanB = { userId: 'u-b', accountName: 'B', name: 'B', baseDescription: '客户端开发', description: '客户端开发' };
+  const humanC = { userId: 'u-c', accountName: 'C', name: 'C', baseDescription: '测试', description: '' };
+
+  // Validation: valid nickname & description pass; reserved/bad/duplicate/too-long fail cleanly.
+  const baseOpts = {
+    existingMemberNames: new Set(['已存在成员']),
+    allHumans: [humanA, humanB],
+    allItems: [{ uid: 'a1', name: '服务端' }],
+  };
+  assert.deepEqual(validatePendingHuman(humanA, baseOpts), []);
+  assert.match(validatePendingHuman({ ...humanA, name: '所有人' }, baseOpts)[0] ?? '', /@所有人/);
+  assert.match(validatePendingHuman({ ...humanA, name: '策划 A' }, baseOpts)[0] ?? '', /空格|@/);
+  assert.match(validatePendingHuman({ ...humanA, name: 'B' }, baseOpts)[0] ?? '', /已有同名/);
+  assert.match(validatePendingHuman({ ...humanA, name: '服务端' }, baseOpts)[0] ?? '', /重名/);
+  assert.match(validatePendingHuman({ ...humanA, name: '已存在成员' }, baseOpts)[0] ?? '', /已经有叫/);
+  assert.match(validatePendingHuman({ ...humanA, name: '胖虫-服务端' }, { ...baseOpts, existingMemberNames: new Set(), creatorName: '胖虫-服务端' })[0] ?? '', /你的本群昵称/);
+  assert.match(validatePendingAgentDetailed(
+    { uid: 'a1', name: '胖虫-服务端', nodeId: null },
+    { existingMemberNames: new Set(), creatorName: '胖虫-服务端', selectedHumanNames: new Set(), allItems: [{ uid: 'a1', name: '胖虫-服务端' }] },
+  ).nameError ?? '', /你的本群昵称/);
+  assert.match(validatePendingHuman({ ...humanA, description: 'x'.repeat(201) }, baseOpts)[0] ?? '', /200/);
+
+  // buildMembersPayload with PendingHumanDraft[]: emits `humans` with only changed nickname/description.
+  const addPayload = buildMembersPayload([], [humanA, humanB, humanC]);
+  assert.deepEqual(addPayload, {
+    userIds: [],
+    agents: [],
+    humans: [
+      { userId: 'u-a', name: '策划A', description: '负责战斗与配置表' },
+      { userId: 'u-b' },
+      { userId: 'u-c', description: '' },
+    ],
+  });
+
+  // buildCreateGroupMembersPayload with creator override + PendingHumanDraft[].
+  const createPayload = buildCreateGroupMembersPayload([], [humanA, humanB], null, {
+    accountName: '胖虫', name: '胖虫-服务端', baseDescription: '后端', description: '负责服务端联调',
+  });
+  assert.deepEqual(createPayload, {
+    humans: [
+      { userId: 'u-a', name: '策划A', description: '负责战斗与配置表' },
+      { userId: 'u-b' },
+    ],
+    creatorName: '胖虫-服务端',
+    creatorDescription: '负责服务端联调',
+  });
+  // Unchanged creator nickname & description are omitted cleanly.
+  assert.deepEqual(
+    buildCreateGroupMembersPayload([], [], null, {
+      accountName: '胖虫', name: '胖虫', baseDescription: '后端', description: '后端',
+    }),
+    {},
+  );
 });
 
 test('folder-ui: disambiguated monograms and distinct auto color assignment', () => {

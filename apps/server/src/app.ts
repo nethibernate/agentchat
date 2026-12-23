@@ -344,7 +344,12 @@ export async function buildApp(opts: AppOptions) {
   const serverId = randomUUID();
 
   // ---- auth, invites, users, LAN share ----
-  registerAuthRoutes(app, { auth, hub, share, throttle, cookieName: COOKIE, serverId, localIp: local, checkThrottle, setSession, requireUser, requireOwner });
+  registerAuthRoutes(app, {
+    auth, hub, share, throttle, cookieName: COOKIE, serverId, localIp: local, checkThrottle, setSession, requireUser, requireOwner,
+    onUserProfileChanged: userId => {
+      for (const gid of store.groupIdsForUser(userId)) hub.groupChanged(gid);
+    },
+  });
 
   // ---- AI member definitions ----
   registerDefRoutes(app, { store, library, models, nodes, requireUser });
@@ -531,6 +536,12 @@ export async function buildApp(opts: AppOptions) {
     };
   };
 
+  const humanInputItem = z.object({
+    userId: z.string().min(1),
+    name: name.optional(),
+    description: z.string().trim().max(200).nullable().optional(),
+  });
+
   const agentInputItem = z.object({
     id: z.string().optional(),
     def: z.string().optional(),
@@ -649,8 +660,11 @@ export async function buildApp(opts: AppOptions) {
       agents: z.array(agentInputItem).max(20).optional(),
       // Optional index into `agents` designating the initial group owner (supports both roles and bare models).
       ownerIndex: z.number().int().min(0).optional(),
-      // Optional initial human colleagues to invite at creation time.
+      // Optional initial human colleagues to invite at creation time (`humans` supports per-group nickname & description).
       userIds: z.array(z.string()).max(50).optional(),
+      humans: z.array(humanInputItem).max(50).optional(),
+      creatorName: name.optional(),
+      creatorDescription: z.string().trim().max(200).nullable().optional(),
       starterDocs: z.boolean().default(false),
       requirement: z.string().max(DOC_LIMITS.body).default(''),
     }).parse(req.body);
@@ -670,18 +684,24 @@ export async function buildApp(opts: AppOptions) {
       throw new HttpError(400, `分支名不对：${body.featureBranch}`);
     }
 
-    const plannedNames = new Set<string>([user.name]);
+    const creatorDisplayName = body.creatorName ?? user.name;
+    const plannedNames = new Set<string>([creatorDisplayName]);
     const seenUserIds = new Set<string>([user.id]);
-    const invitedUsers: { id: string; name: string; role: User['role'] }[] = [];
-    for (const uid of body.userIds ?? []) {
-      if (seenUserIds.has(uid)) continue;
-      seenUserIds.add(uid);
-      const u = auth.getUser(uid);
+    const invitedUsers: { id: string; name: string; description?: string | null; userDescription?: string }[] = [];
+    const humanSpecs: { userId: string; name?: string; description?: string | null }[] = [
+      ...(body.humans ?? []),
+      ...(body.userIds ?? []).map(userId => ({ userId })),
+    ];
+    for (const h of humanSpecs) {
+      if (seenUserIds.has(h.userId)) continue;
+      seenUserIds.add(h.userId);
+      const u = auth.getUser(h.userId);
       if (!u) throw new HttpError(400, '用户不存在');
       if (u.disabled) throw new HttpError(400, `${u.name} 的账号已停用`);
-      if (plannedNames.has(u.name)) throw new HttpError(409, `群里已经有叫 ${u.name} 的成员`);
-      plannedNames.add(u.name);
-      invitedUsers.push({ id: u.id, name: u.name, role: u.role });
+      const displayName = h.name ?? u.name;
+      if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
+      plannedNames.add(displayName);
+      invitedUsers.push({ id: u.id, name: displayName, ...(h.description !== undefined ? { description: h.description } : {}), userDescription: u.description ?? '' });
     }
 
     const validateEffort = (model: AgentModel, effort?: string, defEffort?: string) => {
@@ -745,17 +765,21 @@ export async function buildApp(opts: AppOptions) {
 
     const id = store.createGroup({
       folderId: body.folderId, name: body.name, permission: body.permission, collabFlow: body.collabFlow, featureBranch: body.featureBranch,
-    }, user);
+    }, {
+      id: user.id, name: user.name, displayName: creatorDisplayName,
+      ...(body.creatorDescription !== undefined ? { description: body.creatorDescription } : {}),
+      userDescription: user.description ?? '',
+    });
     const realFallbackBranch = body.featureBranch?.trim() || `agentchat/${id.slice(0, 8)}/group`;
     const fixBranch = (ds: MemberDirPlan[]) => ds.map(d => (d.mode === 'branch' && !body.featureBranch?.trim() && d.branch === tempBranch ? { ...d, branch: realFallbackBranch } : d));
 
     const msgs = store.listMessages(id, null, 1);
+    const me = store.memberForUser(id, user.id)!;
     if (body.starterDocs || body.requirement.trim()) {
       const docs = body.starterDocs ? starterDocs(body.requirement) : [{ path: REQUIREMENT_DOC, body: body.requirement }];
-      for (const d of docs) store.writeDoc(id, d.path, d.body, body.starterDocs ? '骨架' : '建群时写的需求', user.name);
-      msgs.push(store.systemNotice(id, `📄 ${user.name} 建好了资料：${docs.map(d => d.path).join('、')}。${body.requirement.trim() ? '需求已经写进 需求.md，' : ''}各方按资料对齐推进`, []));
+      for (const d of docs) store.writeDoc(id, d.path, d.body, body.starterDocs ? '骨架' : '建群时写的需求', me.name);
+      msgs.push(store.systemNotice(id, `📄 ${me.name} 建好了资料：${docs.map(d => d.path).join('、')}。${body.requirement.trim() ? '需求已经写进 需求.md，' : ''}各方按资料对齐推进`, []));
     }
-    const me = store.memberForUser(id, user.id)!;
     if (invitedUsers.length) {
       msgs.push(...store.addHumans(id, invitedUsers, me));
     }
@@ -870,7 +894,7 @@ export async function buildApp(opts: AppOptions) {
     if (body.permission !== undefined && body.permission !== store.permission(id)) {
       msgs.push(store.setPermission(id, body.permission, actor));
       hub.groupChanged(id, msgs.splice(0));
-      runner.permissionChanged(id, body.permission, user.name);
+      runner.permissionChanged(id, body.permission, actor.name);
     }
     if (sharedChanged) hub.groupChanged(id, msgs);
     else if (body.folderId !== undefined) hub.send(user.id, { type: 'group.upserted', group: store.getGroup(id, user.id) });
@@ -887,24 +911,34 @@ export async function buildApp(opts: AppOptions) {
     const actor = requireMember(id, user);
     const body = z.object({
       userIds: z.array(z.string()).default([]),
+      humans: z.array(humanInputItem).max(50).default([]),
       agents: z.array(agentInputItem).default([]),
-    }).refine(b => b.userIds.length + b.agents.length > 0, '至少选择一个成员').parse(req.body);
-    if (body.userIds.length > 0 && !isGroupAdmin(id, user)) {
+    }).refine(b => b.userIds.length + b.humans.length + b.agents.length > 0, '至少选择一个成员').parse(req.body);
+    if ((body.userIds.length + body.humans.length) > 0 && !isGroupAdmin(id, user)) {
       throw new HttpError(403, '只有群创建者或管理员可以邀请同事进群');
     }
-    const users = body.userIds.map(uid => {
-      const u = auth.getUser(uid);
+    const gCur = store.getGroup(id, user.id);
+    const seenInviteIds = new Set<string>();
+    const existingNames = new Set(gCur.members.map(m => m.name));
+    const users: { id: string; name: string; description?: string | null; userDescription?: string }[] = [];
+    const humanSpecs: { userId: string; name?: string; description?: string | null }[] = [
+      ...body.humans,
+      ...body.userIds.map(userId => ({ userId })),
+    ];
+    for (const h of humanSpecs) {
+      if (seenInviteIds.has(h.userId)) continue;
+      seenInviteIds.add(h.userId);
+      const u = auth.getUser(h.userId);
       if (!u) throw new HttpError(400, '用户不存在');
       if (u.disabled) throw new HttpError(400, `${u.name} 的账号已停用`);
-      return { id: u.id, name: u.name, role: u.role };
-    });
-    const gCur = store.getGroup(id, user.id);
-    for (const u of users) {
-      if (gCur.members.some(m => m.userId !== u.id && m.name === u.name)) {
-        throw new HttpError(409, `群里已经有叫 ${u.name} 的成员，请先移出或改名后再邀请`);
+      if (gCur.members.some(m => m.userId === u.id)) continue;
+      const displayName = h.name ?? u.name;
+      if (existingNames.has(displayName)) {
+        throw new HttpError(409, `群里已经有叫 ${displayName} 的成员，请先移出或改名后再邀请`);
       }
+      existingNames.add(displayName);
+      users.push({ id: u.id, name: displayName, ...(h.description !== undefined ? { description: h.description } : {}), userDescription: u.description ?? '' });
     }
-    const existingNames = new Set([...gCur.members.map(m => m.name), ...users.map(u => u.name)]);
     const fallbackBranch = gCur.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
     const baseProjDirs = groupProjectDirs(id);
     const resolvedAgents: { a: z.infer<typeof agentInputItem>; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
@@ -945,6 +979,7 @@ export async function buildApp(opts: AppOptions) {
     const { id, memberId } = z.object({ id: z.string(), memberId: z.string() }).parse(req.params);
     const actor = requireMember(id, user);
     const body = z.object({
+      name: name.optional(),
       description: z.string().trim().max(500).nullable().optional(),
       effort: z.string().optional(),
       dirs: z.array(dirInputItem).max(20).optional(),
@@ -953,7 +988,30 @@ export async function buildApp(opts: AppOptions) {
       groupBudgetUsd: z.number().min(0).max(10_000).optional(),
     }).refine(b => Object.values(b).some(v => v !== undefined), '至少修改一项').parse(req.body);
     const target = store.getMember(id, memberId);
-    if (target.kind !== 'agent') throw new HttpError(400, '只能修改 AI 成员的设置');
+    if (target.kind === 'human') {
+      const hasAiField = body.effort !== undefined || body.dirs !== undefined
+        || body.ceiling !== undefined || body.shareDiff !== undefined || body.groupBudgetUsd !== undefined;
+      if (hasAiField) throw new HttpError(400, '人类成员只能修改群内昵称和本群说明');
+      if (body.description !== undefined && body.description !== null && body.description.length > 200) {
+        throw new HttpError(400, '成员说明不能超过 200 字');
+      }
+      const canEditHuman = target.userId === user.id || isGroupAdmin(id, user);
+      if (!canEditHuman) throw new HttpError(403, '只有本人、群创建者或管理员可以修改成员的群内昵称和说明');
+      if (body.name !== undefined && body.name !== target.name && store.members(id).some(m => m.id !== memberId && m.name === body.name)) {
+        throw new HttpError(409, `群里已经有叫 ${body.name} 的成员`);
+      }
+      const msgs: Message[] = [];
+      if (body.name !== undefined) {
+        const notice = store.renameHumanMember(id, memberId, body.name, actor);
+        if (notice) msgs.push(notice);
+      }
+      if (body.description !== undefined) {
+        store.setMemberDescription(id, memberId, body.description);
+      }
+      hub.groupChanged(id, msgs);
+      return { group: store.getGroup(id, user.id) };
+    }
+    if (body.name !== undefined) throw new HttpError(400, 'AI 成员进群后暂不支持修改名称');
     const mNodeId = store.nodeOfMember(memberId);
     const canEditMember = user.role === 'owner' || target.agentOwnerId === user.id;
     if (!canEditMember) throw new HttpError(403, '只有这个 AI 的主人或创建者可以修改它的设置');
@@ -1011,7 +1069,7 @@ export async function buildApp(opts: AppOptions) {
         ...(body.groupBudgetUsd !== undefined ? { groupBudgetUsd: body.groupBudgetUsd } : {}),
       });
       if (body.groupBudgetUsd !== undefined) runner.budgetChanged(id);
-      if (body.ceiling !== undefined) runner.permissionChanged(id, store.permission(id), user.name);
+      if (body.ceiling !== undefined) runner.permissionChanged(id, store.permission(id), actor.name);
     }
     hub.groupChanged(id, msgs);
     return { group: store.getGroup(id, user.id) };
@@ -1195,7 +1253,7 @@ export async function buildApp(opts: AppOptions) {
     }).parse(req.body);
     const card = store.approvalMessage(approvalId);
     if (!card) throw new HttpError(404, '审批不存在');
-    requireMember(card.groupId, user);
+    const actor = requireMember(card.groupId, user);
     // An AI's requests are its owner's to decide, nobody else's.
     if (!store.approversFor(card.groupId, card.meta.approval!.memberId).includes(user.id)) {
       throw new HttpError(403, '这个请求只能由这个 AI 的主人处理');
@@ -1203,7 +1261,7 @@ export async function buildApp(opts: AppOptions) {
     // "Always allow" adds a rule for every AI in the group: the creator's call.
     if (always && user.role !== 'owner') throw new HttpError(403, '只有创建者可以设置整个群的始终允许');
     if (edits && !card.meta.approval?.spec) throw new HttpError(400, '这个审批没有可以修改的设定');
-    const msg = runner.decide(approvalId, allow, user.name, !!always, requireMember(card.groupId, user), edits);
+    const msg = runner.decide(approvalId, allow, actor.name, !!always, actor, edits);
     if (!msg) throw new HttpError(409, '这个审批已经处理过或已失效');
     return { message: msg };
   });

@@ -224,8 +224,14 @@ export interface Member {
   def: MemberDef | null;  // agents added from an AI member definition file
   context: ContextUse | null; // agents: how full the session was after its last turn
   duty: string;           // what this member is responsible for in this group (set by the owner, '' = not said)
+  description?: string | null; // agents: optional per-group specialty override (works for roles & bare models; null = follow role default)
   avatar: string;         // agents: what their face shows — a library avatar id (see AVATARS), a short text or emoji, or '' for initials
 }
+
+// Effective specialty description for an AI member inside a group:
+// explicit per-group override wins over the role definition's default.
+export const memberDescription = (m: Pick<Member, 'description' | 'def'>): string =>
+  (m.description !== undefined && m.description !== null ? m.description : (m.def?.description ?? ''));
 
 // window 100 means the runtime only reports a percentage (Kiro).
 export interface ContextUse { used: number; window: number; at: number }
@@ -308,7 +314,9 @@ export interface AgentDefInfo {
   access: Access;
   avatar: string;
   instructions: string;       // the Markdown body
-  problems: string[];         // cannot be used until fixed
+  problems: string[];         // cannot be used automatically until fixed (fileProblems + modelProblem)
+  fileProblems?: string[];    // structural errors in the .md file itself (bad YAML / invalid name)
+  modelProblem?: string | null; // default model missing/unavailable on target host (can still join by picking another model)
   warnings: string[];
   shadowedBy: DefScope | null; // a definition with the same id elsewhere wins
 }

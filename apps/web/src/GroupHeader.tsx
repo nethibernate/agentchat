@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { canManageGroup, MAX_AGENT_ROUNDS, PERMISSION_TIERS, type Group, type Member, type Message } from '@agentchat/shared';
+import { canManageGroup, MAX_AGENT_ROUNDS, memberDescription, PERMISSION_TIERS, type Group, type Member, type Message } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { liveStep } from './Process.tsx';
@@ -255,12 +255,13 @@ function CrewCard({ g, m, messages, asks }: { g: Group; m: Member; messages: Mes
   const pct = c ? (c.window === 100 ? c.used : Math.round((c.used / c.window) * 100)) : null;
   const sub = [m.def?.modelId ?? m.model ?? m.name, m.effort, m.def?.access === 'read' ? '只读' : null].filter(Boolean).join(' · ');
   const now = live ?? st.text;
+  const about = m.duty || memberDescription(m);
   return (
     <div className={`crew-card ${ask ? 'ask' : ''} ${m.state === 'busy' ? 'busy' : ''}`}>
       {owner && <span className="crew-crown"><Icon name="crown" />群主</span>}
       <div className="crew-top">
         <Avatar m={m} size="sm" />
-        <div className="crew-id" title={m.duty ? `${m.name}：${m.duty}` : m.name}><b>{m.name}</b><small>{sub}</small></div>
+        <div className="crew-id" title={about ? `${m.name}：${about}` : m.name}><b>{m.name}</b><small>{sub}</small></div>
         {m.state === 'busy' && !ask && <button className="icon-btn crew-stop" title={`停止 ${m.name}`} onClick={() => stopAgent(g.id, m.id)}><Icon name="stop" /></button>}
       </div>
       {ask ? <>

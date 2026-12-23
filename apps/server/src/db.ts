@@ -580,6 +580,11 @@ const MIGRATIONS: string[] = [
   ALTER TABLE group_folders ADD COLUMN color TEXT;
   ALTER TABLE group_folders ADD COLUMN icon TEXT;
   `,
+  // v33 → v34: optional per-group AI member specialty description override
+  // (works for both role-based AIs and bare models; NULL = follow role default).
+  `
+  ALTER TABLE members ADD COLUMN description TEXT;
+  `,
 ];
 
 export function openDb(file: string): DB {

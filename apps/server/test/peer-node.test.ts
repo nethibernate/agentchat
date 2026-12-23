@@ -243,12 +243,20 @@ function describePeerHubTests() {
       const hubOwnerId = ownerUsers.find(u => u.role === 'owner')!.id;
       const addH = await bob.req('POST', `/api/groups/${gid}/members`, { userIds: [hubOwnerId] });
       assert.equal(addH.status, 200, JSON.stringify(addH.data));
+      // Add an AI member with a 450-char description (>300): remote triage.run must succeed without ZodError fail-open.
+      const longDesc = '负责客户端仓库拉取与配置表同步：' + '配置表'.repeat(140);
+      assert.ok(longDesc.length > 350 && longDesc.length <= 500);
+      const addAi = await bob.req('POST', `/api/groups/${gid}/members`, {
+        agents: [{ id: 'claude-haiku-5.5', name: '客户端同步', description: longDesc, nodeId }],
+      });
+      assert.equal(addAi.status, 200, JSON.stringify(addAi.data));
 
       // 1. Un-@ human chat → remote node triage says PASS (join: false) → owner AI stays quiet, cost counted.
       await bob.req('POST', `/api/groups/${gid}/messages`, { body: '中午吃啥？' });
       await new Promise(r => setTimeout(r, 200));
       assert.equal(triageCalls.length, 1, 'triage should have been forwarded to Bob node');
       assert.equal(ownerAdapter.turns.length, 0, 'PASS verdict should not wake owner AI');
+      assert.ok(triageCalls[0]!.agents[0]!.about.length <= 200 && triageCalls[0]!.agents[0]!.about.startsWith('负责客户端仓库拉取'));
 
       // 2. Un-@ human chat → remote node triage says JOIN → owner AI wakes on Bob's node!
       verdict = { join: true, reason: '需要 AI 处理任务', costUsd: 0.01 };
@@ -361,6 +369,7 @@ function describePeerHubTests() {
       ALTER TABLE groups DROP COLUMN max_rounds;
       ALTER TABLE groups DROP COLUMN budget_custom;
       ALTER TABLE groups DROP COLUMN turn_budget_custom;
+      ALTER TABLE members DROP COLUMN description;
       CREATE TABLE group_folders_v30 (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,

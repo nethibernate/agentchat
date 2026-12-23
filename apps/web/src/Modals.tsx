@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, FolderColor, Group, GroupFolder, Member, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
-import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, FOLDER_COLORS, PERMISSION_TIERS, type PermissionTier } from '@agentchat/shared';
+import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, FOLDER_COLORS, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
 import { assignFolderColors, computeFolderCodes, FOLDER_COLOR_LABELS, FOLDER_EMOJIS } from './folder-ui.ts';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
@@ -10,9 +10,9 @@ import { Icon } from './Icon.tsx';
 import { desktop } from './desktop.ts';
 import { TagChips } from './Models.tsx';
 import {
-  buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
-  sameDirPath, serializeDirDrafts, suggestMemberName, toDirDrafts, validatePendingAgent,
-  type DirDraft, type GuardrailDraft, type PendingAgentDraft,
+  buildCreateGroupMembersPayload, buildMembersPayload, cleanOneLineDesc, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
+  roleFileProblems, roleModelIssue, sameDirPath, serializeDirDrafts, suggestMemberName, toDirDrafts,
+  validatePendingAgentDetailed, type DirDraft, type GuardrailDraft, type PendingAgentDraft, type PendingAgentValidation,
 } from './member-draft.ts';
 export { serializeDirDrafts, toDirDrafts, type DirDraft, type GuardrailDraft } from './member-draft.ts';
 
@@ -321,8 +321,12 @@ export function GuardrailsEditor({
   );
 }
 
-// A definition that can join a group right now.
-const usableDef = (d: AgentDefInfo) => !d.problems.length && !!d.model;
+// A role whose .md file itself is valid can always be added to the workbench
+// (if its default model is missing/unavailable, the right pane flags it red until reassigned).
+const canAddRoleDef = (d: AgentDefInfo) => roleFileProblems(d).length === 0;
+// Auto-seeding Captain on create-group only happens when Captain's default model is ready right away.
+const autoSeedUsable = (d: AgentDefInfo, availModelIds?: ReadonlySet<string>) =>
+  canAddRoleDef(d) && !roleModelIssue(d, availModelIds);
 // Guard Enter shortcuts against Chinese/Japanese/Korean IME composition confirmation.
 const isIme = (e: React.KeyboardEvent) => e.nativeEvent.isComposing || e.keyCode === 229;
 
@@ -439,6 +443,7 @@ function MemberWorkbench({
       return;
     }
     const params = new URLSearchParams();
+    params.set('strictModel', '1');
     if (groupId && isOwner && !targetNodeId) params.set('groupId', groupId);
     if (targetNodeId) params.set('nodeId', targetNodeId);
     const q = params.toString();
@@ -490,9 +495,22 @@ function MemberWorkbench({
   const targetNode = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
   const currentDefs = targetKey in defsByNode ? defsByNode[targetKey]! : null;
 
+  const catalogFor = (nodeId: string | null): Catalog & { loaded?: boolean } =>
+    nodeId ? (nodeCatalogs[nodeId] ?? { models: [], runtimes: [], loaded: false }) : hubCatalog;
+  const catalogLoadedFor = (nodeId: string | null): boolean =>
+    nodeId ? (nodeId in nodeCatalogs && nodeCatalogs[nodeId] !== null) : !!hubCatalog.loaded;
+  const availModelsFor = (nodeId: string | null) => {
+    const c = catalogFor(nodeId);
+    return c.models.filter(m => c.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
+  };
+  const availModelIdsFor = (nodeId: string | null): ReadonlySet<string> | undefined =>
+    catalogLoadedFor(nodeId) ? new Set(availModelsFor(nodeId).map(m => m.id)) : undefined;
+
   // In create mode, auto-seed usable built-in Captain as the default owner before
   // the user touches the cart; switching target computers before editing the cart
   // smoothly follows the selected computer so Captain never stays stuck on an old host.
+  const activeAvailIds = availModelIdsFor(targetNodeId);
+  const activeAvailKey = activeAvailIds ? [...activeAvailIds].sort().join('\0') : '';
   useEffect(() => {
     if (mode !== 'create' || !nodeInitDone || cartTouched.current) return;
     if (!canAddAi) {
@@ -514,7 +532,7 @@ function MemberWorkbench({
       return;
     }
     const captain = currentDefs.find(a => a.id === CAPTAIN_DEF);
-    const usable = !!(captain && usableDef(captain));
+    const usable = !!(captain && autoSeedUsable(captain, activeAvailIds));
     if (!usable) {
       if (autoSeedSig.current !== null && !autoSeedSig.current.startsWith(`${targetKey}\0`)) {
         autoSeedSig.current = null;
@@ -536,9 +554,13 @@ function MemberWorkbench({
       nodeId: targetNodeId,
       name: suggestMemberName(captain.name, me.name, taken),
       baseName: captain.name,
+      baseDescription: cleanOneLineDesc(captain.description),
+      description: cleanOneLineDesc(captain.description),
       avatar: captain.avatar,
       access: captain.access,
       defModel: captain.model ?? '',
+      defModelWanted: '',
+      defModelProblem: '',
       defEffort: captain.effort ?? '',
       modelId: '',
       effort: '',
@@ -553,7 +575,7 @@ function MemberWorkbench({
     setItems([draft]);
     setOwnerUid(uid);
     setActiveUid(uid);
-  }, [mode, nodeInitDone, canAddAi, targetKey, targetNodeId, currentDefs, me.name, nodes]);
+  }, [mode, nodeInitDone, canAddAi, targetKey, targetNodeId, currentDefs, me.name, nodes, activeAvailKey]);
 
   // Keep activeUid & ownerUid valid whenever items are removed.
   useEffect(() => {
@@ -565,12 +587,6 @@ function MemberWorkbench({
     }
   }, [items, activeUid, ownerUid]);
 
-  const catalogFor = (nodeId: string | null): Catalog & { loaded?: boolean } =>
-    nodeId ? (nodeCatalogs[nodeId] ?? { models: [], runtimes: [], loaded: false }) : hubCatalog;
-  const availModelsFor = (nodeId: string | null) => {
-    const c = catalogFor(nodeId);
-    return c.models.filter(m => c.runtimes.find(r => r.runtime === m.runtime)?.available !== false);
-  };
   const quickDirsFor = (nodeId: string | null) => {
     const groupDirs = members.flatMap(m => (m.kind === 'agent' && (m.nodeId ?? null) === (nodeId ?? null) ? (m.dirs ?? []).map(d => d.path) : []));
     const cartDirs = items.flatMap(x => ((x.nodeId ?? null) === (nodeId ?? null) ? x.dirs.map(d => d.path.trim()).filter(Boolean) : []));
@@ -585,7 +601,7 @@ function MemberWorkbench({
   const activeCatalog = catalogFor(targetNodeId);
   const sections = modelSections(activeCatalog);
   const q = search.trim().toLowerCase();
-  const filteredDefs = (currentDefs ?? []).filter(d => !q || d.name.toLowerCase().includes(q) || d.description.toLowerCase().includes(q) || (d.model ?? '').toLowerCase().includes(q));
+  const filteredDefs = (currentDefs ?? []).filter(d => !q || d.name.toLowerCase().includes(q) || d.description.toLowerCase().includes(q) || (d.model ?? '').toLowerCase().includes(q) || d.models.some(m => m.toLowerCase().includes(q)));
   const filteredSections = sections
     .map(s => ({ ...s, models: s.models.filter(m => !q || m.id.toLowerCase().includes(q) || m.client.toLowerCase().includes(q) || (m.provider ?? '').toLowerCase().includes(q) || (m.note ?? '').toLowerCase().includes(q)) }))
     .filter(s => !q || s.models.length > 0);
@@ -598,10 +614,11 @@ function MemberWorkbench({
   const activeAvailModels = availModelsFor(targetNodeId);
 
   const addRole = (d: AgentDefInfo) => {
-    if (!canAddAi || !usableDef(d)) return;
+    if (!canAddAi || !canAddRoleDef(d)) return;
     cartTouched.current = true;
     const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
     const uid = `ag-${uidSeq.current++}`;
+    const modelWarn = roleModelIssue(d, availModelIdsFor(targetNodeId));
     const preDirs: DirDraft[] = (!targetNodeId && d.scope === 'project' && d.dir)
       ? [{ path: d.dir, access: (d.access === 'read' ? 'read' : 'write') as DirAccess, mode: 'direct' as DirMode, branch: '', sparse: '' }]
       : [];
@@ -614,9 +631,13 @@ function MemberWorkbench({
         nodeId: targetNodeId,
         name: suggestMemberName(d.name, me.name, taken),
         baseName: d.name,
+        baseDescription: cleanOneLineDesc(d.description),
+        description: cleanOneLineDesc(d.description),
         avatar: d.avatar,
         access: d.access,
-        defModel: d.model ?? '',
+        defModel: modelWarn ? '' : (d.model ?? ''),
+        defModelWanted: d.models.join(' / ') || (d.model ?? ''),
+        defModelProblem: modelWarn ?? '',
         defEffort: d.effort ?? '',
         modelId: '',
         effort: '',
@@ -647,9 +668,13 @@ function MemberWorkbench({
         nodeId: targetNodeId,
         name: suggestMemberName(m.id, me.name, taken),
         baseName: m.id,
+        baseDescription: '',
+        description: '',
         avatar: '',
         access: 'write',
         defModel: m.id,
+        defModelWanted: '',
+        defModelProblem: '',
         defEffort: '',
         modelId: m.id,
         effort: m.defaultEffort ?? '',
@@ -749,22 +774,45 @@ function MemberWorkbench({
     )));
   };
 
-  const errorsByUid = new Map<string, string[]>();
+  // Derive live effective default model per role card (auto-heals even for background
+  // computer cards as soon as that computer's catalog finishes probing) and run full validation.
+  const liveRoleMeta = (it: PendingAgentDraft) => {
+    const itAvailIds = availModelIdsFor(it.nodeId);
+    if (it.kind !== 'role') return { effDefModel: it.defModel, effDefProblem: it.defModelProblem ?? '', itAvailIds };
+    const liveDef = defsByNode[it.nodeId ?? '']?.find(d => d.id === it.sourceId);
+    if (!liveDef) return { effDefModel: it.defModel, effDefProblem: it.defModelProblem ?? '', itAvailIds };
+    if (catalogLoadedFor(it.nodeId)) {
+      const picked = pickModelForDef(availModelsFor(it.nodeId), () => true, liveDef.models, liveDef.tier);
+      if (picked) return { effDefModel: picked.id, effDefProblem: '', itAvailIds };
+      const problem = liveDef.modelProblem
+        || (liveDef.models.length ? `默认模型「${liveDef.models.join('、')}」在当前电脑不可用，请重新选择` : '当前电脑没有可用的默认模型，请手动选择');
+      return { effDefModel: '', effDefProblem: problem, itAvailIds };
+    }
+    const issue = roleModelIssue(liveDef, undefined);
+    return { effDefModel: issue ? '' : (liveDef.model ?? ''), effDefProblem: issue ?? '', itAvailIds };
+  };
+
+  const validationByUid = new Map<string, PendingAgentValidation>();
   for (const it of items) {
-    errorsByUid.set(it.uid, validatePendingAgent(it, {
-      existingMemberNames,
-      selectedHumanNames,
-      allItems: items,
-      onlineNodeIds,
-      nodeNameOf: id => nodeNameOf(id),
-    }));
+    const { effDefModel, effDefProblem, itAvailIds } = liveRoleMeta(it);
+    validationByUid.set(it.uid, validatePendingAgentDetailed(
+      { ...it, defModel: effDefModel, defModelProblem: effDefProblem },
+      {
+        existingMemberNames,
+        selectedHumanNames,
+        allItems: items,
+        onlineNodeIds,
+        nodeNameOf: id => nodeNameOf(id),
+        availableModelIds: itAvailIds,
+      },
+    ));
   }
-  const errorCount = [...errorsByUid.values()].filter(e => e.length > 0).length;
+  const errorCount = [...validationByUid.values()].filter(v => v.errors.length > 0).length;
 
   const { busy, error, run } = useSubmit(async () => {
-    const firstBad = items.find(x => (errorsByUid.get(x.uid)?.length ?? 0) > 0);
+    const firstBad = items.find(x => (validationByUid.get(x.uid)?.errors.length ?? 0) > 0);
     if (firstBad) {
-      const msg = errorsByUid.get(firstBad.uid)![0]!;
+      const msg = validationByUid.get(firstBad.uid)!.errors[0]!;
       setActiveUid(firstBad.uid);
       setNarrowTab('cart');
       setLocalError(`请先修正「${firstBad.name.trim() || firstBad.baseName}」：${msg}`);
@@ -792,7 +840,7 @@ function MemberWorkbench({
     if (e.key !== 'Enter' || isIme(e) || !canAddAi) return;
     e.preventDefault();
     if (leftTab === 'roles') {
-      const hit = filteredDefs.find(usableDef);
+      const hit = filteredDefs.find(canAddRoleDef);
       if (hit) addRole(hit);
     } else if (leftTab === 'models') {
       const hit = filteredSections.find(s => s.available && s.models.length > 0)?.models[0];
@@ -880,24 +928,33 @@ function MemberWorkbench({
               currentDefs === null ? <div className="muted small wb-empty-pad">读取角色库…</div> : (
                 <div className="wb-pick-list">
                   {filteredDefs.map(d => {
-                    const usable = usableDef(d);
+                    const fileErrs = roleFileProblems(d);
+                    const canAdd = fileErrs.length === 0;
+                    const modelWarn = canAdd ? roleModelIssue(d, activeAvailIds) : null;
                     const cnt = roleCountOf(d.id);
                     const taken = existingMemberNames.has(d.name);
                     return (
-                      <div key={d.id} className={`wb-pick-item ${cnt ? 'picked' : ''} ${usable ? '' : 'off'}`}
-                        title={usable ? (taken ? `${d.description}\n群里已有同名成员，加入后自动建议新名字` : d.description) : d.problems.join('；')}>
+                      <div key={d.id} className={`wb-pick-item ${cnt ? 'picked' : ''} ${canAdd ? '' : 'off'}`}
+                        title={!canAdd ? fileErrs.join('；') : [d.description, modelWarn ? `⚠ ${modelWarn}（可先加入，在右侧改选模型）` : '', taken ? '群里已有同名成员，加入后自动建议新名字' : ''].filter(Boolean).join('\n')}>
                         <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
                         <div className="wb-pick-info">
                           <div className="wb-pick-title">
                             <b>{d.name}</b>
                             {mode === 'create' && d.id === CAPTAIN_DEF && d.scope === 'builtin' && <span className="tag owner">推荐群主</span>}
                             {d.access === 'read' && <span className="tag">只读</span>}
+                            {modelWarn && <span className="tag warn">需选模型</span>}
                             {taken && <span className="tag warn">已有同名</span>}
                             <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
                           </div>
-                          <small>{usable ? `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.description ? ' · ' + d.description : ''}` : `不可用：${d.problems[0]}`}</small>
+                          <small>
+                            {!canAdd
+                              ? `文件有误：${fileErrs[0]}`
+                              : modelWarn
+                                ? `默认模型不可用（加入后改选）${d.description ? ` · ${d.description}` : ''}`
+                                : `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.description ? ' · ' + d.description : ''}`}
+                          </small>
                         </div>
-                        <button type="button" className={`btn sm ${cnt ? 'wb-added-btn' : 'ghost'}`} disabled={!usable} onClick={() => addRole(d)}>
+                        <button type="button" className={`btn sm ${cnt ? 'wb-added-btn' : 'ghost'}`} disabled={!canAdd} onClick={() => addRole(d)}>
                           {cnt ? `＋再加 (${cnt})` : '＋加入'}
                         </button>
                       </div>
@@ -1038,10 +1095,12 @@ function MemberWorkbench({
               const open = activeUid === it.uid;
               const isCardOwner = mode === 'create' && ownerUid === it.uid;
               const itNode = it.nodeId ? nodes.find(n => n.id === it.nodeId) : undefined;
-              const errs = errorsByUid.get(it.uid) ?? [];
+              const { effDefModel, itAvailIds } = liveRoleMeta(it);
+              const val = validationByUid.get(it.uid) ?? { errors: [], nodeError: null, modelError: null, nameError: null, descError: null };
+              const errs = val.errors;
               const hasErr = errs.length > 0;
               const itModels = availModelsFor(it.nodeId);
-              const pickedModelObj = itModels.find(m => m.id === (it.modelId || it.defModel));
+              const pickedModelObj = itModels.find(m => m.id === (it.modelId || effDefModel));
               const effGuard = it.guardDirty ? it.guard : defaultGuardrailForNode(itNode);
               const tiers: (PermissionTier | null)[] = it.nodeId
                 ? (effGuard.ceiling === 'bypass' ? ['readonly', 'default', 'full', 'bypass'] : ['readonly', 'default', 'full'])
@@ -1052,7 +1111,10 @@ function MemberWorkbench({
                 : !!(existingOwnerMember && (existingOwnerMember.nodeId ?? null) === (it.nodeId ?? null) && (existingOwnerMember.dirs?.length ?? 0) > 0);
               const canBrowse = !!(desktop && (!it.nodeId || it.nodeId === hereNodeId));
               const listId = `wb-dirs-${it.uid}`;
-              const displayModel = it.modelId || it.defModel || it.sourceId;
+              const hasNamedModel = !!(it.modelId || effDefModel || it.defModelWanted || it.kind === 'model');
+              const displayModel = it.modelId || effDefModel || it.defModelWanted || (it.kind === 'model' ? it.sourceId : '未选模型');
+              const descEdited = cleanOneLineDesc(it.description) !== cleanOneLineDesc(it.baseDescription);
+              const defModelReady = !!(effDefModel && (!itAvailIds || itAvailIds.has(effDefModel)));
 
               return (
                 <div key={it.uid} id={`wb-card-${it.uid}`} className={`wb-card ${open ? 'open' : ''} ${isCardOwner ? 'is-owner' : ''} ${hasErr ? 'has-err' : ''}`}>
@@ -1061,7 +1123,10 @@ function MemberWorkbench({
                     <div className="wb-card-meta">
                       <div className="wb-card-top">
                         <b>{it.name.trim() || '（未命名）'}</b>
-                        <span className="wb-card-model">{displayModel}</span>
+                        <span className={`wb-card-model ${val.modelError ? 'err' : ''}`}>
+                          {val.modelError ? (hasNamedModel ? `${displayModel} · 失效` : '无可用模型') : displayModel}
+                        </span>
+                        {descEdited && <span className="tag" title={it.description.trim() || '已清空本群专长说明'}>已改说明</span>}
                         {showComputerBadges && <span className="tag">{nodeNameOf(it.nodeId)}</span>}
                         {hasErr && <span className="tag err">⚠ {errs[0]}</span>}
                       </div>
@@ -1103,24 +1168,35 @@ function MemberWorkbench({
                         <label className="wb-field">
                           <span>群内显示名</span>
                           <input value={it.name} maxLength={32} placeholder={it.baseName}
-                            className={errs.some(e => !e.startsWith('电脑「')) ? 'err-in' : ''}
+                            className={val.nameError ? 'err-in' : ''}
                             onChange={e => patchItem(it.uid, { name: e.target.value })} />
                         </label>
                         <label className="wb-field">
                           <span>使用模型{it.nodeId ? `（${nodeNameOf(it.nodeId)}）` : ''}</span>
                           <div className="wb-model-row">
-                            <select value={it.modelId} onChange={e => {
+                            <select value={it.modelId} className={val.modelError ? 'err-in' : ''} onChange={e => {
                               const nextMid = e.target.value;
-                              const nextM = itModels.find(m => m.id === (nextMid || it.defModel));
+                              const nextM = itModels.find(m => m.id === (nextMid || effDefModel));
                               const preferredEffort = it.effort || it.defEffort;
                               const nextEff = nextM?.efforts.length
                                 ? (preferredEffort && nextM.efforts.includes(preferredEffort) ? preferredEffort : nextM.defaultEffort)
                                 : '';
                               patchItem(it.uid, { modelId: nextMid, effort: it.kind === 'model' ? nextEff : (nextMid ? nextEff : '') });
                             }}>
-                              {it.kind === 'role' && <option value="">自动推荐（{it.defModel || '按电脑可用模型'}）</option>}
+                              {it.kind === 'role' && (
+                                <option value="" disabled={!defModelReady}>
+                                  {defModelReady
+                                    ? `自动推荐（${effDefModel}）`
+                                    : `⚠ 默认模型不可用${it.defModelWanted ? `（${it.defModelWanted}）` : ''} — 请选择模型`}
+                                </option>
+                              )}
                               {it.modelId && !itModels.some(m => m.id === it.modelId) && (
-                                <option value={it.modelId}>{it.modelId}</option>
+                                <option value={it.modelId} disabled>⚠ {it.modelId}（当前不可用）</option>
+                              )}
+                              {itModels.length === 0 && (
+                                <option value="__empty__" disabled>
+                                  {catalogLoadedFor(it.nodeId) ? '（这台电脑暂无可用模型，请先配置或登录 AI 工具）' : '（正在检测这台电脑的可用模型…）'}
+                                </option>
                               )}
                               {itModels.map(m => <option key={m.id} value={m.id}>{m.id}（{m.client}）</option>)}
                             </select>
@@ -1133,6 +1209,30 @@ function MemberWorkbench({
                             )}
                           </div>
                         </label>
+                      </div>
+
+                      {/* Per-group Specialty Description (works for both roles and bare models) */}
+                      <div className="wb-field wb-desc-field">
+                        <div className="wb-field-head">
+                          <span>本群专长说明 <small className="muted">（群主据此分派任务，仅本群生效）</small></span>
+                          {it.kind === 'role' && descEdited && (
+                            <button type="button" className="link-btn muted-link"
+                              onClick={() => patchItem(it.uid, { description: it.baseDescription })}>恢复角色默认</button>
+                          )}
+                          {it.kind === 'model' && it.description.trim() && (
+                            <button type="button" className="link-btn muted-link"
+                              onClick={() => patchItem(it.uid, { description: '' })}>清空</button>
+                          )}
+                        </div>
+                        <input
+                          value={it.description}
+                          maxLength={500}
+                          className={val.descError ? 'err-in' : ''}
+                          placeholder={it.kind === 'role'
+                            ? (it.baseDescription || '写明它在这个群负责什么，群主会据此分派任务')
+                            : '选填：写明它在这个群负责什么（如：负责拉取客户端 git 与策划配置表），群主据此派活'}
+                          onChange={e => patchItem(it.uid, { description: e.target.value })}
+                        />
                       </div>
 
                       {/* Per-AI Directories */}

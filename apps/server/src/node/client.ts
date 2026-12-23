@@ -100,7 +100,7 @@ const triageInputSchema = z.object({
   groupName: z.string().max(200),
   ownerName: z.string().max(100),
   people: z.array(z.string().max(100)).max(100),
-  agents: z.array(z.object({ name: z.string().max(100), about: z.string().max(300) })).max(50),
+  agents: z.array(z.object({ name: z.string().max(100), about: z.string().max(500) })).max(50),
   tasks: z.array(z.string().max(300)).max(100),
   earlier: z.array(z.object({ sender: z.string().max(100), ai: z.boolean(), body: z.string().max(2000) })).max(30),
   fresh: z.array(z.object({ sender: z.string().max(100), body: z.string().max(4000) })).min(1).max(100),

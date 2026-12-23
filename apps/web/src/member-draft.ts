@@ -1,6 +1,6 @@
 import {
   isReservedName, NAME_RULE, PERMISSION_TIERS,
-  type DirAccess, type DirMode, type MemberDirPlan, type NodeInfo, type PermissionTier,
+  type AgentDefInfo, type DirAccess, type DirMode, type MemberDirPlan, type NodeInfo, type PermissionTier,
 } from '@agentchat/shared';
 
 // Pure draft helpers for the split-workbench MembersModal ("Plan A"):
@@ -30,9 +30,13 @@ export interface PendingAgentDraft {
   nodeId: string | null;      // pinned computer when added (null = Hub local)
   name: string;               // display name in group
   baseName: string;           // role.name or model.id
+  baseDescription: string;    // role.description or '' for bare model
+  description: string;        // per-group specialty description (pre-filled with baseDescription)
   avatar: string;             // role.avatar or ''
   access: 'read' | 'write';   // role.access or 'write'
-  defModel: string;           // role's auto-recommended model id (display hint)
+  defModel: string;           // role's available auto-recommended model id ('' when unavailable)
+  defModelWanted?: string;    // role's configured model name(s) for display when unavailable
+  defModelProblem?: string;   // reason why default model is unavailable
   defEffort: string;          // role's default effort (preserved when switching models if supported)
   modelId: string;            // '' for role auto-recommend, or explicit model id
   effort: string;             // optional effort override
@@ -43,6 +47,34 @@ export interface PendingAgentDraft {
   showManualDir: boolean;
   manualPath: string;
 }
+
+// Structural problems in the .md file itself (bad YAML, missing frontmatter, invalid name).
+// Roles with structural problems cannot be added; roles with only a missing/unavailable
+// default model CAN be added and reassigned to an available model in the right pane.
+export function roleFileProblems(d: Pick<AgentDefInfo, 'problems' | 'fileProblems' | 'modelProblem' | 'model'>): string[] {
+  if (d.fileProblems !== undefined) return d.fileProblems;
+  if (d.modelProblem) return d.problems.filter(p => p !== d.modelProblem);
+  return d.model ? d.problems : [];
+}
+
+// Whether a role's default model is missing or unavailable on the target computer.
+export function roleModelIssue(
+  d: Pick<AgentDefInfo, 'models' | 'model' | 'modelProblem'>,
+  availableModelIds?: ReadonlySet<string>,
+): string | null {
+  if (d.modelProblem) return d.modelProblem;
+  if (!d.model) {
+    return d.models.length
+      ? `默认模型「${d.models.join('、')}」在当前电脑不可用，请重新选择`
+      : '当前电脑没有可用的默认模型，请手动选择';
+  }
+  if (availableModelIds && !availableModelIds.has(d.model)) {
+    return `默认模型「${d.model}」在当前电脑不可用，请重新选择`;
+  }
+  return null;
+}
+
+export const cleanOneLineDesc = (s: string) => s.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
 
 const normDir = (p: string) => {
   const t = p.trim();
@@ -109,35 +141,82 @@ export function suggestMemberName(base: string, meName: string, taken: ReadonlyS
   return cleanBase;
 }
 
-export function validatePendingAgent(
-  item: Pick<PendingAgentDraft, 'uid' | 'name' | 'nodeId'>,
+export interface PendingAgentValidation {
+  errors: string[];
+  nodeError: string | null;
+  modelError: string | null;
+  nameError: string | null;
+  descError: string | null;
+}
+
+export function validatePendingAgentDetailed(
+  item: Pick<PendingAgentDraft, 'uid' | 'name' | 'nodeId'> & Partial<Pick<PendingAgentDraft, 'kind' | 'sourceId' | 'defModel' | 'defModelWanted' | 'defModelProblem' | 'modelId' | 'description'>>,
   opts: {
     existingMemberNames: ReadonlySet<string>;
     selectedHumanNames: ReadonlySet<string>;
     allItems: ReadonlyArray<Pick<PendingAgentDraft, 'uid' | 'name'>>;
     onlineNodeIds?: ReadonlySet<string>;
     nodeNameOf?: (nodeId: string) => string;
+    availableModelIds?: ReadonlySet<string>;
   },
-): string[] {
-  const errs: string[] = [];
+): PendingAgentValidation {
+  let nodeError: string | null = null;
   if (item.nodeId && opts.onlineNodeIds && !opts.onlineNodeIds.has(item.nodeId)) {
-    errs.push(`电脑「${opts.nodeNameOf?.(item.nodeId) ?? item.nodeId}」当前不在线`);
+    nodeError = `电脑「${opts.nodeNameOf?.(item.nodeId) ?? item.nodeId}」当前不在线`;
   }
+
+  let modelError: string | null = null;
+  if (item.kind !== undefined) {
+    const effModel = item.kind === 'role'
+      ? (item.modelId || item.defModel || '')
+      : (item.modelId || item.sourceId || '');
+    if (!effModel) {
+      modelError = item.defModelProblem
+        || (item.defModelWanted ? `默认模型「${item.defModelWanted}」不可用，请重新选择` : '默认模型不可用，请先选择一个可用模型');
+    } else if (opts.availableModelIds && !opts.availableModelIds.has(effModel)) {
+      modelError = item.kind === 'role' && !item.modelId
+        ? `默认模型「${effModel}」在当前电脑不可用，请重新选择`
+        : `模型「${effModel}」在当前电脑不可用，请重新选择`;
+    }
+  }
+
+  let nameError: string | null = null;
   const nm = item.name.trim();
   if (!nm) {
-    errs.push('显示名不能为空');
+    nameError = '显示名不能为空';
   } else if (!NAME_RULE.test(nm)) {
-    errs.push('名称 1–32 个字符，不能包含空格或 @');
+    nameError = '名称 1–32 个字符，不能包含空格或 @';
   } else if (isReservedName(nm)) {
-    errs.push('「all」和「所有人」用于 @所有人，不能作为名字');
+    nameError = '「all」和「所有人」用于 @所有人，不能作为名字';
   } else if (opts.existingMemberNames.has(nm)) {
-    errs.push(`群里已经有叫「${nm}」的成员`);
+    nameError = `群里已经有叫「${nm}」的成员`;
   } else if (opts.selectedHumanNames.has(nm)) {
-    errs.push(`与待邀请同事「${nm}」重名`);
+    nameError = `与待邀请同事「${nm}」重名`;
   } else if (opts.allItems.some(x => x.uid !== item.uid && x.name.trim() === nm)) {
-    errs.push(`待加入清单里已有同名「${nm}」`);
+    nameError = `待加入清单里已有同名「${nm}」`;
   }
-  return errs;
+
+  let descError: string | null = null;
+  if ((item.description ?? '').trim().length > 500) {
+    descError = '专长说明不能超过 500 字';
+  }
+
+  const errors = [nodeError, modelError, nameError, descError].filter((x): x is string => !!x);
+  return { errors, nodeError, modelError, nameError, descError };
+}
+
+export function validatePendingAgent(
+  item: Pick<PendingAgentDraft, 'uid' | 'name' | 'nodeId'> & Partial<Pick<PendingAgentDraft, 'kind' | 'sourceId' | 'defModel' | 'defModelWanted' | 'defModelProblem' | 'modelId' | 'description'>>,
+  opts: {
+    existingMemberNames: ReadonlySet<string>;
+    selectedHumanNames: ReadonlySet<string>;
+    allItems: ReadonlyArray<Pick<PendingAgentDraft, 'uid' | 'name'>>;
+    onlineNodeIds?: ReadonlySet<string>;
+    nodeNameOf?: (nodeId: string) => string;
+    availableModelIds?: ReadonlySet<string>;
+  },
+): string[] {
+  return validatePendingAgentDetailed(item, opts).errors;
 }
 
 export function copyDirsForRole(dirs: DirDraft[], targetAccess: 'read' | 'write'): DirDraft[] {
@@ -155,6 +234,11 @@ export function buildMembersPayload(items: PendingAgentDraft[], userIds: string[
     userIds,
     agents: items.map(it => {
       const customName = it.name.trim();
+      const trimmedDesc = cleanOneLineDesc(it.description ?? '');
+      const baseDesc = cleanOneLineDesc(it.baseDescription ?? '');
+      const descPatch = it.kind === 'role'
+        ? (trimmedDesc !== baseDesc ? { description: trimmedDesc } : {})
+        : (trimmedDesc ? { description: trimmedDesc } : {});
       const serializedDirs = serializeDirDrafts(it.dirs);
       const guardPatch = it.guardDirty
         ? {
@@ -167,6 +251,7 @@ export function buildMembersPayload(items: PendingAgentDraft[], userIds: string[
         return {
           def: it.sourceId,
           ...(customName ? { name: customName } : {}),
+          ...descPatch,
           ...(it.nodeId ? { nodeId: it.nodeId } : {}),
           ...(it.modelId ? { modelId: it.modelId } : {}),
           ...(it.effort ? { effort: it.effort } : {}),
@@ -177,6 +262,7 @@ export function buildMembersPayload(items: PendingAgentDraft[], userIds: string[
       return {
         id: it.modelId || it.sourceId,
         ...(customName ? { name: customName } : {}),
+        ...descPatch,
         ...(it.nodeId ? { nodeId: it.nodeId } : {}),
         ...(it.effort ? { effort: it.effort } : {}),
         ...(serializedDirs.length ? { dirs: serializedDirs } : {}),

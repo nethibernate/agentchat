@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canManageGroup, isReservedName, mentionsAll, NAME_RULE, type Approval, type Group, type Message, type ToolCall } from '@agentchat/shared';
+import { canManageGroup, isReservedName, memberDescription, mentionsAll, NAME_RULE, type Approval, type Group, type Message, type ToolCall } from '@agentchat/shared';
 
 // Minimal browser globals so web modules can be imported cleanly under Node.
 const g = globalThis as Record<string, unknown>;
@@ -21,7 +21,8 @@ const { fmtDuration, liveStep, stepKind, stepsSummary } = await import('../src/P
 const { preview, sortGroups } = await import('../src/GroupList.tsx');
 const {
   buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
-  sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
+  roleFileProblems, roleModelIssue, sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
+  validatePendingAgentDetailed,
 } = await import('../src/member-draft.ts');
 const { assignFolderColors, computeFolderCodes } = await import('../src/folder-ui.ts');
 
@@ -230,23 +231,26 @@ test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, an
     { path: 'D:\\game\\client', access: 'read', mode: 'direct' },
   ]);
 
-  // buildMembersPayload keeps per-AI nodeId & dirs independent, omits unedited guardrails, and includes overridden ones.
+  // buildMembersPayload keeps per-AI nodeId & dirs independent, omits unedited guardrails & descriptions, and includes overridden ones.
   const laptop = { ceiling: 'default' as const, shareDiff: false, groupBudgetUsd: 5 };
   const payload = buildMembersPayload([
     {
       uid: 'a1', kind: 'role', sourceId: 'server', nodeId: null, name: '服务端', baseName: '服务器开发',
+      baseDescription: '负责后端开发', description: '负责后端开发',
       avatar: '', access: 'write', defModel: 'claude-opus', defEffort: 'high', modelId: '', effort: '',
       dirs: [{ path: 'D:\\game\\server', access: 'write', mode: 'direct', branch: '', sparse: '' }],
       guard: defaultGuardrailForNode(undefined), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
     },
     {
       uid: 'a2', kind: 'role', sourceId: 'client', nodeId: 'node-laptop', name: '客户端-alice', baseName: '客户端开发',
+      baseDescription: '通用客户端开发', description: '负责拉取客户端仓库 git 与策划配置表',
       avatar: '', access: 'write', defModel: 'claude-sonnet', defEffort: 'medium', modelId: 'codex-5.3', effort: 'high',
       dirs: [{ path: 'E:\\work\\client', access: 'write', mode: 'branch', branch: 'feat/ui', sparse: 'Assets/Scripts' }],
       guard: { ceiling: 'full', shareDiff: true, budget: '8' }, guardDirty: true, showGuard: false, showManualDir: false, manualPath: '',
     },
     {
       uid: 'a3', kind: 'model', sourceId: 'claude-opus', nodeId: 'node-laptop', name: '架构师', baseName: 'claude-opus',
+      baseDescription: '', description: '负责协议设计与联调把关',
       avatar: '', access: 'write', defModel: 'claude-opus', defEffort: '', modelId: 'claude-opus', effort: 'high',
       dirs: [],
       guard: defaultGuardrailForNode(laptop), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
@@ -255,20 +259,21 @@ test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, an
 
   assert.deepEqual(payload.userIds, ['u-wang']);
   assert.equal(payload.agents.length, 3);
-  // Item 1: Hub local, unedited guardrails omitted!
+  // Item 1: Hub local, unedited guardrails & description omitted!
   assert.deepEqual(payload.agents[0], {
     def: 'server', name: '服务端',
     dirs: [{ path: 'D:\\game\\server', access: 'write', mode: 'direct' }],
   });
-  // Item 2: Remote laptop, explicit model override + branch + sparse + overridden guardrails!
+  // Item 2: Remote laptop, custom description + explicit model override + branch + sparse + overridden guardrails!
   assert.deepEqual(payload.agents[1], {
-    def: 'client', name: '客户端-alice', nodeId: 'node-laptop', modelId: 'codex-5.3', effort: 'high',
+    def: 'client', name: '客户端-alice', description: '负责拉取客户端仓库 git 与策划配置表',
+    nodeId: 'node-laptop', modelId: 'codex-5.3', effort: 'high',
     dirs: [{ path: 'E:\\work\\client', access: 'write', mode: 'branch', branch: 'feat/ui', sparse: ['Assets/Scripts'] }],
     ceiling: 'full', shareDiff: true, groupBudgetUsd: 8,
   });
-  // Item 3: Bare model on remote laptop with custom name, unedited guardrails omitted!
+  // Item 3: Bare model on remote laptop with custom name & description, unedited guardrails omitted!
   assert.deepEqual(payload.agents[2], {
-    id: 'claude-opus', name: '架构师', nodeId: 'node-laptop', effort: 'high',
+    id: 'claude-opus', name: '架构师', description: '负责协议设计与联调把关', nodeId: 'node-laptop', effort: 'high',
   });
   assert.match(formatGuardSummary({ nodeId: 'node-laptop', guard: defaultGuardrailForNode(laptop), guardDirty: false }, laptop), /继承电脑默认：.*不传 diff.*\$5/);
   assert.match(formatGuardSummary({ nodeId: 'node-laptop', guard: { ceiling: 'full', shareDiff: true, budget: '8' }, guardDirty: true }, laptop), /已覆盖：.*传 diff.*\$8/);
@@ -278,12 +283,14 @@ test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, an
   const createItems = [
     {
       uid: 'c1', kind: 'role' as const, sourceId: 'captain', nodeId: null, name: '群主', baseName: '群主',
+      baseDescription: '统筹推进', description: '统筹推进',
       avatar: '', access: 'write' as const, defModel: 'claude-opus', defEffort: 'high', modelId: '', effort: '',
       dirs: [{ path: 'D:\\game\\server', access: 'write' as const, mode: 'direct' as const, branch: '', sparse: '' }],
       guard: defaultGuardrailForNode(undefined), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
     },
     {
       uid: 'c2', kind: 'model' as const, sourceId: 'claude-sonnet', nodeId: 'node-laptop', name: '主力', baseName: 'claude-sonnet',
+      baseDescription: '', description: '',
       avatar: '', access: 'write' as const, defModel: 'claude-sonnet', defEffort: '', modelId: 'claude-sonnet', effort: 'medium',
       dirs: [],
       guard: defaultGuardrailForNode(laptop), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
@@ -304,6 +311,69 @@ test('member-draft: suggestMemberName, validatePendingAgent, copyDirsForRole, an
     ],
   });
   assert.equal('ownerIndex' in buildCreateGroupMembersPayload(createItems, [], 'missing-uid'), false);
+});
+
+test('member-draft: decoupled role model validation, file vs model problems, and memberDescription helper', () => {
+  // Structural file problems stay blocked; model-only problems allow adding to cart & flagging red until reassigned.
+  assert.deepEqual(
+    roleFileProblems({ problems: ['缺少 frontmatter'], fileProblems: ['缺少 frontmatter'], modelProblem: null, model: null }),
+    ['缺少 frontmatter'],
+  );
+  assert.deepEqual(
+    roleFileProblems({ problems: ['gpt-missing 在这台电脑上不可用'], fileProblems: [], modelProblem: 'gpt-missing 在这台电脑上不可用', model: null }),
+    [],
+  );
+  assert.match(
+    roleModelIssue({ models: ['gpt-missing'], model: null, modelProblem: 'gpt-missing 在这台电脑上不可用' }) ?? '',
+    /gpt-missing/,
+  );
+  // Even when server returned lenient personal model, catalog availability check catches missing model on target host.
+  const avail = new Set(['claude-sonnet', 'codex-5.3']);
+  assert.equal(roleModelIssue({ models: ['claude-sonnet'], model: 'claude-sonnet', modelProblem: null }, avail), null);
+  assert.match(roleModelIssue({ models: ['node-only'], model: 'node-only', modelProblem: null }, avail) ?? '', /node-only.*不可用/);
+
+  // Detailed validation flags missing model red (without blaming name), then clears once reassigned.
+  const opts = {
+    existingMemberNames: new Set(['alice']),
+    selectedHumanNames: new Set<string>(),
+    allItems: [{ uid: 'r1', name: '客户端Git专员' }],
+    availableModelIds: avail,
+  };
+  const bad = validatePendingAgentDetailed(
+    { uid: 'r1', kind: 'role', sourceId: 'git', nodeId: null, name: '客户端Git专员', defModel: '', defModelWanted: 'gpt-missing', defModelProblem: '写的模型都不认识：gpt-missing', modelId: '', description: '负责拉取客户端 git' },
+    opts,
+  );
+  assert.ok(bad.modelError && /gpt-missing/.test(bad.modelError));
+  assert.equal(bad.nameError, null);
+  assert.equal(bad.descError, null);
+  assert.equal(bad.errors.length, 1);
+
+  const fixed = validatePendingAgentDetailed(
+    { uid: 'r1', kind: 'role', sourceId: 'git', nodeId: null, name: '客户端Git专员', defModel: '', defModelWanted: 'gpt-missing', defModelProblem: '写的模型都不认识：gpt-missing', modelId: 'codex-5.3', description: '负责拉取客户端 git' },
+    opts,
+  );
+  assert.deepEqual(fixed.errors, []);
+
+  // Explicitly clearing a role's description sends empty string override; >500 chars fails validation.
+  const clearPayload = buildMembersPayload([{
+    uid: 'r1', kind: 'role', sourceId: 'git', nodeId: null, name: '客户端Git专员', baseName: 'Git专员',
+    baseDescription: '通用 Git 操作', description: '', avatar: '', access: 'write',
+    defModel: 'claude-sonnet', defEffort: '', modelId: 'codex-5.3', effort: '',
+    dirs: [], guard: defaultGuardrailForNode(undefined), guardDirty: false, showGuard: false, showManualDir: false, manualPath: '',
+  }], []);
+  assert.equal((clearPayload.agents[0] as any).description, '');
+  const overLen = validatePendingAgentDetailed(
+    { uid: 'r1', kind: 'model', sourceId: 'codex-5.3', nodeId: null, name: '助手', modelId: 'codex-5.3', description: 'x'.repeat(501) },
+    opts,
+  );
+  assert.match(overLen.descError ?? '', /500/);
+
+  // Shared memberDescription helper: override wins over role default; explicit '' override hides role default; bare models work too.
+  assert.equal(memberDescription({ description: null, def: { id: 'git', scope: 'builtin', modelId: 'm', description: '默认说明', access: 'write', avatar: '' } }), '默认说明');
+  assert.equal(memberDescription({ description: '客户端专用', def: { id: 'git', scope: 'builtin', modelId: 'm', description: '默认说明', access: 'write', avatar: '' } }), '客户端专用');
+  assert.equal(memberDescription({ description: '', def: { id: 'git', scope: 'builtin', modelId: 'm', description: '默认说明', access: 'write', avatar: '' } }), '');
+  assert.equal(memberDescription({ description: '裸模型说明', def: null }), '裸模型说明');
+  assert.equal(memberDescription({ description: null, def: null }), '');
 });
 
 test('folder-ui: disambiguated monograms and distinct auto color assignment', () => {

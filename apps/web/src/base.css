@@ -830,6 +830,7 @@ button.ws-switch:hover { background: var(--ac-hover); }
 .m-name b { font-weight: 600; }
 .m-name .link-btn { margin: 0; }
 .m-duty { font-size: 12.5px; color: var(--ac-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-desc { font-size: 12px; color: var(--ac-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub { font-size: 12px; color: var(--ac-ink-3); }
 .m-sub .link-btn { margin: 0; font-size: 12px; }
 .eff { height: 22px; font-size: 11.5px; padding: 0 4px; }
@@ -1015,9 +1016,9 @@ button.ws-switch:hover { background: var(--ac-hover); }
 .modal-close { margin: -4px -6px 0 0; }
 .modal .sub { color: var(--ac-ink-3); font-size: 12.5px; line-height: 1.55; margin-bottom: 16px; }
 .field { margin-bottom: 15px; }
-.field label { display: block; font-size: 12.5px; font-weight: 500; color: var(--ac-ink-2); margin-bottom: 6px; }
-.field label.field-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.field label.field-label .opt { font-size: 11.5px; font-weight: 400; color: var(--ac-ink-3); }
+.field label, .field .field-label { display: block; font-size: 12.5px; font-weight: 500; color: var(--ac-ink-2); margin-bottom: 6px; }
+.field .field-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.field .field-label .opt { font-size: 11.5px; font-weight: 400; color: var(--ac-ink-3); }
 .field :where(input:not([type=checkbox]):not([type=radio]):not([type=file]), textarea, select),
 .dir-row input { display: block; width: 100%; background: var(--ac-sunk); color: var(--ac-ink); border: 1px solid var(--ac-line); border-radius: var(--ac-radius); padding: 8px 10px; font-size: 13.5px; line-height: 1.5; outline: none; transition: border-color .15s, box-shadow .15s; }
 .field textarea { resize: vertical; min-height: 88px; line-height: 1.6; padding: 9px 11px; }
@@ -1502,6 +1503,7 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .wb-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .wb-card-top b { font-size: 13px; color: var(--ac-ink); }
 .wb-card-model { font-size: 11.5px; color: var(--ac-ink-3); }
+.wb-card-model.err { color: var(--ac-err); font-weight: 500; }
 .wb-card-sum { display: flex; align-items: center; gap: 5px; margin-top: 2px; font-size: 11.5px; color: var(--ac-ink-2); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .wb-card-sum .sep { opacity: .45; }
 .wb-card-sum .accent, .wb-guard-bar .accent { color: var(--ac-accent-ink); font-weight: 500; }
@@ -1512,9 +1514,12 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .wb-card-body { padding: 10px 12px 12px; border-top: 1px solid var(--ac-line); display: flex; flex-direction: column; gap: 11px; }
 .wb-grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 8px; }
 .wb-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.wb-field > span { font-size: 11.5px; color: var(--ac-ink-2); }
+.wb-field > span, .wb-field-head { font-size: 11.5px; color: var(--ac-ink-2); }
+.wb-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.wb-field-head .link-btn { margin-left: 0; font-size: 11.5px; }
+.wb-field-head .muted-link { color: var(--ac-ink-2); }
 .wb-field input, .wb-field select { padding: 6px 8px; font-size: 12.5px; }
-.wb-field input.err-in { border-color: var(--ac-err); }
+.wb-field input.err-in, .wb-field select.err-in { border-color: var(--ac-err); }
 .wb-model-row { display: flex; gap: 6px; min-width: 0; }
 .wb-model-row select:first-child { flex: 1; min-width: 0; }
 .wb-eff-sel { width: 82px; flex: none; }

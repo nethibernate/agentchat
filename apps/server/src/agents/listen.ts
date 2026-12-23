@@ -1,4 +1,4 @@
-import type { Member } from '@agentchat/shared';
+import { memberDescription, type Member } from '@agentchat/shared';
 import type { Store } from '../store.ts';
 import type { Triage, TriageInput } from './triage.ts';
 
@@ -76,7 +76,10 @@ export class ListenScheduler {
       groupName: group.name,
       ownerName: owner.name,
       people: members.filter(m => m.kind === 'human').map(m => m.name),
-      agents: members.filter(m => m.kind === 'agent' && m.id !== owner.id).map(m => ({ name: m.name, about: m.def?.description ?? m.model ?? '' })),
+      agents: members.filter(m => m.kind === 'agent' && m.id !== owner.id).map(m => ({
+        name: m.name,
+        about: (memberDescription(m) || m.model || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+      })),
       tasks: group.tasks.filter(t => t.status !== 'done').map(t => `#${t.id} ${t.title}（${t.assigneeId ? name(t.assigneeId) : '未分配'}，${t.status}）`),
       earlier: store.messagesBefore(gid, fromId, 12).filter(m => m.kind === 'text' && m.status === 'done')
         .map(m => ({ sender: name(m.senderId), ai: byId.get(m.senderId ?? '')?.kind === 'agent', body: m.body })),

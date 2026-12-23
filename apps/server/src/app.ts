@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, FOLDER_COLORS, isReservedName, MAX_ROUNDS_LIMIT, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, FOLDER_COLORS, isReservedName, MAX_ROUNDS_LIMIT, memberDescription, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
 import { safeBranch, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -449,6 +449,9 @@ export async function buildApp(opts: AppOptions) {
     });
     if (!d) throw new HttpError(400, `找不到 AI 成员定义：${defId}`);
     if (pickOpts.modelId) {
+      const fileErrs = d.fileProblems ?? [];
+      if (fileErrs.length) throw new HttpError(400, `${d.name} 的定义文件有问题：${fileErrs.join('；')}`);
+      if (!pickOpts.nodeId && !catalog.get(pickOpts.modelId)) await catalog.refreshIfStale();
       const override = pickOpts.nodeId ? lookup.get(pickOpts.modelId) : (lookup.get(pickOpts.modelId) ?? catalog.get(pickOpts.modelId));
       if (!override) throw new HttpError(400, `未知模型：${pickOpts.modelId}`);
       if (!lookup.available(override) && (pickOpts.nodeId || !models.available(override))) {
@@ -532,6 +535,7 @@ export async function buildApp(opts: AppOptions) {
     id: z.string().optional(),
     def: z.string().optional(),
     name: name.optional(),
+    description: z.string().trim().max(500).optional(),
     modelId: z.string().optional(),
     effort: z.string().optional(),
     dirs: z.array(dirInputItem).max(20).optional(),
@@ -571,6 +575,7 @@ export async function buildApp(opts: AppOptions) {
       def: z.string().optional(),
       memberId: z.string().optional(),
       name: name.optional(),
+      description: z.string().trim().max(500).optional(),
       modelId: z.string().optional(),
       effort: z.string().optional(),
       dirs: z.array(dirInputItem).max(20).optional(),
@@ -595,7 +600,7 @@ export async function buildApp(opts: AppOptions) {
       }
       const guard = resolveGuardrails(nodeId, body);
       const before = new Set(store.members(id).map(m => m.id));
-      msgs.push(...store.addAgents(id, [{ ...pick, name: displayName, nodeId, addedBy: user.id, dirs, ...guard }], actor));
+      msgs.push(...store.addAgents(id, [{ ...pick, name: displayName, ...(body.description !== undefined ? { description: body.description } : {}), nodeId, addedBy: user.id, dirs, ...guard }], actor));
       memberId = store.members(id).find(m => !before.has(m.id) && m.kind === 'agent')!.id;
     } else {
       const m = store.getMember(id, memberId!);
@@ -631,6 +636,7 @@ export async function buildApp(opts: AppOptions) {
       owner: z.object({
         def: z.string(),
         name: name.optional(),
+        description: z.string().trim().max(500).optional(),
         modelId: z.string().optional(),
         effort: z.string().optional(),
         dirs: z.array(dirInputItem).max(20).optional(),
@@ -717,7 +723,7 @@ export async function buildApp(opts: AppOptions) {
       plannedNames.add(ownerDisplayName);
     }
 
-    const agentPlans: { pick: { model: AgentModel; name: string; effort?: string; def?: { id: string; snapshot: Awaited<ReturnType<typeof defPick>>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
+    const agentPlans: { pick: { model: AgentModel; name: string; description?: string; effort?: string; def?: { id: string; snapshot: Awaited<ReturnType<typeof defPick>>['def']['snapshot'] } }; nodeId: string | null; dirs: MemberDirPlan[]; guard: ReturnType<typeof resolveGuardrails> }[] = [];
     for (const { a, nodeId, dirs, guard } of resolvedAgents) {
       if (a.def) {
         const projDirs = localProjectDirs(user, nodeId, dirs.map(d => d.path), batchLocalDirs);
@@ -726,14 +732,14 @@ export async function buildApp(opts: AppOptions) {
         const displayName = a.name ?? picked.def.snapshot.name;
         if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
         plannedNames.add(displayName);
-        agentPlans.push({ pick: { ...picked, name: displayName }, nodeId, dirs, guard });
+        agentPlans.push({ pick: { ...picked, name: displayName, ...(a.description !== undefined ? { description: a.description } : {}) }, nodeId, dirs, guard });
       } else {
         const model = await resolveBareModel(a.id!, nodeId);
         validateEffort(model, a.effort);
         const displayName = a.name ?? model.id;
         if (plannedNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
         plannedNames.add(displayName);
-        agentPlans.push({ pick: { model, name: displayName, effort: a.effort }, nodeId, dirs, guard });
+        agentPlans.push({ pick: { model, name: displayName, ...(a.description !== undefined ? { description: a.description } : {}), effort: a.effort }, nodeId, dirs, guard });
       }
     }
 
@@ -754,7 +760,7 @@ export async function buildApp(opts: AppOptions) {
       msgs.push(...store.addHumans(id, invitedUsers, me));
     }
     if (ownerPick && ownerGuard) {
-      msgs.push(...store.addAgents(id, [{ ...ownerPick, ...(body.owner?.name ? { name: body.owner.name } : {}), nodeId: ownerNodeId, addedBy: user.id, dirs: fixBranch(ownerDirs), ...ownerGuard }], me));
+      msgs.push(...store.addAgents(id, [{ ...ownerPick, ...(body.owner?.name ? { name: body.owner.name } : {}), ...(body.owner?.description !== undefined ? { description: body.owner.description } : {}), nodeId: ownerNodeId, addedBy: user.id, dirs: fixBranch(ownerDirs), ...ownerGuard }], me));
       const picked = store.members(id).find(m => m.kind === 'agent');
       if (picked) msgs.push(store.setOwner(id, picked.id, me, user.id));
     }
@@ -917,13 +923,13 @@ export async function buildApp(opts: AppOptions) {
         const displayName = a.name ?? picked.def.snapshot.name;
         if (existingNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
         existingNames.add(displayName);
-        picks.push({ ...picked, name: displayName, nodeId, addedBy: user.id, dirs, ...guard });
+        picks.push({ ...picked, name: displayName, ...(a.description !== undefined ? { description: a.description } : {}), nodeId, addedBy: user.id, dirs, ...guard });
       } else {
         const model = await resolveBareModel(a.id!, nodeId);
         const displayName = a.name ?? model.id;
         if (existingNames.has(displayName)) throw new HttpError(409, `群里已经有叫 ${displayName} 的成员`);
         existingNames.add(displayName);
-        picks.push({ model, name: displayName, effort: a.effort, nodeId, addedBy: user.id, dirs, ...guard });
+        picks.push({ model, name: displayName, ...(a.description !== undefined ? { description: a.description } : {}), effort: a.effort, nodeId, addedBy: user.id, dirs, ...guard });
       }
     }
     const before = new Set(store.members(id).map(m => m.id));
@@ -939,6 +945,7 @@ export async function buildApp(opts: AppOptions) {
     const { id, memberId } = z.object({ id: z.string(), memberId: z.string() }).parse(req.params);
     const actor = requireMember(id, user);
     const body = z.object({
+      description: z.string().trim().max(500).nullable().optional(),
       effort: z.string().optional(),
       dirs: z.array(dirInputItem).max(20).optional(),
       ceiling: tier.nullable().optional(),
@@ -953,15 +960,25 @@ export async function buildApp(opts: AppOptions) {
     // Actual execution host determines who controls dirs & guardrails:
     // remote-node AI belongs to its node owner; Hub-hosted AI belongs to Hub owner.
     const isAiOwner = mNodeId ? target.agentOwnerId === user.id : user.role === 'owner';
-    const msgs: Message[] = [];
+
+    // Validate & resolve ALL requested mutations before any DB write so failed 4xx
+    // requests never leave partially-mutated, unbroadcast state in SQLite.
+    let effortModelMeta: AgentModel | undefined;
     if (body.effort !== undefined) {
       const modelKey = target.def?.modelId ?? target.name;
       const nodeCat = mNodeId ? await nodes.ensureModels(mNodeId) : undefined;
       const findModel = (list: AgentModel[] | undefined) =>
         list?.find(m => m.id === modelKey) ?? (target.model ? list?.find(m => m.id === target.model || m.model === target.model) : undefined);
-      const modelMeta = findModel(nodeCat?.models) ?? catalog.get(modelKey) ?? findModel(catalog.snapshot().models);
-      msgs.push(store.setEffort(id, memberId, body.effort, actor, modelMeta));
+      effortModelMeta = findModel(nodeCat?.models) ?? catalog.get(modelKey) ?? findModel(catalog.snapshot().models);
+      if (!effortModelMeta) throw new HttpError(400, '只有 AI 成员可以设置 effort');
+      if (!effortModelMeta.efforts.includes(body.effort)) throw new HttpError(400, `${target.name} 不支持 effort ${body.effort}`);
     }
+    const wantsGuardrails = body.ceiling !== undefined || body.shareDiff !== undefined || body.groupBudgetUsd !== undefined;
+    if (wantsGuardrails) {
+      if (!isAiOwner) throw new HttpError(403, '只有这个 AI 的主人可以修改它的防护设置');
+      if (mNodeId && body.ceiling === null) throw new HttpError(400, '远程电脑上的 AI 必须设置权限上限');
+    }
+    let resolvedPlan: MemberDirPlan[] | undefined;
     if (body.dirs !== undefined) {
       if (!isAiOwner) throw new HttpError(403, '只有这个 AI 的主人可以修改它的工作目录');
       if (runner.isRunning(memberId) || target.state === 'busy') {
@@ -969,14 +986,25 @@ export async function buildApp(opts: AppOptions) {
       }
       const group = store.getGroup(id, user.id);
       const fallbackBranch = group.featureBranch || `agentchat/${id.slice(0, 8)}/group`;
-      const plan = await resolveMemberDirs(user, mNodeId, body.dirs, fallbackBranch);
-      store.saveMemberDirs(id, memberId, plan, user.id);
-      const fmt = (d: MemberDirPlan) => `${d.path}${d.access === 'read' ? '（只读参考）' : d.mode === 'worktree' ? '（worktree）' : d.mode === 'branch' ? `（分支 ${d.branch}）` : ''}`;
-      msgs.push(store.systemNotice(id, `${actor.name} 更新了 ${target.name} 的工作目录${plan.length ? '：' + plan.map(fmt).join('、') : '（已清空）'}`));
+      resolvedPlan = await resolveMemberDirs(user, mNodeId, body.dirs, fallbackBranch);
+      if (runner.isRunning(memberId) || store.getMember(id, memberId).state === 'busy') {
+        throw new HttpError(409, `${target.name} 正在工作，等它这一轮结束或先停止它再修改目录`);
+      }
     }
-    if (body.ceiling !== undefined || body.shareDiff !== undefined || body.groupBudgetUsd !== undefined) {
-      if (!isAiOwner) throw new HttpError(403, '只有这个 AI 的主人可以修改它的防护设置');
-      if (mNodeId && body.ceiling === null) throw new HttpError(400, '远程电脑上的 AI 必须设置权限上限');
+
+    const msgs: Message[] = [];
+    if (body.description !== undefined) {
+      store.setMemberDescription(id, memberId, body.description);
+    }
+    if (body.effort !== undefined) {
+      msgs.push(store.setEffort(id, memberId, body.effort, actor, effortModelMeta));
+    }
+    if (resolvedPlan !== undefined) {
+      store.saveMemberDirs(id, memberId, resolvedPlan, user.id);
+      const fmt = (d: MemberDirPlan) => `${d.path}${d.access === 'read' ? '（只读参考）' : d.mode === 'worktree' ? '（worktree）' : d.mode === 'branch' ? `（分支 ${d.branch}）` : ''}`;
+      msgs.push(store.systemNotice(id, `${actor.name} 更新了 ${target.name} 的工作目录${resolvedPlan.length ? '：' + resolvedPlan.map(fmt).join('、') : '（已清空）'}`));
+    }
+    if (wantsGuardrails) {
       store.updateMemberGuardrails(id, memberId, {
         ...(body.ceiling !== undefined ? { ceiling: body.ceiling } : {}),
         ...(body.shareDiff !== undefined ? { shareDiff: body.shareDiff } : {}),
@@ -1062,8 +1090,9 @@ export async function buildApp(opts: AppOptions) {
     const agent = store.getAgent(memberId);
     if (agent.groupId !== id || !agent.snapshot || agent.snapshot.scope !== 'group') throw new HttpError(400, '只有群主创建、还没保存的成员需要保存');
     const s = agent.snapshot;
+    const savedDesc = memberDescription(agent);
     const content = composeDef(null, {
-      name: s.name, description: s.description, models: [s.model], effort: s.effort,
+      name: s.name, description: savedDesc, models: [s.model], effort: s.effort,
       skills: s.skills, access: s.access, avatar: s.avatar || agent.avatar,
     }, s.instructions);
     const agentNodeId = store.nodeOfMember(memberId);
@@ -1080,7 +1109,7 @@ export async function buildApp(opts: AppOptions) {
         const msg = (e as Error).message || '保存到节点失败';
         throw new HttpError(msg.includes('已经有') ? 409 : 400, msg);
       }
-      store.linkDefinition(memberId, b.fileId, { ...s, scope: 'personal', userId: user.id });
+      store.linkDefinition(memberId, b.fileId, { ...s, description: savedDesc, scope: 'personal', userId: user.id });
       hub.groupChanged(id, [store.systemNotice(id, `${actor.name} 把 ${s.name} 保存到本机节点定义 ${b.fileId}.md，之后按文件里的设定工作`)]);
       return { group: store.getGroup(id, user.id) };
     }
@@ -1092,7 +1121,7 @@ export async function buildApp(opts: AppOptions) {
     const where = { scope: b.scope, dir: b.dir ?? null };
     if (!b.overwrite && library.exists(where, projDirs, b.fileId)) throw new HttpError(409, `那里已经有 ${b.fileId}.md`);
     library.write(where, projDirs, b.fileId, content);
-    store.linkDefinition(memberId, b.fileId, { ...s, scope: b.scope, ...(b.scope === 'project' && b.dir ? { dir: b.dir } : {}) });
+    store.linkDefinition(memberId, b.fileId, { ...s, description: savedDesc, scope: b.scope, ...(b.scope === 'project' && b.dir ? { dir: b.dir } : {}) });
     hub.groupChanged(id, [store.systemNotice(id, `${actor.name} 把 ${s.name} 保存为${({ project: '项目', global: '全局' })[b.scope]}定义 ${b.fileId}.md，之后按文件里的设定工作`)]);
     return { group: store.getGroup(id, user.id) };
   });

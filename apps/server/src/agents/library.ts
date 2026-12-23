@@ -52,7 +52,9 @@ export interface NodeDefsSnapshot {
 }
 
 export interface LibraryOpts {
-  lenientModel?: boolean;
+  // true: ignore unavailable default models across all scopes (e.g. join/refresh with explicit modelId).
+  // 'personal': ignore unavailable default models only for personal scope (e.g. Hub browsing without a node catalog).
+  lenientModel?: boolean | 'personal';
   // When set, personal roles & skills come from the paired node's local disk
   // rather than Hub storage (Hub only forwards).
   nodeDefs?: { nodeId: string; nodeName: string; data: NodeDefsSnapshot } | null;
@@ -115,7 +117,7 @@ export class DefinitionLibrary {
     const builtinIds = new Set(builtinFiles.map(f => basename(f, '.md')));
     const agents: AgentDefInfo[] = [];
     for (const loc of [...locs, { scope: 'builtin' as const, dir: null, path: this.builtinDir }]) {
-      const lenient = !!opts.lenientModel && loc.scope === 'personal';
+      const lenient = opts.lenientModel === true || (opts.lenientModel === 'personal' && loc.scope === 'personal');
       if (loc.scope === 'personal' && opts.nodeDefs) {
         for (const a of opts.nodeDefs.data.agents) {
           if (!ID_RULE.test(a.id)) continue;
@@ -276,11 +278,12 @@ function readDef(file: string, loc: DefLocation, models: ModelLookup, skills: Sk
 // `lenientModel`: the Hub cannot know the owner's computer's models, so a model
 // missing here is a warning (it is checked against that computer when the AI joins a group).
 export function interpret(id: string, file: string, scope: DefScope, dir: string | null, content: string, models: ModelLookup, skills: SkillInfo[], opts: { lenientModel?: boolean } = {}): AgentDefInfo {
-  const { meta, body, problems } = parseFrontmatter(content);
+  const { meta, body, problems: frontmatterProblems } = parseFrontmatter(content);
+  const fileProblems = [...frontmatterProblems];
   const warnings: string[] = [];
   const name = str(meta.name) || id;
-  if (!NAME_RULE.test(name)) problems.push('名字需要 1–32 个字符，不能有空格或 @');
-  else if (isReservedName(name)) problems.push('「all」「所有人」是保留名');
+  if (!NAME_RULE.test(name)) fileProblems.push('名字需要 1–32 个字符，不能有空格或 @');
+  else if (isReservedName(name)) fileProblems.push('「all」「所有人」是保留名');
   const description = str(meta.description);
   if (!description) warnings.push('没有 description，群主不知道它擅长什么');
 
@@ -296,12 +299,14 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
   const known = wanted.map(w => models.get(w) ?? models.all().find(m => m.model === w)).filter((m): m is AgentModel => !!m);
   if (!lenient) for (const w of wanted) if (!known.some(m => m.id === w || m.model === w)) warnings.push(`模型目录里没有 ${w}`);
   const chosen = pickModelForDef(models.all(), m => models.available(m), wanted, tier);
+  let modelProblem: string | null = null;
   if (wanted.length) {
     if (!chosen && lenient) warnings.push(`模型 ${wanted.join('、')} 要在这台电脑上确认`);
-    else if (!chosen) problems.push(known.length ? `${known.map(m => m.id).join('、')} 在这台电脑上不可用` : `写的模型都不认识：${wanted.join('、')}`);
+    else if (!chosen) modelProblem = known.length ? `${known.map(m => m.id).join('、')} 在这台电脑上不可用` : `写的模型都不认识：${wanted.join('、')}`;
   } else if (!chosen && !lenient) {
-    problems.push('当前没有可用的模型，请先安装并登录 AI 工具或配置 API 模型');
+    modelProblem = '当前没有可用的模型，请先安装并登录 AI 工具或配置 API 模型';
   }
+  const problems = [...fileProblems, ...(modelProblem ? [modelProblem] : [])];
 
   let effort = str(meta.effort);
   if (chosen) {
@@ -327,7 +332,7 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
 
   return {
     id, scope, dir, file, name, description, models: wanted, ...(tier ? { tier } : {}), model: chosen?.id ?? (lenient ? wanted[0] ?? null : null), effort, skills: skillNames, access,
-    avatar: normalizeAvatar(str(meta.avatar)), instructions: body, problems, warnings, shadowedBy: null,
+    avatar: normalizeAvatar(str(meta.avatar)), instructions: body, problems, fileProblems, modelProblem, warnings, shadowedBy: null,
   };
 }
 

@@ -41,7 +41,7 @@ const toMessage = (r: Row): Message => ({
   createdAt: Number(r.created_at),
 });
 
-const MEMBER_COLS = 'id, kind, user_id, node_id, added_by, ceiling, share_diff, group_budget_usd, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, avatar';
+const MEMBER_COLS = 'id, kind, user_id, node_id, added_by, ceiling, share_diff, group_budget_usd, name, model, runtime, effort, state, def_id, def_snapshot, context, duty, description, avatar';
 
 // Approval requests are stored as messages but are not part of the chat: the
 // message list, unread counts and what AI members read leave them out.
@@ -84,6 +84,7 @@ const toMember = (r: Row): Member => {
       ceiling: (r.ceiling as PermissionTier | null) ?? null,
       shareDiff: r.share_diff == null ? !nodeId : Number(r.share_diff) === 1,
       groupBudgetUsd: Number(r.group_budget_usd ?? 0),
+      description: r.description == null ? null : String(r.description),
     } : {}),
     name: String(r.name),
     model: (r.model as string | null) ?? null,
@@ -154,11 +155,14 @@ export function checkDir(raw: string): { path: string; isGitRepo: boolean } {
   return { path: abs, isGitRepo: existsSync(join(abs, '.git')) };
 }
 
+const cleanDesc = (s: string) => s.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+
 // What store.addAgents takes: a bare model or a definition file, with optional
 // custom display name, per-member folder plan, remote node, and guardrails.
 export interface AgentPick {
   model: AgentModel;
   name?: string;
+  description?: string | null;
   effort?: string;
   def?: { id: string; snapshot: DefSnapshot };
   nodeId?: string | null;
@@ -635,6 +639,16 @@ export class Store {
     this.db.prepare('UPDATE members SET duty = ? WHERE group_id = ? AND id = ?').run(duty, groupId, memberId);
   }
 
+  // Per-group specialty description override for an AI member (role-based or bare model).
+  // null clears the override so a role-based AI follows its definition file again.
+  setMemberDescription(groupId: string, memberId: string, description: string | null): void {
+    const m = this.getMember(groupId, memberId);
+    if (m.kind !== 'agent') throw new HttpError(400, '只能修改 AI 成员的专长说明');
+    const cleaned = description === null ? null : cleanDesc(description);
+    const stored = cleaned === null ? null : (m.def ? cleaned : (cleaned || null));
+    this.db.prepare('UPDATE members SET description = ? WHERE group_id = ? AND id = ?').run(stored, groupId, memberId);
+  }
+
   // ---- global default limits (inherited by groups without explicit per-group overrides) ----
   getGroupLimits(): GroupLimitDefaults {
     const rows = this.db.prepare(
@@ -766,7 +780,7 @@ export class Store {
 
   // A member created by the owner was saved to a file: from now on it follows the file.
   linkDefinition(memberId: string, defId: string, snapshot: DefSnapshot): void {
-    this.db.prepare('UPDATE members SET def_id = ?, def_snapshot = ? WHERE id = ?').run(defId, JSON.stringify(snapshot), memberId);
+    this.db.prepare('UPDATE members SET def_id = ?, def_snapshot = ?, description = NULL WHERE id = ?').run(defId, JSON.stringify(snapshot), memberId);
   }
 
   listRules(groupId: string): string[] {
@@ -1056,9 +1070,13 @@ export class Store {
       const ceiling = p.ceiling ?? null;
       const shareDiff = p.shareDiff === undefined ? (nodeId ? 0 : 1) : (p.shareDiff ? 1 : 0);
       const groupBudgetUsd = p.groupBudgetUsd ?? 0;
-      this.db.prepare('INSERT INTO members (id, group_id, kind, name, model, runtime, effort, def_id, def_snapshot, effort_set, avatar, node_id, added_by, ceiling, share_diff, group_budget_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      const cleanedDesc = p.description === undefined || p.description === null ? null : cleanDesc(p.description);
+      const description = cleanedDesc === null
+        ? null
+        : (p.def ? cleanedDesc : (cleanedDesc || null));
+      this.db.prepare('INSERT INTO members (id, group_id, kind, name, model, runtime, effort, def_id, def_snapshot, effort_set, avatar, node_id, added_by, ceiling, share_diff, group_budget_usd, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(id, groupId, 'agent', name, model.model, model.runtime, effort, p.def?.id ?? null,
-          snapshot ? JSON.stringify(snapshot) : null, p.def && p.effort ? 1 : 0, avatar, nodeId, addedBy, ceiling, shareDiff, groupBudgetUsd);
+          snapshot ? JSON.stringify(snapshot) : null, p.def && p.effort ? 1 : 0, avatar, nodeId, addedBy, ceiling, shareDiff, groupBudgetUsd, description);
       if (p.dirs?.length) {
         this.writeMemberDirs(groupId, id, p.dirs);
         if (addedBy) this.rememberDirs(addedBy, p.dirs, nodeId ?? '');

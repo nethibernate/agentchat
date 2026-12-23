@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { COLLAB_PHASES, PERMISSION_TIERS, phaseName, type Decision, type GroupDocInfo, type Member, type Message, type OwnerPolicy, type PermissionTier, type Task } from '@agentchat/shared';
+import { COLLAB_PHASES, memberDescription, PERMISSION_TIERS, phaseName, type Decision, type GroupDocInfo, type Member, type Message, type OwnerPolicy, type PermissionTier, type Task } from '@agentchat/shared';
 
 const PERMISSION_LINE: Record<PermissionTier, string> = {
   readonly: '只能读文件和运行只读命令，不能修改文件。',
@@ -42,7 +42,11 @@ const REPLY_FORMAT = [
   '- 不要输出 :codex-file-citation{...} 这类只有特定客户端才认识的指令或标记。',
 ];
 
-export function systemAppend(name: string, def?: { description: string; instructions: string; access: 'read' | 'write' }, runtimeKind = 'claude-code'): string {
+const oneLine = (s: string) => s.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+
+export function systemAppend(name: string, def?: { description: string; instructions: string; access: 'read' | 'write' }, runtimeKind = 'claude-code', description?: string): string {
+  const defDesc = def?.description ? oneLine(def.description) : '';
+  const bareDesc = description ? oneLine(description) : '';
   return [
     `你是 AgentChat 群聊里的 AI 成员 ${name}。群里有人类和其他 AI，大家一起解决需求。`,
     '每轮你会收到「群信息」（你的角色、工作目录、任务看板）和群里的新消息。',
@@ -61,10 +65,14 @@ export function systemAppend(name: string, def?: { description: string; instruct
     ...(def ? [
       '',
       `## 你的设定（${name}）`,
-      ...(def.description ? [`专长：${def.description}`] : []),
+      ...(defDesc ? [`专长：${defDesc}`] : []),
       ...(def.access === 'read' ? ['你是只读成员：只阅读、分析、运行只读命令，不修改任何文件；需要改动时说明改法，请可写的成员来做。'] : []),
       '',
       def.instructions || '（没有额外指令）',
+    ] : bareDesc ? [
+      '',
+      `## 你的设定（${name}）`,
+      `专长：${bareDesc}`,
     ] : []),
   ].join('\n');
 }
@@ -197,12 +205,13 @@ export function renderPrompt(c: PromptContext): string {
   const name = (id: string | null) => (id ? byId.get(id)?.name ?? '已退出成员' : '未指定');
   const owner = c.ownerId ? byId.get(c.ownerId)?.name ?? null : null;
   const isOwner = c.ownerId === c.me.id;
-  // One line per member; AI members from definition files bring their specialty.
-  // The duty the owner wrote for this group follows the definition's specialty.
+  // One line per member; AI members bring their specialty (per-group override or role default).
+  // The duty the owner wrote for this group follows the member's specialty.
   const roster = c.members.map(m => {
     const tags = [m.kind === 'agent' ? 'AI' : '人类', ...(m.id === c.ownerId ? ['群主'] : []), ...(m.def?.access === 'read' ? ['只读'] : [])];
+    const desc = m.kind === 'agent' ? oneLine(memberDescription(m)) : '';
     const where = isOwner ? c.where?.get(m.id) : undefined;
-    return `- ${m.name}（${tags.join('，')}）${m.def?.description ? '：' + m.def.description : ''}${m.duty ? `【本群职责：${m.duty}】` : ''}${where ? `【${where}】` : ''}${m.id === c.me.id ? ' ← 你' : ''}`;
+    return `- ${m.name}（${tags.join('，')}）${desc ? '：' + desc : ''}${m.duty ? `【本群职责：${m.duty}】` : ''}${where ? `【${where}】` : ''}${m.id === c.me.id ? ' ← 你' : ''}`;
   });
   const taskLine = (t: Task) => `#${t.id} [${STATUS[t.status]}] ${t.title} → ${name(t.assigneeId)}（${t.mode === 'write' ? '写' : '只读'}）${t.files.length ? ' · 负责 ' + t.files.join('、') : ''}${t.note ? ' · ' + t.note : ''}`;
   const phases = c.collabFlow ? [0, ...COLLAB_PHASES.map((_, i) => i + 1)] : [];

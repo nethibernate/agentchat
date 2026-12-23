@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, memberDescription, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -209,8 +209,9 @@ export class AgentRunner {
         })
       : undefined;
     const model = pinnedModel ?? (info?.model ? lookup!.get(info.model) : undefined);
-    if (!lib || !info || (!prev.modelPinned && info.problems.length) || !model) {
-      const why = !info ? '定义文件找不到了' : `定义文件有问题：${info.problems.join('；')}`;
+    const blockingProblems = prev.modelPinned ? (info?.fileProblems ?? []) : (info?.problems ?? []);
+    if (!lib || !info || blockingProblems.length || !model) {
+      const why = !info ? '定义文件找不到了' : `定义文件有问题：${blockingProblems.join('；')}`;
       if (this.defNoticed.get(memberId) !== why) {
         this.defNoticed.set(memberId, why);
         this.post(agent.groupId, `⚠ ${agent.name} 的${why}，继续使用上次读到的设置（${prev.model}）。`);
@@ -1047,6 +1048,8 @@ export class AgentRunner {
       : undefined;
     const canOwnerRecruit = isOwner && (!!ownerNodeId || !ownerUserId || this.store.isOwnerUser(ownerUserId));
 
+    const effDesc = memberDescription(agent);
+    const promptDef = def?.snapshot ? { ...def.snapshot, description: effDesc } : undefined;
     try {
       const events = prepared.run({
         model: agent.model ?? '',
@@ -1071,7 +1074,7 @@ export class AgentRunner {
           collabFlow: group.collabFlow ? { phase: group.phase } : undefined,
           lark: !dirs.lark ? undefined : kind !== 'codex' || codexRev(4) ? 'tool' : 'restart',
         }),
-        systemAppend: systemAppend(agent.name, def?.snapshot, kind),
+        systemAppend: systemAppend(agent.name, promptDef, kind, !promptDef ? effDesc : undefined),
         resumeId: agent.sessionId,
         signal: abort.signal,
         // The runtime stops a turn past this, and Claude Code tells the model how much is left.

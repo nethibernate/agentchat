@@ -115,10 +115,10 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
     }
   };
 
-  const buildLib = async (dirs: string[], user: User, nodeId?: string | null): Promise<{ lib: DefLibrary; target: PersonalTarget }> => {
+  const buildLib = async (dirs: string[], user: User, nodeId?: string | null, strictModel = false): Promise<{ lib: DefLibrary; target: PersonalTarget }> => {
     const target = personalTarget(user, nodeId);
     const opts: LibraryOpts = {
-      lenientModel: true,
+      lenientModel: strictModel ? false : 'personal',
       isolateBuiltinsFromGlobal: !isOwner(user),
     };
     let lookup = models;
@@ -127,9 +127,12 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
       if (data) opts.nodeDefs = { nodeId: target.conn.nodeId, nodeName: target.conn.name, data };
       else opts.nodeOffline = { nodeId: target.conn.nodeId, nodeName: target.conn.name };
       // Resolve role models against the node's own catalog when available so
-      // built-in and personal roles show the real models on that computer.
+      // built-in and personal roles honestly flag unavailable default models.
       const nodeCat = await nodes.ensureModels(target.conn.nodeId);
-      if (nodeCat?.models.length) lookup = catalogLookup(() => nodeCat);
+      if (nodeCat?.models.length) {
+        lookup = catalogLookup(() => nodeCat);
+        opts.lenientModel = false;
+      }
     } else if (target.kind === 'offline') {
       opts.nodeOffline = { nodeId: target.nodeId, nodeName: target.nodeName };
     }
@@ -147,8 +150,9 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
 
   app.get('/api/defs', async req => {
     const user = requireUser(req);
-    const q = z.object({ groupId: z.string().optional(), dir: z.string().optional(), nodeId: z.string().optional() }).parse(req.query);
-    return (await buildLib(projectDirs(user, q), user, q.nodeId)).lib;
+    const q = z.object({ groupId: z.string().optional(), dir: z.string().optional(), nodeId: z.string().optional(), strictModel: z.string().optional() }).parse(req.query);
+    const strict = q.strictModel === '1' || q.strictModel === 'true';
+    return (await buildLib(projectDirs(user, q), user, q.nodeId, strict)).lib;
   });
 
   app.get('/api/defs/file', async req => {

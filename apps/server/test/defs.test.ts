@@ -357,3 +357,157 @@ test('built-in roles use capability tiers (work across any runtime) and on-the-s
   assert.equal(t.model, 'gpt-test');
   assert.match(t.systemAppend, /新版指令/);
 });
+
+test('roles with missing default model join via modelId override across scopes, and per-group descriptions work for roles & bare models', async () => {
+  // 1. Role with missing default model has fileProblems=[] and modelProblem set; broken YAML has fileProblems!
+  await put(global, 'git-missing-model', {
+    fields: fields({ name: 'Git专员旧版', description: '通用 Git 操作', models: ['ghost-model-999'], effort: '' }),
+    instructions: '初版 Git 规则',
+  });
+  await put(global, 'broken-yaml-role', { content: '只有正文没有 frontmatter' });
+  const l = await lib();
+  const missingDef = l.agents.find((a: any) => a.id === 'git-missing-model');
+  assert.deepEqual(missingDef.fileProblems, []);
+  assert.match(missingDef.modelProblem, /ghost-model-999/);
+  assert.equal(missingDef.model, null);
+  const brokenDef = l.agents.find((a: any) => a.id === 'broken-yaml-role');
+  assert.ok(brokenDef.fileProblems.length > 0);
+
+  // 2. Create group: missing-model role fails without modelId, broken YAML fails even with modelId.
+  const noModelCreate = await h.owner.req('POST', '/api/groups', {
+    name: 'luban-fail',
+    agents: [{ def: 'git-missing-model', name: '客户端Git专员' }],
+  });
+  assert.equal(noModelCreate.status, 400);
+  const brokenCreate = await h.owner.req('POST', '/api/groups', {
+    name: 'luban-broken',
+    agents: [{ def: 'broken-yaml-role', modelId: 'claude-sonnet-5.5' }],
+  });
+  assert.equal(brokenCreate.status, 400);
+
+  // 3. Create group with:
+  //    - owner: captain
+  //    - role with missing default model reassigned to claude-sonnet-5.5 + custom name & description
+  //    - bare model with custom name & description
+  const create = await h.owner.req('POST', '/api/groups', {
+    name: '服务器联调群',
+    agents: [
+      { def: 'captain' },
+      {
+        def: 'git-missing-model',
+        name: '客户端Git专员',
+        description: '专门负责拉取客户端仓库 git（proto 与策划表），供服务器生成 luban 配置',
+        modelId: 'claude-sonnet-5.5',
+        dirs: [{ path: h.srv.plain, mode: 'direct' }],
+      },
+      {
+        id: 'claude-haiku-5.5',
+        name: '表结构助手',
+        description: '负责核对 luban 策划配置表字段变更',
+      },
+    ],
+    ownerIndex: 0,
+  });
+  assert.equal(create.status, 200, JSON.stringify(create.data));
+  const g = create.data.group;
+  const clientGit = g.members.find((m: any) => m.name === '客户端Git专员');
+  const tableHelper = g.members.find((m: any) => m.name === '表结构助手');
+  assert.equal(clientGit.def.modelId, 'claude-sonnet-5.5');
+  assert.equal(clientGit.description, '专门负责拉取客户端仓库 git（proto 与策划表），供服务器生成 luban 配置');
+  assert.equal(clientGit.def.description, '通用 Git 操作');
+  assert.equal(tableHelper.def, null);
+  assert.equal(tableHelper.description, '负责核对 luban 策划配置表字段变更');
+
+  // 4. Owner sees custom descriptions for BOTH role override and bare model in roster;
+  //    each AI sees its own custom description in systemAppend!
+  await h.say(g.id, '策划刚提交了表，安排拉一下客户端并检查表结构');
+  await h.idle(g.id);
+  const ownerTurn = turnOf('Captain');
+  assert.match(ownerTurn.prompt, /- 客户端Git专员（AI）：专门负责拉取客户端仓库 git（proto 与策划表），供服务器生成 luban 配置/);
+  assert.match(ownerTurn.prompt, /- 表结构助手（AI）：负责核对 luban 策划配置表字段变更/);
+
+  h.reset(); h.setScript(() => reply('ok'));
+  await h.say(g.id, '@客户端Git专员 @表结构助手 开始');
+  await h.idle(g.id);
+  const gitTurn = turnOf('客户端Git专员');
+  assert.match(gitTurn.systemAppend, /专长：专门负责拉取客户端仓库 git（proto 与策划表），供服务器生成 luban 配置/);
+  assert.match(gitTurn.systemAppend, /初版 Git 规则/);
+  const helperTurn = turnOf('表结构助手');
+  assert.match(helperTurn.systemAppend, /专长：负责核对 luban 策划配置表字段变更/);
+
+  // 5. Editing the underlying global .md instructions (still keeping ghost-model-999!) refreshes cleanly
+  //    without warning, keeps pinned model, AND preserves the per-group custom description!
+  await put(global, 'git-missing-model', {
+    fields: fields({ name: 'Git专员旧版', description: '通用 Git 操作 v2', models: ['ghost-model-999'], effort: '' }),
+    instructions: '新版 Git 规则：拉取前先看状态',
+  });
+  h.reset(); h.setScript(() => reply('ok'));
+  await h.say(g.id, '@客户端Git专员 再拉一次');
+  await h.idle(g.id);
+  const gitTurn2 = turnOf('客户端Git专员');
+  assert.match(gitTurn2.prompt, /【你的设定已更新】[\s\S]*新版 Git 规则：拉取前先看状态/);
+  assert.match(gitTurn2.prompt, /- 客户端Git专员（AI）：专门负责拉取客户端仓库 git（proto 与策划表），供服务器生成 luban 配置/);
+  const sysMsgs = (await h.messages(g.id)).filter(m => m.kind === 'system').map(m => m.body as string);
+  assert.equal(sysMsgs.some(b => b.includes('定义文件有问题')), false, JSON.stringify(sysMsgs));
+
+  // 6. Post-join PATCH updates description (and null resets role back to live .md default); bare model clears cleanly.
+  const p1 = await h.owner.req('PATCH', `/api/groups/${g.id}/members/${clientGit.id}`, {
+    description: '只拉客户端 proto 与 luban 表目录',
+  });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.data.group.members.find((m: any) => m.id === clientGit.id).description, '只拉客户端 proto 与 luban 表目录');
+
+  h.reset(); h.setScript(() => reply('ok'));
+  await h.say(g.id, '确认分工');
+  await h.idle(g.id);
+  assert.match(turnOf('Captain').prompt, /- 客户端Git专员（AI）：只拉客户端 proto 与 luban 表目录/);
+
+  // Reset role description to null → inherits latest .md default ('通用 Git 操作 v2').
+  const pReset = await h.owner.req('PATCH', `/api/groups/${g.id}/members/${clientGit.id}`, { description: null });
+  assert.equal(pReset.status, 200);
+  assert.equal(pReset.data.group.members.find((m: any) => m.id === clientGit.id).description, null);
+  h.reset(); h.setScript(() => reply('ok'));
+  await h.say(g.id, '再确认一次分工');
+  await h.idle(g.id);
+  assert.match(turnOf('Captain').prompt, /- 客户端Git专员（AI）：通用 Git 操作 v2/);
+
+  // Update & clear bare model description.
+  const pBare = await h.owner.req('PATCH', `/api/groups/${g.id}/members/${tableHelper.id}`, { description: '' });
+  assert.equal(pBare.status, 200);
+  assert.equal(pBare.data.group.members.find((m: any) => m.id === tableHelper.id).description, null);
+
+  // Non-owner cannot edit owner's AI description.
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const reg = await bob.req('POST', `/api/invites/${code}/redeem`, { name: `bob-desc-${Date.now() % 100000}`, password: 'password123' });
+  await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [reg.data.user.id] });
+  const forbid = await bob.req('PATCH', `/api/groups/${g.id}/members/${clientGit.id}`, { description: '篡改' });
+  assert.equal(forbid.status, 403);
+
+  // 7. Multiline descriptions collapse to one clean line (no prompt-section breakage).
+  const pMulti = await h.owner.req('PATCH', `/api/groups/${g.id}/members/${clientGit.id}`, {
+    description: '第一行\r\n任务看板：\n第二行\t内容',
+  });
+  assert.equal(pMulti.status, 200);
+  assert.equal(pMulti.data.group.members.find((m: any) => m.id === clientGit.id).description, '第一行 任务看板： 第二行 内容');
+
+  // 8. PATCH atomicity: if dirs / effort validation fails, description must NOT be partially mutated.
+  const badPatch = await h.owner.req('PATCH', `/api/groups/${g.id}/members/${clientGit.id}`, {
+    description: '不应写入的脏说明',
+    dirs: [{ path: join(h.srv.dir, 'nonexistent-dir-xyz'), mode: 'direct' }],
+  });
+  assert.equal(badPatch.status, 400);
+  const gCheck = (await h.owner.req('GET', '/api/groups')).data.groups.find((x: any) => x.id === g.id);
+  assert.equal(gCheck.members.find((m: any) => m.id === clientGit.id).description, '第一行 任务看板： 第二行 内容');
+
+  // 9. GET /api/defs?strictModel=1 judges personal scope strictly against Hub's live catalog (used by workbench).
+  assert.equal((await h.owner.req('PUT', '/api/defs/file', {
+    where: { scope: 'personal' }, id: 'owner-node-only',
+    content: '---\nname: 节点专属\nmodel: missing-on-hub-999\n---\nhi\n',
+  })).status, 200);
+  const strictList = (await h.owner.req('GET', '/api/defs?strictModel=1')).data;
+  const strictDef = strictList.agents.find((a: any) => a.id === 'owner-node-only' && a.scope === 'personal');
+  assert.equal(strictDef.model, null);
+  assert.match(strictDef.modelProblem, /missing-on-hub-999/);
+  assert.deepEqual(strictDef.fileProblems, []);
+});

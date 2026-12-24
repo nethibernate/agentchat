@@ -14,10 +14,19 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '仅补传 macOS 包到已有 Release 的 tag（如 v0.3.6）；留空则正常完整构建'
+        description: '仅补传 macOS 包到已有 Release 的 tag（如 v0.3.8）；留空则正常完整构建'
         required: false
         default: ''
         type: string
+      mac_runner:
+        description: 'macOS 构建机（默认 macos-15-intel 避开拥堵的 arm64 池，仍产出 arm64 + x64 双架构包）'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
   push:
     tags:
       - 'v*'
@@ -27,7 +36,7 @@ permissions:
   contents: write
 
 jobs:
-  # Resolve trigger mode (`mac_only`, `release_tag`, `checkout_ref`) once in bash
+  # Resolve trigger mode (`mac_only`, `release_tag`, `checkout_ref`, `mac_runner`) once in bash
   # because GitHub Actions expressions lack string slicing for `mac-v*`.
   plan:
     name: Plan build
@@ -37,6 +46,7 @@ jobs:
       mac_only: ${{ steps.p.outputs.mac_only }}
       release_tag: ${{ steps.p.outputs.release_tag }}
       checkout_ref: ${{ steps.p.outputs.checkout_ref }}
+      mac_runner: ${{ steps.p.outputs.mac_runner }}
     steps:
       - id: p
         shell: bash
@@ -45,10 +55,12 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           REF: ${{ github.ref }}
           INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_MAC_RUNNER: ${{ inputs.mac_runner }}
         run: |
           MAC_ONLY=false
           RELEASE_TAG=""
           CHECKOUT_REF=""
+          MAC_RUNNER="${INPUT_MAC_RUNNER:-macos-15-intel}"
           if [[ "$REF" == refs/tags/mac-v* ]]; then
             MAC_ONLY=true
             RELEASE_TAG="${REF_NAME#mac-}"
@@ -67,6 +79,7 @@ jobs:
           echo "mac_only=$MAC_ONLY" >> "$GITHUB_OUTPUT"
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
+          echo "mac_runner=$MAC_RUNNER" >> "$GITHUB_OUTPUT"
 
   ota:
     name: OTA bundle (~2 MB)
@@ -137,12 +150,14 @@ jobs:
             apps/desktop/dist/*-portable.zip
           if-no-files-found: error
 
-  # Tier 1 macOS build on macos-latest. Runs independently of the core
-  # (OTA + Windows) release so macOS runner queue spikes never block releases.
+  # Build macOS (both arm64 Apple Silicon and x64 Intel packages) directly on
+  # macos-15-intel by default to avoid GitHub's congested macOS arm64 pool
+  # (where runner-acquisition cancellations skip all downstream `needs` jobs
+  # even with `always()`). Runs independently of the core OTA + Windows release.
   build-mac:
-    name: Build macOS (macos-latest)
+    name: Build macOS (${{ needs.plan.outputs.mac_runner }})
     needs: plan
-    runs-on: macos-latest
+    runs-on: ${{ needs.plan.outputs.mac_runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -165,76 +180,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentChat-macOS-latest
-          path: |
-            apps/desktop/dist/*.dmg
-            apps/desktop/dist/*-portable.zip
-          if-no-files-found: error
-
-  # Tier 2 fallback on macos-15 when macos-latest fails or loses runner acquisition (`cancelled`).
-  # NOTE: Must use `always()` rather than `!cancelled()` — in GitHub Actions, an upstream `needs`
-  # job ending in `cancelled` makes downstream `cancelled()` return true too.
-  build-mac-15:
-    name: Build macOS (fallback macos-15)
-    needs: [plan, build-mac]
-    if: ${{ always() && needs.plan.result == 'success' && (needs.build-mac.result == 'failure' || needs.build-mac.result == 'cancelled') }}
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.checkout_ref }}
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - run: npm ci
-
-      - name: Build
-        working-directory: apps/desktop
-        run: npm run dist:mac
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: AgentChat-macOS-15
-          path: |
-            apps/desktop/dist/*.dmg
-            apps/desktop/dist/*-portable.zip
-          if-no-files-found: error
-
-  # Tier 3 fallback on the separate Intel pool (macos-15-intel) when both arm64 pools fail/cancel.
-  # Still produces both Apple Silicon (arm64) and Intel (x64) packages via electron-builder.
-  build-mac-intel:
-    name: Build macOS (fallback macos-15-intel)
-    needs: [plan, build-mac, build-mac-15]
-    if: ${{ always() && needs.plan.result == 'success' && needs.build-mac.result != 'success' && (needs.build-mac-15.result == 'failure' || needs.build-mac-15.result == 'cancelled') }}
-    runs-on: macos-15-intel
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.checkout_ref }}
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - run: npm ci
-
-      - name: Build
-        working-directory: apps/desktop
-        run: npm run dist:mac
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: AgentChat-macOS-intel
+          name: AgentChat-macOS
           path: |
             apps/desktop/dist/*.dmg
             apps/desktop/dist/*-portable.zip
@@ -274,20 +220,18 @@ jobs:
           tag_name: ${{ needs.plan.outputs.release_tag }}
           files: release-assets/latest.json
 
-  # Attach macOS full installers (.dmg + portable zip) to the target Release as soon
-  # as any tier (macos-latest, macos-15, or macos-15-intel) finishes.
+  # Attach macOS full installers (.dmg + portable zip) to the target Release once ready.
   release-mac:
     name: Attach macOS to GitHub Release
-    needs: [plan, release, build-mac, build-mac-15, build-mac-intel]
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.release_tag != '' && (needs.plan.outputs.mac_only == 'true' || needs.release.result == 'success') && (needs.build-mac.result == 'success' || needs.build-mac-15.result == 'success' || needs.build-mac-intel.result == 'success') }}
+    needs: [plan, release, build-mac]
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.release_tag != '' && (needs.plan.outputs.mac_only == 'true' || needs.release.result == 'success') && needs.build-mac.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: AgentChat-macOS*
+          name: AgentChat-macOS
           path: mac-assets
-          merge-multiple: true
 
       - name: Attach macOS installers & portable zips
         uses: softprops/action-gh-release@v2

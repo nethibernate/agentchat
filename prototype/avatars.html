@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 成员头像 · 草案</title>
+<style>
+  :root { --ink: #2a2221; --paper: #f7f3ec; --card: #fffdf9; --line: #e8e0d4; --mute: #8a7f74; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 40px 28px 64px; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: .5px; }
+  .lead { color: var(--mute); font-size: 14px; margin: 0 0 28px; line-height: 1.6; }
+  .lead label { margin-left: 10px; cursor: pointer; user-select: none; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1.5px solid var(--line); border-radius: 18px; padding: 18px 14px 14px; text-align: center; }
+  .card .frame { width: 112px; height: 112px; margin: 0 auto 12px; border-radius: 28px; overflow: hidden; }
+  .card b { display: block; font-size: 15px; }
+  .card small { display: block; color: var(--mute); font-size: 12px; margin-top: 3px; line-height: 1.5; }
+
+  h2 { font-size: 15px; margin: 40px 0 12px; }
+  .strips { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; }
+  .strip { border-radius: 16px; padding: 16px 18px; min-width: 0; }
+  .strip.light { background: #fff; border: 1.5px solid var(--line); }
+  .strip.dark { background: #1c1e23; color: #e7e3dd; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
+  .row .who { font-size: 13px; font-weight: 600; }
+  .row .who span { display: block; font-weight: 400; font-size: 11px; opacity: .55; margin-top: 1px; }
+  .sizes { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 10px; margin-top: 10px; padding-top: 12px; border-top: 1px dashed rgba(128,128,128,.3); }
+  .sizes .set { display: flex; align-items: flex-end; gap: 6px; }
+  .av { flex: none; overflow: hidden; display: block; }
+  .av.s40 { width: 40px; height: 40px; border-radius: 11px; }
+  .av.s32 { width: 32px; height: 32px; border-radius: 9px; }
+  .av.s24 { width: 24px; height: 24px; border-radius: 7px; }
+  .av.s20 { width: 20px; height: 20px; border-radius: 6px; }
+
+  /* ---- the critters ---- */
+  .critter { display: block; width: 100%; height: 100%; }
+  /* The face turns a little; the eyes inside it turn further, so they glance. */
+  .critter .face { --d: 1.2px; animation: var(--path, turn) var(--look, 9s) ease-in-out infinite var(--delay, 0s); }
+  .critter .eyes { --d: 2.4px; animation: var(--path, turn) var(--look, 9s) ease-in-out infinite var(--delay, 0s); }
+  .critter .lids { transform-box: fill-box; transform-origin: center; animation: var(--wink, blink) var(--blink, 5s) infinite var(--bdelay, 0s); }
+  @keyframes turn {
+    0%, 16%   { transform: translate(0, 0); }
+    22%, 36%  { transform: translate(calc(var(--d) * -1), 0); }
+    42%, 54%  { transform: translate(0, 0); }
+    60%, 74%  { transform: translate(var(--d), calc(var(--d) * -.45)); }
+    80%, 100% { transform: translate(0, 0); }
+  }
+  @keyframes peek {
+    0%, 20%   { transform: translate(0, 0); }
+    26%, 40%  { transform: translate(calc(var(--d) * .7), calc(var(--d) * -.8)); }
+    46%, 58%  { transform: translate(calc(var(--d) * -1), calc(var(--d) * .2)); }
+    64%, 100% { transform: translate(0, 0); }
+  }
+  @keyframes blink {
+    0%, 93.5%, 100% { transform: scaleY(1); }
+    96%             { transform: scaleY(.1); }
+  }
+  @keyframes blink2 {
+    0%, 88%, 93%, 100% { transform: scaleY(1); }
+    90%, 95.5%         { transform: scaleY(.1); }
+  }
+  .still .critter .face, .still .critter .eyes, .still .critter .lids { animation: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .critter .face, .critter .eyes, .critter .lids { animation: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>AI 成员头像 · 草案</h1>
+  <p class="lead">
+    照参考图的画法：粗线条、一笔成形的圆胖身子、小豆豆眼。眼睛会不时左右看、偶尔眨眼，每只的节奏错开，放在一起不会同步。
+    <label><input type="checkbox" id="still"> 暂停动画，看静止的样子</label>
+  </p>
+
+  <div class="grid" id="cards"></div>
+
+  <h2>放进成员列表里的样子</h2>
+  <div class="strips">
+    <div class="strip light" id="light"></div>
+    <div class="strip dark" id="dark"></div>
+  </div>
+</main>
+
+<script>
+// Each critter is one SVG on a 100×100 canvas; the body runs past the bottom edge.
+const INK = '#2a2221';
+const SW = 4.5;
+
+const BODY = {
+  // Short rounded ears on a broad head, one outline (the mauve one in the reference).
+  cat: 'M5 112 C3 84 8 56 18 42 C16 33 17 22 23 16 C26 13 30 13.5 33 16 C36.5 19 39.5 22.5 41.5 25.5 C47 24 53 24 58.5 25.5 C60.5 22.5 63.5 19 67 16 C70 13.5 74 13 77 16 C83 22 84 33 82 42 C92 56 97 84 95 112 Z',
+  // No ears: a bean (the orange one in the reference).
+  bean: 'M4 112 C2 68 14 20 50 19 C86 20 98 68 96 112 Z',
+};
+BODY.bear = BODY.bean;
+
+// Little arms, as in the references: hanging at the side, or a paw raised to the cheek.
+const ARM = {
+  down: c => `<path d="M8.5 76 C14 82 17.5 90 18 100 C18.2 103 16.5 105 14 104.5" fill="none" ${stroke(4.2)}/>`,
+  wave: c => `
+    <path d="M79 112 C79.5 99 74 90 69.5 84 C66 79.5 68.5 73 74 73.5 C79.5 74 84 80.5 86.5 88.5 C89 96.5 90.5 104 90.5 112" fill="${c.fill}" ${stroke(4.2)}/>
+    <path d="M70 79.5 Q73 79 75 81.5" fill="none" ${stroke(2.6)}/>`,
+};
+
+const SMILE = {
+  small: 'M42 63.5 Q50 71 58 63.5',
+  wide: 'M37 61.5 Q50 75.5 63 61.5',
+};
+
+const stroke = (w = SW) => `stroke="${INK}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"`;
+
+// Drawn behind the body.
+const BACK = {
+  bear: c => `<circle cx="24" cy="30" r="10.5" fill="${c.fill}" ${stroke()}/><circle cx="76" cy="30" r="10.5" fill="${c.fill}" ${stroke()}/>`,
+};
+
+// Drawn over the body, before the face.
+const ON_HEAD = {
+  leaf: () => `
+    <path d="M50 20.5 C49.5 16 48.5 12.5 47 10" fill="none" ${stroke(3.4)}/>
+    <path d="M48 11 C47 4 55 0.5 66 2.5 C65.5 11.5 58.5 17 48 11 Z" fill="#8ccb6e" ${stroke(3.4)}/>
+    <path d="M51 9.5 Q57 6.5 62 4.5" fill="none" ${stroke(2.4)}/>`,
+  antenna: () => `
+    <path d="M50 20 C49 14 51.5 11 55 8.5" fill="none" ${stroke(3.4)}/>
+    <circle cx="56.5" cy="7.5" r="4.6" fill="#ffd166" ${stroke(3.2)}/>`,
+  tuft: () => `<path d="M46.5 20 C43.5 12 51.5 7.5 55 11.5 C57 14 54.5 16.5 52.5 14.5" fill="none" ${stroke(3.4)}/>`,
+  hat: () => `
+    <path d="M20 33 C18 19 31 8.5 50 8.5 C69 8.5 82 19 80 33 Z" fill="#fff" ${stroke(4)}/>
+    <path d="M19.5 27 Q50 21.5 80.5 27 L80.5 34 Q50 28.5 19.5 34 Z" fill="#2f4a7a" ${stroke(3.4)}/>
+    <path d="M24.5 34 Q50 44 75.5 34 Q50 38 24.5 34 Z" fill="${INK}" ${stroke(3)}/>
+    <circle cx="50" cy="17.5" r="5" fill="#f2c14e" ${stroke(2.8)}/>
+    <path d="M50 15.4 V20 M47.9 18.6 Q50 21 52.1 18.6" fill="none" ${stroke(1.4)}/>`,
+};
+
+// Part of the face (moves with it), under the eyes.
+const ON_FACE = {
+  specs: () => `
+    <circle cx="38" cy="53" r="10" fill="#fff" fill-opacity=".6" ${stroke(3.2)}/>
+    <circle cx="62" cy="53" r="10" fill="#fff" fill-opacity=".6" ${stroke(3.2)}/>
+    <path d="M48 52 Q50 50 52 52 M28.2 51 L21 48 M71.8 51 L79 48" fill="none" ${stroke(3)}/>`,
+};
+
+const blush = color => color ? `
+  <path d="M24.5 63 L30 61.8 M25.5 68 L31 66.8" fill="none" stroke="${color}" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M75.5 63 L70 61.8 M74.5 68 L69 66.8" fill="none" stroke="${color}" stroke-width="3.4" stroke-linecap="round"/>` : '';
+
+function critter(c) {
+  const acc = c.acc ?? [];
+  const vars = [
+    `--look:${c.look}s`, `--delay:${c.delay}s`, `--blink:${c.blink}s`, `--bdelay:${c.bdelay}s`,
+    c.peek ? '--path:peek' : '', c.double ? '--wink:blink2' : '',
+  ].filter(Boolean).join(';');
+  return `<svg class="critter" viewBox="0 0 100 100" style="${vars}" role="img" aria-label="${c.name}">
+    <rect width="100" height="100" fill="${c.bg}"/>
+    ${BACK[c.body]?.(c) ?? ''}
+    <path d="${BODY[c.body]}" fill="${c.fill}" ${stroke()}/>
+    ${c.arm ? ARM[c.arm](c) : ''}
+    ${acc.filter(a => ON_HEAD[a]).map(a => ON_HEAD[a](c)).join('')}
+    <g class="face">
+      ${blush(c.blush)}
+      ${acc.filter(a => ON_FACE[a]).map(a => ON_FACE[a](c)).join('')}
+      <path d="${SMILE[c.smile]}" fill="none" ${stroke(4.2)}/>
+      <g class="eyes"><g class="lids">
+        <ellipse cx="38" cy="53" rx="4.4" ry="5.4" fill="${INK}"/>
+        <ellipse cx="62" cy="53" rx="4.4" ry="5.4" fill="${INK}"/>
+      </g></g>
+    </g>
+  </svg>`;
+}
+
+const CREW = [
+  { id: 'captain',   name: 'Captain', note: '船长帽 · 群主',        body: 'bean', fill: '#ebc9a6', bg: '#dcebf9', acc: ['hat'],     smile: 'small', blush: '#f0a58c', look: 9.5, delay: -3,   blink: 5.0, bdelay: -2.7 },
+  { id: 'orange',    name: '橘子',    note: '头顶小叶子',          body: 'bean', fill: '#f59b55', bg: '#ffe8d3', acc: ['leaf'],    smile: 'small', arm: 'down',       look: 9,   delay: -2,   blink: 4.4, bdelay: -1 },
+  { id: 'redbean',   name: '豆沙',    note: '猫耳朵、托腮',        body: 'cat',  fill: '#b97e7c', bg: '#f7e3e0', arm: 'wave',       smile: 'wide',  blush: '#f3b08f', look: 11,  delay: -6,   blink: 5.2, bdelay: -3 },
+  { id: 'mint',      name: '薄荷',    note: '圆眼镜，适合审查',    body: 'cat',  fill: '#8fd2b5', bg: '#ddf3ea', acc: ['specs'],   smile: 'small',                    look: 8,   delay: -4,   blink: 3.8, bdelay: -2.2, peek: true },
+  { id: 'blueberry', name: '蓝莓',    note: '小天线，会连眨两下',  body: 'bear', fill: '#88a9e9', bg: '#e1eafc', acc: ['antenna'], smile: 'small',                    look: 10,  delay: -1,   blink: 6.0, bdelay: -4,   double: true },
+  { id: 'custard',   name: '奶黄',    note: '圆耳朵、呆毛',        body: 'bear', fill: '#f7d36c', bg: '#fff4cf', acc: ['tuft'],    smile: 'wide',  blush: '#f4a487', look: 12,  delay: -8,   blink: 4.8, bdelay: -0.5, peek: true },
+];
+
+document.getElementById('cards').innerHTML = CREW.map(c => `
+  <div class="card"><div class="frame">${critter(c)}</div><b>${c.name}</b><small>${c.note}</small></div>`).join('');
+
+const rows = CREW.slice(0, 4).map(c => `
+  <div class="row"><span class="av s32">${critter(c)}</span>
+    <div class="who">${c.name}<span>${c.id === 'captain' ? '群主 · 空闲' : '工作中 · 读取 src/rank/…'}</span></div></div>`).join('');
+const sizes = `<div class="sizes">${['s40', 's32', 's24', 's20'].map(s => `<span class="set">${CREW.map(c => `<span class="av ${s}">${critter(c)}</span>`).join('')}</span>`).join('')}</div>`;
+document.getElementById('light').innerHTML = rows + sizes;
+document.getElementById('dark').innerHTML = rows + sizes;
+
+document.getElementById('still').addEventListener('change', e => document.body.classList.toggle('still', e.target.checked));
+</script>
+</body>
+</html>

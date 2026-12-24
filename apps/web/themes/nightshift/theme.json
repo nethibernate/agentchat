@@ -1,0 +1,23 @@
+{
+  "id": "nightshift",
+  "name": "夜航",
+  "version": "1.0.0",
+  "author": "AgentChat",
+  "description": "深色、信息密，像 IDE：群聊是标签页，名字对齐成一列，待批准在底部面板，状态栏一行看完。",
+  "scheme": "dark",
+  "modes": ["light", "dark"],
+  "layout": {
+    "groupList": "tree",
+    "groupHeader": "tabs",
+    "messages": "columns",
+    "attention": ["panel"],
+    "inspector": "sections",
+    "tasks": "list",
+    "statusBar": true
+  },
+  "options": [],
+  "swatches": {
+    "dark": ["#131416", "#131416", "#F0A940", "#18191C", "#18191C"],
+    "light": ["#F7F6F3", "#FBFAF7", "#B26B00", "#FBFAF7", "#F2F0EB"]
+  }
+}

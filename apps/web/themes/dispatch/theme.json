@@ -1,0 +1,23 @@
+{
+  "id": "dispatch",
+  "name": "调度台",
+  "version": "1.0.0",
+  "author": "AgentChat",
+  "description": "以团队为主：深色队伍栏里每个 AI 一张工位卡，任务按「卡住了 / 进行中 / 待办 / 完成」分开。",
+  "scheme": "light",
+  "modes": ["light", "dark"],
+  "layout": {
+    "groupList": "cards",
+    "groupHeader": "crew",
+    "messages": "bubbles",
+    "attention": ["crew"],
+    "inspector": "tabs",
+    "tasks": "lanes",
+    "statusBar": false
+  },
+  "options": [],
+  "swatches": {
+    "light": ["#EDF0F4", "#EDF0F4", "#FF6A2B", "#111A2C", "#FFFFFF"],
+    "dark": ["#0D1320", "#0D1320", "#FF7A3D", "#070C16", "#101827"]
+  }
+}

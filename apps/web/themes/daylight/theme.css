@@ -1,0 +1,119 @@
+/* 明窗 (daylight) — light, quiet, like a document.
+ * One accent (cobalt) and one "needs you" color (ochre); everything else is
+ * grey. Messages without bubbles; things that wait for you stack above the
+ * composer, one at a time. Light and dark color modes. */
+
+:root {
+  --ac-canvas: #F4F5F3;
+  --ac-surface: #FFFFFF;
+  --ac-raised: #FFFFFF;
+  --ac-sunk: #EDEEEB;
+  --ac-hover: #E9EAE6;
+  --ac-selected: #E3E5E0;
+  --ac-line: #E3E5E1;
+  --ac-line-strong: #D3D6D0;
+  --ac-ink: #1B1F23;
+  --ac-ink-2: #575E66;
+  --ac-ink-3: #8A9098;
+  --ac-accent: #2F5BEA;  --ac-accent-soft: #EBF0FE;  --ac-accent-ink: #1F45C4;
+  --ac-attn: #C8480C;    --ac-attn-soft: #FDF0E7;    --ac-attn-line: #F3C9AE;
+  --ac-run: #2F5BEA;     --ac-run-soft: #EBF0FE;     --ac-run-ink: #1F45C4;
+  --ac-ok: #2B7A3F;      --ac-ok-soft: #E8F3EA;
+  --ac-err: #C2372E;     --ac-err-soft: #FBE9E7;
+  --ac-gold: #B98A12;    --ac-gold-soft: #F8EED3;    --ac-gold-ink: #8C6300;  --ac-on-gold: #FFFFFF;
+  --ac-q: #2F5BEA;       --ac-q-soft: #EBF0FE;
+  --ac-mine-bg: #EBF0FE;
+  --ac-code-bg: #1F2328;
+  --ac-code-ink: #F2E6D8;
+  --ac-av-0: #22272E; --ac-av-1: #3B6E5A; --ac-av-2: #4F5BD5; --ac-av-3: #8A5A9E;
+  --ac-av-4: #C0663B; --ac-av-5: #3C8DAD; --ac-av-6: #6B7A2E; --ac-av-7: #9A4E4E;
+  --ac-rail-bg: #F4F5F3;
+  --ac-list-bg: #F4F5F3;
+  --ac-inspector-bg: #FFFFFF;
+  --ac-font: "Geist", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-font-display: "Geist", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-font-mono: "Geist Mono", "JetBrains Mono", Consolas, monospace;
+  --ac-radius: 8px;
+  --ac-radius-lg: 12px;
+  --ac-avatar-radius-ai: 9px;
+  --ac-icon-stroke: 1.75;
+  --ac-inspector-w: 344px;
+  --ac-chat-pad: 24px;
+  --dl-sheet: #FFFFFF;             /* tiles and the white sheet */
+  --dl-on-ink: #FFFFFF;
+  --dl-deck: #FFFCFA;              /* the waiting deck, a warm paper */
+  --dl-deck-under: #FFF8F3;
+  --dl-deck-shadow: 0 6px 24px rgba(200, 72, 12, .08);
+}
+
+/* At night the window dims: warm greys, the same cobalt and ochre, a little brighter. */
+[data-mode="dark"] {
+  --ac-canvas: #17181A;
+  --ac-surface: #1D1E21;
+  --ac-raised: #222326;
+  --ac-sunk: #262729;
+  --ac-hover: #2A2B2E;
+  --ac-selected: #303135;
+  --ac-line: #2E3033;
+  --ac-line-strong: #3E4044;
+  --ac-backdrop: rgba(0, 0, 0, .55);
+  --ac-shadow-color: rgba(0, 0, 0, .4);
+  --ac-ink: #E8E6E1;
+  --ac-ink-2: #A8A59F;
+  --ac-ink-3: #77746F;
+  --ac-accent: #6F8FF5;  --ac-accent-soft: rgba(111, 143, 245, .15);  --ac-accent-ink: #A8BCFA;  --ac-accent-fill: #4565D0;
+  --ac-attn: #E8864D;    --ac-attn-soft: rgba(232, 134, 77, .13);    --ac-attn-line: rgba(232, 134, 77, .4);  --ac-on-attn: #1C0F06;
+  --ac-run: #6F8FF5;     --ac-run-soft: rgba(111, 143, 245, .14);    --ac-run-ink: #A8BCFA;
+  --ac-ok: #6CB880;      --ac-ok-soft: rgba(108, 184, 128, .13);
+  --ac-err: #EA746B;     --ac-err-soft: rgba(234, 116, 107, .14);
+  --ac-gold: #D9AE48;    --ac-gold-soft: rgba(217, 174, 72, .15);    --ac-gold-ink: #E3C06C;  --ac-on-gold: #1B1405;
+  --ac-q: #6F8FF5;       --ac-q-soft: rgba(111, 143, 245, .14);
+  --ac-mine-bg: rgba(111, 143, 245, .12);
+  --ac-code-bg: #121314;
+  --ac-code-ink: #EBDCC8;
+  --ac-av-0: #8C939C; --ac-av-1: #5A9A80; --ac-av-2: #7C86E8; --ac-av-3: #A87DBA;
+  --ac-av-4: #D08657; --ac-av-5: #5FA9C6; --ac-av-6: #93A24D; --ac-av-7: #BC7070;
+  --ac-on-avatar: #FFFFFF;
+  --ac-rail-bg: #17181A;
+  --ac-list-bg: #17181A;
+  --ac-inspector-bg: #1D1E21;
+  --dl-sheet: #222326;
+  --dl-on-ink: #17181A;
+  --dl-deck: #2A2522;
+  --dl-deck-under: #262220;
+  --dl-deck-shadow: 0 6px 24px rgba(0, 0, 0, .35);
+}
+
+/* rail and list share the canvas; the chat is the one white sheet */
+.rail { border-right: 0; }
+.ws-item { background: var(--dl-sheet); box-shadow: 0 0 0 1px var(--ac-line); color: var(--ac-ink); }
+.ws-item.on { background: var(--ac-ink); color: var(--dl-on-ink); box-shadow: none; }
+.ws-item.on::before { background: var(--ac-ink); }
+.sidebar { border-right: 1px solid var(--ac-line); }
+.new-group { background: var(--dl-sheet); }
+.ws-mark { background: var(--ac-ink); color: var(--dl-on-ink); }
+
+/* title header */
+.head-title .group-title { font-size: 17px; }
+.head-meta .perm-btn { border: 0; padding: 0; height: auto; color: var(--ac-accent-ink); }
+.live-chip { background: var(--ac-sunk); color: var(--ac-ink-2); }
+.live-chip b { color: var(--ac-ink); }
+.live-chip.wait b { color: inherit; }
+
+/* document messages */
+.msg-meta .name { font-size: 14px; }
+.layout-document .msg.mine { background: var(--ac-accent-soft); }
+.steps-line { background: var(--dl-sheet); }
+
+/* the deck */
+.att-deck-card { background: var(--dl-deck); box-shadow: var(--dl-deck-shadow); }
+.att-deck.stacked::before, .att-deck.stacked::after { background: var(--dl-deck-under); }
+.att-deck .btn.primary { background: var(--ac-ink); border-color: var(--ac-ink); color: var(--dl-on-ink); }
+.att-deck .approval:not(.compact) .ap-head { font-size: 14px; }
+
+/* composer */
+.composer .send { background: var(--ac-accent-fill); }
+
+/* inspector */
+.insp-tabs button.on { border-bottom-color: var(--ac-ink); }
+.goal-text { font-size: 15px; }

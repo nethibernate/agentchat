@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<title>AgentChat — 选择服务器</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #18191c;
+    --card: #222429;
+    --sunk: #1a1c20;
+    --line: #32353d;
+    --line-hi: #484d59;
+    --ink: #eceef2;
+    --ink-2: #a5aab5;
+    --ink-3: #767b87;
+    --accent: #5b7cfa;
+    --accent-hi: #6f8dff;
+    --accent-soft: rgba(91, 124, 250, 0.16);
+    --ok: #3ba55d;
+    --err-bg: #3a2326;
+    --err-ink: #f5b5b1;
+    font: 14px/1.55 "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); }
+  body { display: grid; place-items: center; padding: 28px 20px; overflow: auto; }
+  .wrap { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 18px; }
+  .head { display: flex; flex-direction: column; gap: 4px; text-align: center; margin-bottom: 4px; }
+  .brand { font-size: 24px; font-weight: 800; letter-spacing: 0.02em; color: var(--accent-hi); }
+  .sub { color: var(--ink-2); font-size: 13.5px; margin: 0; }
+  .err { background: var(--err-bg); color: var(--err-ink); border: 1px solid rgba(245, 181, 177, 0.25); border-radius: 10px; padding: 11px 14px; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+  .sec-title { font-size: 12px; font-weight: 600; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.05em; margin: 0; }
+  .local-row { display: flex; align-items: center; gap: 14px; }
+  .ico { width: 42px; height: 42px; border-radius: 11px; background: var(--accent-soft); color: var(--accent-hi); display: grid; place-items: center; font-size: 20px; flex: none; }
+  .info { flex: 1; min-width: 0; }
+  .info b { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; }
+  .info p { margin: 2px 0 0; font-size: 12.5px; color: var(--ink-2); }
+  .tag { font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-hi); }
+  .tag.ok { background: rgba(59, 165, 93, 0.16); color: #5fd184; }
+  button { padding: 8px 16px; border-radius: 8px; border: 1px solid var(--line-hi); background: var(--sunk); color: var(--ink); font: inherit; font-size: 13.5px; font-weight: 500; cursor: pointer; transition: background .12s, border-color .12s, opacity .12s; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: var(--ink-3); background: #2a2d35; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hi); border-color: var(--accent-hi); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  ul.srv-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: 210px; overflow: auto; }
+  ul.srv-list li { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--sunk); border: 1px solid var(--line); }
+  ul.srv-list li .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); flex: none; }
+  ul.srv-list li .dot.on { background: var(--ok); }
+  ul.srv-list li .meta { flex: 1; min-width: 0; }
+  ul.srv-list li .meta b { display: flex; align-items: center; gap: 6px; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  ul.srv-list li .meta small { display: block; color: var(--ink-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  ul.srv-list li button { padding: 5px 12px; font-size: 12.5px; }
+  ul.srv-list li button.x { border-color: transparent; background: transparent; color: var(--ink-3); padding: 4px 7px; font-size: 15px; }
+  ul.srv-list li button.x:hover:not(:disabled) { color: var(--err-ink); background: rgba(245, 181, 177, 0.1); }
+  .form-row { display: flex; gap: 8px; }
+  input { flex: 1; min-width: 0; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--sunk); color: var(--ink); font: inherit; font-size: 13.5px; }
+  input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .hint { margin: 0; color: var(--ink-3); font-size: 12px; }
+  .divider { border: 0; border-top: 1px solid var(--line); margin: 2px 0; }
+  .env-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .env-head-left { display: flex; align-items: center; gap: 8px; }
+  .env-acts { display: flex; gap: 8px; }
+  .env-list { display: flex; flex-direction: column; gap: 6px; }
+  .env-item { display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px; border-radius: 9px; background: var(--sunk); border: 1px solid var(--line); }
+  .env-dot { width: 9px; height: 9px; border-radius: 50%; margin-top: 6px; flex: none; background: var(--ink-3); }
+  .env-dot.ok { background: var(--ok); }
+  .env-dot.warn { background: #e5a93c; }
+  .env-meta { flex: 1; min-width: 0; }
+  .env-meta b { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+  .env-meta small { display: block; color: var(--ink-2); font-size: 12px; word-break: break-word; margin-top: 1px; }
+  .env-meta code { display: block; color: var(--ink-3); font-size: 11px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button.sm { padding: 5px 11px; font-size: 12px; }
+  .upd-bar-wrap { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); font-size: 12.5px; }
+  .upd-bar-wrap.ready { border-color: rgba(59, 165, 93, 0.5); background: rgba(59, 165, 93, 0.12); }
+  .upd-bar-wrap .u-text { flex: 1; min-width: 0; color: var(--ink-2); }
+  .upd-bar-wrap .u-text b { color: var(--ink); margin-right: 6px; }
+  .upd-foot { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--ink-3); padding: 0 4px; }
+  .upd-foot button { padding: 3px 9px; font-size: 12px; }
+</style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="head">
+      <div class="brand">AgentChat</div>
+      <p class="sub">选择使用本机服务，或连接到其他 AgentChat 服务器</p>
+    </header>
+
+    <div id="err" class="err" hidden></div>
+
+    <section class="card">
+      <h2 class="sec-title">本机服务</h2>
+      <div class="local-row">
+        <div class="ico" aria-hidden="true">🖥</div>
+        <div class="info">
+          <b>本机 AgentChat <span id="local-tag" class="tag" hidden></span></b>
+          <p id="local-sub">使用这台电脑上的本机服务与数据</p>
+        </div>
+        <button type="button" class="primary" id="btn-local">进入本机</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="sec-title">连接其他服务器</h2>
+      <div id="saved-wrap" hidden>
+        <ul id="list" class="srv-list"></ul>
+        <hr class="divider">
+      </div>
+      <form id="f">
+        <div class="form-row">
+          <input id="url" placeholder="例如 192.168.1.20:8787 或粘贴邀请链接" spellcheck="false" autocomplete="off">
+          <button type="submit" class="primary" id="go" disabled>连接</button>
+        </div>
+      </form>
+      <p class="hint">只填主机和端口时默认按 http 连接；连上服务器后可直接登录或创建新账号。</p>
+    </section>
+
+    <section class="card">
+      <div class="env-toggle">
+        <div class="env-head-left">
+          <h2 class="sec-title">本机工具与 AI 运行时</h2>
+          <span id="env-summary" class="tag" hidden></span>
+        </div>
+        <div class="env-acts">
+          <button type="button" class="sm" id="btn-env-refresh" hidden>重新检测</button>
+          <button type="button" class="sm" id="btn-env-toggle">本机工具检测</button>
+        </div>
+      </div>
+      <div id="env-panel" hidden>
+        <div id="env-err" class="err" hidden></div>
+        <div id="env-list" class="env-list"></div>
+      </div>
+    </section>
+
+    <div id="upd-banner" class="upd-bar-wrap" hidden>
+      <div class="u-text" id="upd-text"></div>
+      <div class="env-acts">
+        <button type="button" class="primary sm" id="btn-upd-act" hidden></button>
+      </div>
+    </div>
+    <footer class="upd-foot">
+      <span id="upd-ver">AgentChat</span>
+      <button type="button" id="btn-upd-check">检查更新</button>
+    </footer>
+  </main>
+<script src="join.js"></script>
+</body>
+</html>

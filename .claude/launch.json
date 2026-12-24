@@ -1,0 +1,70 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "agentchat",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "start"
+      ],
+      "env": {
+        "AGENTCHAT_DB": "data/preview.db",
+        "PORT": "8798"
+      },
+      "port": 8798
+    },
+    {
+      "name": "agentchat-collab",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "start"
+      ],
+      "env": {
+        "AGENTCHAT_DB": "data/collab-preview.db",
+        "PORT": "8799"
+      },
+      "port": 8799
+    },
+    {
+      "name": "agentchat-server",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "run",
+        "dev:server"
+      ],
+      "port": 8787
+    },
+    {
+      "name": "agentchat-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "run",
+        "dev:web"
+      ],
+      "port": 5173
+    },
+    {
+      "name": "agentchat-prototype",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "-y",
+        "http-server",
+        "prototype",
+        "-p",
+        "5174",
+        "-c-1"
+      ],
+      "port": 5174
+    },
+    {
+      "name": "agentchat-fake",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "tsx",
+        "scripts/fake-server.mts",
+        "8797"
+      ],
+      "port": 8797
+    }
+  ]
+}

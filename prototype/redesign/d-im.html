@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D · 飞书风 — AgentChat 界面方案</title>
+<script src="icons.js" defer></script>
+<style>
+/* D · 飞书风：用大家天天在用的 IM 习惯。气泡、会话列表、右侧群信息抽屉；
+   AI 的结构化内容（分派任务、提问、合并）用带色条的消息卡片，审批集中在「待处理」里。 */
+:root {
+  --chrome: #EEF0F3; --list: #F7F8FA; --surface: #FFFFFF; --sunk: #F2F3F5; --hover: #E8EAED; --sel: #E1EAFF;
+  --tx: #1F2329; --tx2: #646A73; --tx3: #8F959E; --line: #DEE0E3; --line-2: #D0D3D6;
+  --blue: #3370FF; --blue-soft: #E1EAFF; --blue-ink: #245BDB;
+  --orange: #FF8800; --orange-soft: #FFF3E5; --orange-ink: #D25F00;
+  --green: #2EA121; --green-soft: #E4F5E2; --red: #F54A45; --purple: #7F3BF5; --purple-soft: #EFE6FE; --teal: #00A3A3;
+  --sans: "PingFang SC", "Microsoft YaHei", "Helvetica Neue", system-ui, sans-serif;
+  --mono: "SF Mono", "Cascadia Code", Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body { font: 14px/1.6 var(--sans); color: var(--tx); background: var(--chrome); overflow: hidden; -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+ul { list-style: none; }
+code { font-family: var(--mono); font-size: 12.5px; background: rgba(31,35,41,.06); padding: 1px 5px; border-radius: 4px; }
+.ic { display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; }
+.ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+.app { display: grid; grid-template-columns: 68px 288px minmax(0, 1fr) 336px; height: 100vh; }
+
+/* 导航 */
+.nav { display: flex; flex-direction: column; align-items: center; padding: 14px 0 12px; gap: 6px; }
+.nav .me { width: 36px; height: 36px; border-radius: 50%; background: #E0703F; color: #fff; display: grid; place-items: center; font-weight: 600; margin-bottom: 12px; position: relative; }
+.nav .me::after { content: ""; position: absolute; right: 0; bottom: 0; width: 10px; height: 10px; border-radius: 50%; background: var(--green); border: 2px solid var(--chrome); }
+.nv { width: 56px; padding: 6px 0 4px; border-radius: 10px; display: flex; flex-direction: column; align-items: center; gap: 1px; font-size: 11px; color: var(--tx2); position: relative; }
+.nv .ic { width: 22px; height: 22px; }
+.nv:hover { background: var(--hover); }
+.nv.on { color: var(--blue); background: var(--sel); }
+.nv .n { position: absolute; top: 2px; right: 8px; min-width: 16px; height: 16px; border-radius: 8px; background: var(--red); color: #fff; font-size: 10px; line-height: 16px; text-align: center; padding: 0 4px; }
+.nav .sp { flex: 1; }
+
+/* 会话列表 */
+.list { background: var(--list); border-left: 1px solid var(--line); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.list-h { padding: 14px 14px 8px; display: flex; align-items: center; gap: 8px; }
+.ws { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 16px; padding: 2px 6px; margin-left: -6px; border-radius: 6px; }
+.ws:hover { background: var(--hover); }
+.ws .ic { width: 14px; height: 14px; color: var(--tx3); }
+.plus { margin-left: auto; width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center; color: var(--tx2); }
+.plus:hover { background: var(--hover); }
+.srch { margin: 0 14px 8px; height: 32px; border-radius: 6px; background: var(--hover); display: flex; align-items: center; gap: 6px; padding: 0 10px; color: var(--tx3); font-size: 13px; }
+.srch .ic { width: 15px; height: 15px; }
+.filt { display: flex; gap: 6px; padding: 0 14px 8px; }
+.filt button { height: 26px; padding: 0 10px; border-radius: 13px; font-size: 12.5px; color: var(--tx2); }
+.filt button.on { background: var(--surface); color: var(--blue); box-shadow: 0 0 0 1px var(--line); font-weight: 500; }
+.filt button span { color: var(--orange-ink); }
+.convs { flex: 1; overflow-y: auto; }
+.cv { display: grid; grid-template-columns: 44px 1fr auto; gap: 0 10px; padding: 10px 14px; cursor: pointer; align-items: center; }
+.cv:hover { background: var(--hover); }
+.cv.on { background: var(--sel); }
+.cv.pinned { background: #FFF8EE; }
+.cv.pinned:hover { background: #FFF1DD; }
+.mosaic { width: 44px; height: 44px; border-radius: 10px; overflow: hidden; display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--line); }
+.mosaic span { display: grid; place-items: center; color: #fff; font-size: 10px; font-weight: 600; }
+.mosaic span .ic { width: 12px; height: 12px; }
+.bot { width: 44px; height: 44px; border-radius: 10px; display: grid; place-items: center; color: #fff; }
+.bot .ic { width: 22px; height: 22px; }
+.cv-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 6px; }
+.lbl { font-size: 11px; font-weight: 500; padding: 0 5px; height: 18px; line-height: 18px; border-radius: 4px; flex: none; }
+.lbl.o { background: var(--orange-soft); color: var(--orange-ink); }
+.lbl.b { background: var(--blue-soft); color: var(--blue-ink); }
+.lbl.g { background: var(--green-soft); color: var(--green); }
+.cv-last { grid-column: 2; font-size: 12.5px; color: var(--tx3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cv-time { grid-row: 1; grid-column: 3; font-size: 12px; color: var(--tx3); }
+.cv .badge { grid-row: 2; grid-column: 3; justify-self: end; min-width: 18px; height: 18px; border-radius: 9px; background: var(--red); color: #fff; font-size: 11px; line-height: 18px; text-align: center; padding: 0 5px; }
+.cv .badge.mute { background: var(--line-2); }
+.c-cap { background: #2B2F36; } .c-be { background: #00A3A3; } .c-fe { background: #3370FF; } .c-rv { background: #7F3BF5; } .c-alice { background: #E0703F; } .c-wang { background: #FF8800; } .c-bot { background: linear-gradient(135deg, #FF9D2E, #FF7A00); } .c-g { background: #8F959E; }
+
+/* 聊天 */
+.chat { background: var(--surface); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ch { height: 60px; display: flex; align-items: center; gap: 10px; padding: 0 20px; border-bottom: 1px solid var(--line); }
+.ch .mosaic { width: 36px; height: 36px; border-radius: 8px; }
+.ch-name { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.ch-sub { font-size: 12px; color: var(--tx3); line-height: 1.2; }
+.ch-acts { margin-left: auto; display: flex; gap: 4px; }
+.ha { height: 32px; min-width: 32px; padding: 0 8px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; color: var(--tx2); font-size: 13px; }
+.ha:hover { background: var(--sunk); }
+.ha.on { color: var(--blue); background: var(--blue-soft); }
+.pinbar { display: flex; align-items: center; gap: 10px; padding: 8px 20px; background: var(--orange-soft); border-bottom: 1px solid #FFE1BD; font-size: 13px; color: var(--orange-ink); }
+.pinbar .ic { width: 16px; height: 16px; }
+.pinbar b { font-weight: 600; }
+.pinbar .t { color: var(--tx2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.pinbar button { color: var(--orange-ink); font-weight: 500; display: inline-flex; align-items: center; }
+.pinbar button .ic { width: 14px; height: 14px; }
+.statusbar { display: flex; align-items: center; gap: 14px; padding: 6px 20px; font-size: 12px; color: var(--tx3); border-bottom: 1px solid var(--line); }
+.statusbar span { display: inline-flex; align-items: center; gap: 4px; }
+.statusbar .ic { width: 13px; height: 13px; }
+.statusbar .run { color: var(--blue-ink); }
+.statusbar .r { margin-left: auto; }
+.statusbar a { color: var(--blue); cursor: pointer; }
+.spin { width: 10px; height: 10px; border-radius: 50%; border: 1.6px solid var(--blue); border-right-color: transparent; animation: spin .9s linear infinite; display: inline-block; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.msgs { flex: 1; overflow-y: auto; padding: 16px 20px 20px; display: flex; flex-direction: column; gap: 16px; background: var(--surface); }
+.tip { align-self: center; font-size: 12px; color: var(--tx3); }
+.m { display: flex; gap: 10px; max-width: 78%; }
+.m.me { align-self: flex-end; flex-direction: row-reverse; }
+.av { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 14px; font-weight: 600; flex: none; position: relative; }
+.av.ai { border-radius: 10px; }
+.av .ic { width: 18px; height: 18px; }
+.av .aib { position: absolute; right: -4px; bottom: -4px; height: 14px; padding: 0 3px; border-radius: 4px; background: var(--surface); color: var(--tx2); font-size: 9px; line-height: 14px; font-weight: 700; box-shadow: 0 0 0 1px var(--line); }
+.who { font-size: 12px; color: var(--tx3); margin-bottom: 4px; display: flex; gap: 6px; align-items: center; }
+.m.me .who { justify-content: flex-end; }
+.who .lbl { height: 16px; line-height: 16px; font-size: 10.5px; }
+.bub { background: var(--sunk); border-radius: 4px 10px 10px 10px; padding: 9px 12px; line-height: 1.65; word-break: break-word; }
+.m.me .bub { background: var(--blue-soft); border-radius: 10px 4px 10px 10px; }
+.at { color: var(--blue); }
+.steps { margin-top: 4px; font-size: 12px; color: var(--tx3); display: flex; gap: 10px; }
+.steps button { color: var(--blue-ink); }
+.steps button:hover { text-decoration: underline; }
+
+.card { width: 420px; max-width: 100%; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface); box-shadow: 0 2px 8px rgba(31,35,41,.05); }
+.card + .card, .bub + .card { margin-top: 6px; }
+.card-h { padding: 10px 14px; font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+.card-h .ic { width: 16px; height: 16px; }
+.card-h.blue { background: var(--blue-soft); color: var(--blue-ink); }
+.card-h.purple { background: var(--purple-soft); color: var(--purple); }
+.card-h.green { background: var(--green-soft); color: #23831A; }
+.card-h.orange { background: var(--orange-soft); color: var(--orange-ink); }
+.card-h small { margin-left: auto; font-weight: 400; font-size: 12px; opacity: .8; }
+.card-b { padding: 10px 14px 12px; font-size: 13.5px; }
+.trow { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px dashed var(--line); }
+.trow:last-child { border-bottom: 0; }
+.trow .id { font-family: var(--mono); font-size: 12px; color: var(--tx3); width: 22px; }
+.trow .person { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--tx2); padding: 1px 8px 1px 2px; border-radius: 10px; background: var(--sunk); }
+.trow .person i { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; color: #fff; font-style: normal; font-size: 10px; }
+.trow .later { margin-left: auto; font-size: 12px; color: var(--tx3); }
+.opts { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.opt { height: 34px; border-radius: 6px; border: 1px solid var(--line); display: flex; align-items: center; padding: 0 12px; font-size: 13.5px; justify-content: space-between; color: var(--tx2); }
+.opt.on { border-color: var(--purple); color: var(--purple); background: var(--purple-soft); font-weight: 500; }
+.opt small { color: var(--tx3); font-size: 12px; font-weight: 400; }
+.card-note { margin-top: 8px; font-size: 12px; color: var(--tx3); }
+.files li { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12.5px; padding: 3px 0; color: var(--tx2); }
+.files .p { color: var(--green); } .files .d { color: var(--red); }
+.card-f { display: flex; gap: 8px; padding: 0 14px 12px; }
+.cbtn { height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--line-2); font-size: 13px; background: var(--surface); }
+.cbtn:hover { background: var(--sunk); }
+.cbtn.pri { background: var(--blue); border-color: var(--blue); color: #fff; }
+.cbtn.pri:hover { background: var(--blue-ink); }
+.cbtn.red { color: var(--red); }
+.typing { display: inline-flex; gap: 3px; align-items: center; margin-left: 2px; }
+.typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--tx3); animation: blink 1.2s infinite; }
+.typing i:nth-child(2) { animation-delay: .2s; } .typing i:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 50% { opacity: .25; } }
+
+.comp { border-top: 1px solid var(--line); padding: 8px 20px 12px; }
+.tb { display: flex; gap: 2px; margin-bottom: 4px; }
+.tb button { width: 30px; height: 30px; border-radius: 6px; display: grid; place-items: center; color: var(--tx2); }
+.tb button:hover { background: var(--sunk); }
+.comp textarea { width: 100%; border: 0; outline: none; resize: none; font: inherit; color: var(--tx); background: none; padding: 2px 4px; }
+.comp textarea::placeholder { color: var(--tx3); }
+.comp-f { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--tx3); }
+.comp-f .send { height: 30px; padding: 0 16px; border-radius: 6px; background: var(--blue); color: #fff; font-size: 13px; }
+
+/* 群信息抽屉 */
+.drawer { background: var(--surface); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.dr-h { height: 60px; display: flex; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 15px; }
+.dr-h .ha { margin-left: auto; }
+.dtabs { display: flex; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.dtabs button { flex: 1; height: 40px; font-size: 13.5px; color: var(--tx2); border-bottom: 2px solid transparent; }
+.dtabs button.on { color: var(--blue); border-bottom-color: var(--blue); font-weight: 500; }
+.dtabs b { color: var(--orange-ink); font-weight: 600; }
+.dpane { display: none; flex: 1; overflow-y: auto; padding: 14px 16px 20px; background: var(--list); }
+.dpane.on { display: block; }
+.ap { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-bottom: 12px; }
+.ap .card-b p { color: var(--tx2); font-size: 13px; }
+.ap .who-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ap .who-row .av { width: 28px; height: 28px; font-size: 12px; }
+.ap .who-row b { font-weight: 600; }
+.ap pre { font-family: var(--mono); font-size: 12.5px; background: #1F2329; color: #E8EAED; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; margin: 6px 0; }
+.kv { display: grid; grid-template-columns: 52px 1fr; gap: 3px 8px; font-size: 13px; margin-top: 4px; }
+.kv span:nth-child(odd) { color: var(--tx3); }
+.ap .card-f { flex-wrap: wrap; }
+.dsec { margin-bottom: 18px; }
+.dsec h4 { font-size: 13px; color: var(--tx2); font-weight: 500; margin-bottom: 8px; display: flex; justify-content: space-between; }
+.dsec h4 small { font-weight: 400; color: var(--tx3); font-size: 12px; }
+.muted-note { font-size: 12px; color: var(--tx3); text-align: center; margin-top: 4px; }
+.mrow { display: flex; gap: 10px; padding: 8px 0; border-bottom: 1px dashed var(--line); }
+.mrow:last-child { border-bottom: 0; }
+.mrow .av { width: 32px; height: 32px; font-size: 13px; }
+.mrow b { font-weight: 600; margin-right: 6px; }
+.mrow .lbl { margin-right: 4px; background: var(--sunk); color: var(--tx2); }
+.mrow .lbl.o { background: var(--orange-soft); color: var(--orange-ink); }
+.mrow small { display: block; font-size: 12px; color: var(--tx3); }
+.mrow .duty { display: block; font-size: 12.5px; color: var(--tx2); }
+.mrow em { display: block; width: fit-content; font-style: normal; font-size: 12px; color: var(--blue-ink); background: var(--blue-soft); border-radius: 4px; padding: 1px 6px; margin-top: 3px; }
+.mrow em.o { color: var(--orange-ink); background: var(--orange-soft); }
+.lbl { background: var(--sunk); }
+
+@media (max-width: 1280px) { .app { grid-template-columns: 68px 260px minmax(0, 1fr); } .drawer { display: none; } }
+@media (max-width: 820px) { .app { grid-template-columns: minmax(0, 1fr); } .nav, .list { display: none; } .m { max-width: 92%; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="nav">
+    <span class="me">a</span>
+    <button class="nv on"><i class="ic" data-i="chat"></i>消息<span class="n">5</span></button>
+    <button class="nv"><i class="ic" data-i="bot"></i>AI 成员</button>
+    <button class="nv"><i class="ic" data-i="tag"></i>模型</button>
+    <button class="nv"><i class="ic" data-i="users"></i>团队</button>
+    <span class="sp"></span>
+    <button class="nv"><i class="ic" data-i="sliders"></i>设置</button>
+  </nav>
+
+  <aside class="list">
+    <div class="list-h"><button class="ws">AgentChat<i class="ic" data-i="down"></i></button><button class="plus" title="新建群聊"><i class="ic" data-i="plus"></i></button></div>
+    <div class="srch"><i class="ic" data-i="search"></i>搜索</div>
+    <div class="filt"><button class="on">全部</button><button>待处理 <span>3</span></button><button>进行中</button><button>已完成</button></div>
+    <ul class="convs">
+      <!-- 所有群的审批、提问、验收集中在一个置顶会话里 -->
+      <li class="cv pinned"><span class="bot c-bot"><i class="ic" data-i="inbox"></i></span><span class="cv-name">待处理</span><span class="cv-time">14:15</span><span class="cv-last">后端开发 想运行 npm run bench …</span><span class="badge">3</span></li>
+      <li class="cv on"><span class="mosaic"><span class="c-cap"><i class="ic" data-i="anchor"></i></span><span class="c-be">后</span><span class="c-fe">前</span><span class="c-wang">王</span></span><span class="cv-name">导出 CSV 报表<span class="lbl o">待批准</span></span><span class="cv-time">14:15</span><span class="cv-last">前端开发：导出按钮已经加在筛选栏右侧…</span></li>
+      <li class="cv"><span class="mosaic"><span class="c-cap"><i class="ic" data-i="anchor"></i></span><span class="c-fe">前</span><span class="c-alice">a</span><span class="c-g">+1</span></span><span class="cv-name">登录页改版<span class="lbl o">等回答</span></span><span class="cv-time">13:40</span><span class="cv-last">Captain：验证码放在密码下面还是右侧？</span><span class="badge">1</span></li>
+      <li class="cv"><span class="mosaic"><span class="c-cap"><i class="ic" data-i="anchor"></i></span><span class="c-be">后</span><span class="c-rv">审</span><span class="c-alice">a</span></span><span class="cv-name">修复 Kiro MCP 断连<span class="lbl b">处理中</span></span><span class="cv-time">14:12</span><span class="cv-last">代码审查 正在看 acp.ts · 第 9 步</span><span class="badge mute">2</span></li>
+      <li class="cv"><span class="mosaic"><span class="c-cap">O5</span><span class="c-alice">a</span><span class="c-g"></span><span class="c-g"></span></span><span class="cv-name">average 空数组处理</span><span class="cv-time">昨天</span><span class="cv-last">claude-opus-5.5：第 1 轮改好了</span></li>
+      <li class="cv"><span class="mosaic"><span class="c-cap"><i class="ic" data-i="anchor"></i></span><span class="c-rv">审</span><span class="c-alice">a</span><span class="c-g"></span></span><span class="cv-name">API 文档整理<span class="lbl g">已完成</span></span><span class="cv-time">11/28</span><span class="cv-last">你已验收</span></li>
+    </ul>
+  </aside>
+
+  <main class="chat">
+    <header class="ch">
+      <span class="mosaic"><span class="c-cap"><i class="ic" data-i="anchor"></i></span><span class="c-be">后</span><span class="c-fe">前</span><span class="c-wang">王</span></span>
+      <div><div class="ch-name">导出 CSV 报表<span class="lbl o">需要你处理</span></div><div class="ch-sub">6 位成员 · 4 个 AI · 群主 Captain</div></div>
+      <div class="ch-acts">
+        <button class="ha" title="添加成员"><i class="ic" data-i="userplus"></i></button>
+        <button class="ha" title="搜索"><i class="ic" data-i="search"></i></button>
+        <button class="ha on" title="群信息"><i class="ic" data-i="sidebar"></i></button>
+      </div>
+    </header>
+    <div class="pinbar"><i class="ic" data-i="pin"></i><b>2 件事等你处理</b><span class="t">后端开发 想运行 npm run bench · Captain 想新建成员「性能测试」</span><button>去处理<i class="ic" data-i="right"></i></button></div>
+    <div class="statusbar">
+      <span class="run"><i class="spin"></i>前端开发 正在改 ReportPage.tsx</span>
+      <span><i class="ic" data-i="shield"></i>默认权限</span>
+      <span class="r">自主轮次 7/20</span>
+      <span>花费 $3.86 / $20 <a>调整</a></span>
+    </div>
+
+    <section class="msgs">
+      <div class="tip">14:02 alice 创建了群聊，Captain 成为群主</div>
+
+      <div class="m me"><span class="av c-alice">a</span><div><div class="who">14:03</div>
+        <div class="bub">报表页加一个导出 CSV，按当前筛选条件导出。数据量大的时候别把页面卡住。<span class="at">@策划-小王</span> 字段你来定一下</div></div></div>
+
+      <div class="m"><span class="av ai c-cap"><i class="ic" data-i="anchor"></i><span class="aib">AI</span></span><div><div class="who">Captain<span class="lbl o">群主</span>14:03</div>
+        <div class="bub">收到，先拆成 5 个任务。开工前确认一件事：</div>
+        <div class="card"><div class="card-h blue"><i class="ic" data-i="list"></i>任务分派<small>5 个任务</small></div>
+          <div class="card-b">
+            <div class="trow"><span class="id">#1</span>设计导出接口<span class="person"><i class="c-be">后</i>后端开发</span></div>
+            <div class="trow"><span class="id">#2</span>流式导出接口<span class="person"><i class="c-be">后</i>后端开发</span></div>
+            <div class="trow"><span class="id">#3</span>导出按钮、进度与文件名<span class="person"><i class="c-fe">前</i>前端开发</span></div>
+            <div class="trow"><span class="id">#4</span>10 万行性能测试<span class="later">#2 合并后</span></div>
+            <div class="trow"><span class="id">#5</span>审查 #2 #3<span class="person"><i class="c-rv">审</i>代码审查</span></div>
+          </div></div>
+        <div class="card"><div class="card-h purple"><i class="ic" data-i="help"></i>Captain 问你</div>
+          <div class="card-b">超过多少行改为后台导出？
+            <div class="opts"><div class="opt">1 万行<small>常用导出也要等通知</small></div><div class="opt on">10 万行 ✓<small>流式导出 5 秒内能完成</small></div><div class="opt">不限制<small>浏览器可能卡住</small></div></div>
+            <div class="card-note">你在 14:05 选择了「10 万行」</div></div></div>
+      </div></div>
+
+      <div class="m"><span class="av c-wang">王</span><div><div class="who">策划-小王 14:06</div>
+        <div class="bub">字段就用报表页现在显示的列。文件名能带上日期吗？比如 <code>报表_2026-12-02.csv</code></div></div></div>
+
+      <div class="m"><span class="av ai c-be">后<span class="aib">AI</span></span><div><div class="who">后端开发 14:11</div>
+        <div class="bub">#1 完成，#2 写好了：<code>GET /api/reports/export?filter=…</code> 返回 <code>text/csv</code>，UTF-8 带 BOM，每 5000 行写出一批，内存占用和行数无关。加了 6 个测试，全部通过。</div>
+        <div class="steps"><button>查看过程 · 14 步</button><span>38.2k tokens · 2 分 14 秒</span></div>
+        <div class="card"><div class="card-h green"><i class="ic" data-i="merge"></i>已合并到主目录<small>3 个文件 +148 −12</small></div>
+          <div class="card-b"><ul class="files"><li>src/server/export.ts<span class="p">+120</span></li><li>src/server/routes.ts<span><span class="p">+18</span> <span class="d">−4</span></span></li><li>test/export.test.ts<span><span class="p">+10</span> <span class="d">−8</span></span></li></ul></div>
+          <div class="card-f"><button class="cbtn">查看改动</button></div></div>
+      </div></div>
+
+      <div class="m"><span class="av ai c-cap"><i class="ic" data-i="anchor"></i><span class="aib">AI</span></span><div><div class="who">Captain<span class="lbl o">群主</span>14:12</div>
+        <div class="bub"><span class="at">@前端开发</span> 文件名按小王说的用「报表_日期.csv」。<span class="at">@后端开发</span> 接着做 #4，跑一次 10 万行的基准。</div></div></div>
+
+      <div class="m"><span class="av ai c-fe">前<span class="aib">AI</span></span><div><div class="who">前端开发 14:13 · 正在输入<span class="typing"><i></i><i></i><i></i></span></div>
+        <div class="bub">导出按钮已经加在筛选栏右侧，正在接进度条…</div>
+        <div class="steps"><button>查看过程 · 已 6 步</button><span>正在编辑 src/web/ReportPage.tsx</span></div></div></div>
+    </section>
+
+    <footer class="comp">
+      <div class="tb"><button title="@ 成员"><i class="ic" data-i="at"></i></button><button title="引用"><i class="ic" data-i="quote"></i></button><button title="附件"><i class="ic" data-i="paperclip"></i></button></div>
+      <textarea rows="2" placeholder="发送给 导出 CSV 报表"></textarea>
+      <div class="comp-f"><span>没有 @ 的消息由群主 Captain 旁听，需要时才参与</span><button class="send">发送</button></div>
+    </footer>
+  </main>
+
+  <aside class="drawer">
+    <div class="dr-h">群信息<button class="ha" title="关闭"><i class="ic" data-i="x"></i></button></div>
+    <nav class="dtabs"><button class="on" data-tab="todo">待处理 <b>2</b></button><button data-tab="task">任务</button><button data-tab="mem">成员</button><button data-tab="more">目标</button></nav>
+
+    <div class="dpane on" id="todo">
+      <div class="ap"><div class="card-h orange"><i class="ic" data-i="terminal"></i>运行命令<small>14:15</small></div>
+        <div class="card-b"><div class="who-row"><span class="av ai c-be">后</span><b>后端开发</b></div>
+          <pre>npm run bench -- --rows 100000</pre>
+          <p>用于 #4 10 万行性能测试。默认权限下，不认识的命令要你批准。</p></div>
+        <div class="card-f"><button class="cbtn pri">允许一次</button><button class="cbtn">本群始终允许</button><button class="cbtn red">拒绝</button></div></div>
+
+      <div class="ap"><div class="card-h orange"><i class="ic" data-i="userplus"></i>新建成员<small>14:14</small></div>
+        <div class="card-b"><div class="who-row"><span class="av ai c-cap"><i class="ic" data-i="anchor"></i></span><b>Captain</b> 想新建「性能测试」</div>
+          <div class="kv"><span>模型</span><span>deepseek-v4-pro · high</span><span>权限</span><span>只读</span><span>说明</span><span>负责大数据量下的性能基准和回归</span></div></div>
+        <div class="card-f"><button class="cbtn pri">同意</button><button class="cbtn">修改后同意</button><button class="cbtn red">拒绝</button></div></div>
+      <p class="muted-note">处理过的请求在「设置 › 操作记录」</p>
+    </div>
+
+    <div class="dpane" id="task">
+      <div class="dsec"><h4>进度<small>1 / 5 完成</small></h4>
+        <div class="card"><div class="card-b">
+          <div class="trow"><span class="id">#1</span><s style="color:var(--tx3)">设计导出接口</s><span class="person"><i class="c-be">后</i>完成</span></div>
+          <div class="trow"><span class="id">#2</span>流式导出接口<span class="person"><i class="c-be">后</i>进行中</span></div>
+          <div class="trow"><span class="id">#3</span>导出按钮与进度<span class="person"><i class="c-fe">前</i>进行中</span></div>
+          <div class="trow"><span class="id">#4</span>10 万行性能测试<span class="lbl o" style="margin-left:auto">等你批准</span></div>
+          <div class="trow"><span class="id">#5</span>审查 #2 #3<span class="person"><i class="c-rv">审</i>待办</span></div>
+        </div></div></div>
+    </div>
+    <div class="dpane" id="mem">
+      <div class="dsec"><h4>AI 成员<small>4</small></h4>
+        <div class="card"><div class="card-b">
+          <div class="mrow"><span class="av ai c-cap"><i class="ic" data-i="anchor"></i></span><div><b>Captain</b><span class="lbl o">群主</span><span class="lbl">只读</span><small>claude-opus-5.5 · high · 上下文 22%</small><em class="o">等你同意新建成员</em></div></div>
+          <div class="mrow"><span class="av ai c-be">后</span><div><b>后端开发</b><small>codex-6.2-sol · high · 上下文 46%</small><span class="duty">导出接口与流式写出</span><em class="o">等待批准 npm run bench</em></div></div>
+          <div class="mrow"><span class="av ai c-fe">前</span><div><b>前端开发</b><small>claude-sonnet-5.5 · medium · 上下文 31%</small><span class="duty">导出按钮、进度与文件名</span><em>Edit src/web/ReportPage.tsx · 第 6 步</em></div></div>
+          <div class="mrow"><span class="av ai c-rv">审</span><div><b>代码审查</b><span class="lbl">只读</span><small>deepseek-v4-pro · high · 上下文 12%</small><span class="duty">合并前审查 #2 #3</span></div></div>
+        </div></div></div>
+      <div class="dsec"><h4>人<small>2</small></h4>
+        <div class="card"><div class="card-b">
+          <div class="mrow"><span class="av c-alice">a</span><div><b>alice（你）</b><small>创建者 · 在线</small></div></div>
+          <div class="mrow"><span class="av c-wang">王</span><div><b>策划-小王</b><small>成员 · 在线</small><span class="duty">确认导出字段与文件名</span></div></div>
+        </div></div></div>
+    </div>
+    <div class="dpane" id="more">
+      <div class="dsec"><h4>群目标<small>Captain 写下</small></h4>
+        <div class="card"><div class="card-b">报表页可以按当前筛选导出 CSV：10 万行以内 5 秒完成，Excel 打开不乱码，有测试覆盖</div></div></div>
+      <div class="dsec"><h4>已定的事<small>新加入的 AI 都会看到</small></h4>
+        <div class="card"><div class="card-b">
+          <div class="trow">UTF-8 带 BOM，Excel 直接打开不乱码<span class="later">Captain</span></div>
+          <div class="trow">超过 10 万行改为后台导出<span class="later">你</span></div>
+          <div class="trow">文件名：报表_YYYY-MM-DD.csv<span class="later">策划-小王</span></div>
+        </div></div></div>
+      <div class="dsec"><h4>工作副本<small>每轮结束自动合并</small></h4>
+        <div class="card"><div class="card-b">
+          <div class="trow"><code>g7f3e/后端开发</code><span class="lbl o" style="margin-left:auto">有未合并改动</span></div>
+          <div class="trow"><code>g7f3e/前端开发</code><span class="lbl b" style="margin-left:auto">工作中</span></div>
+        </div></div></div>
+    </div>
+  </aside>
+</div>
+<script>
+document.querySelectorAll('.dtabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.dtabs button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.dpane').forEach(p => p.classList.toggle('on', p.id === b.dataset.tab));
+});
+</script>
+</body>
+</html>

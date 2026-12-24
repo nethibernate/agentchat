@@ -1,0 +1,92 @@
+{
+  "name": "@agentchat/desktop",
+  "private": true,
+  "version": "0.3.7",
+  "description": "AgentChat desktop app: the local server, tray, notifications and folder picker",
+  "author": "AgentChat",
+  "main": "build/boot.cjs",
+  "scripts": {
+    "bundle": "node scripts/bundle.mjs",
+    "ota": "node scripts/pack-ota.mjs",
+    "start": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron .",
+    "dev": "node scripts/bundle.mjs && electron .",
+    "dist": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --win --x64 && electron-builder --win --arm64",
+    "dist:mac": "npm run build --prefix ../.. && node scripts/bundle.mjs && electron-builder --mac --arm64 --x64",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "build": {
+    "appId": "dev.agentchat.desktop",
+    "electronVersion": "45.7.0",
+    "productName": "AgentChat",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "build/**/*",
+      "!build/**/*.map",
+      "!build/icon-mac.png",
+      "package.json"
+    ],
+    "artifactName": "AgentChat-${version}-${os}-${arch}-portable.${ext}",
+    "extraResources": [
+      {
+        "from": "../web/dist",
+        "to": "web"
+      },
+      {
+        "from": "../web/themes",
+        "to": "themes"
+      },
+      {
+        "from": "../server/builtin",
+        "to": "builtin"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "AgentChat",
+        "schemes": [
+          "agentchat"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "zip"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "build/icon-mac.png",
+      "category": "public.app-category.developer-tools",
+      "identity": "-",
+      "hardenedRuntime": false
+    },
+    "dmg": {
+      "title": "AgentChat ${version}",
+      "artifactName": "AgentChat-${version}-${os}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "AgentChat",
+      "artifactName": "AgentChat-${version}-${os}-${arch}-setup.${ext}"
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.28.2",
+    "fflate": "^0.8.3",
+    "typescript": "^5.7.3"
+  }
+}

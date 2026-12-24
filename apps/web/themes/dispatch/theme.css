@@ -1,0 +1,163 @@
+/* 调度台 (dispatch) — the team first.
+ * A dark crew bar with a card for each AI (approvals on the card of whoever
+ * asks), a light working area, group cards with task progress, task lanes.
+ * Light and dark color modes. */
+
+:root {
+  --ac-canvas: #EDF0F4;
+  --ac-surface: #EDF0F4;
+  --ac-raised: #FFFFFF;
+  --ac-sunk: #F4F6F9;
+  --ac-hover: #E6EAF0;
+  --ac-selected: #DFE5EE;
+  --ac-line: #DCE1E9;
+  --ac-line-strong: #C9D0DB;
+  --ac-ink: #111827;
+  --ac-ink-2: #4B5568;
+  --ac-ink-3: #8691A3;
+  --ac-accent: #111A2C;  --ac-accent-soft: #E3E8F1;  --ac-accent-ink: #3B7BF6;
+  --ac-attn: #FF6A2B;    --ac-attn-soft: #FFF0E7;    --ac-attn-line: #FFC4A6;
+  --ac-run: #3B7BF6;     --ac-run-soft: #EAF1FF;     --ac-run-ink: #2D63D1;
+  --ac-ok: #13A06A;      --ac-ok-soft: #E5F6EE;
+  --ac-err: #D2453B;     --ac-err-soft: #FCE8E6;
+  --ac-gold: #E5A512;    --ac-gold-soft: #FBF1D6;    --ac-gold-ink: #8C6300;  --ac-on-gold: #1B1405;
+  --ac-q: #3B7BF6;       --ac-q-soft: #EAF1FF;
+  --ac-mine-bg: #111A2C;
+  --ac-mine-ink: #E9EEF7;
+  --ac-bubble-bg: #FFFFFF;
+  --ac-av-0: #4F6BF5; --ac-av-1: #1FA37A; --ac-av-2: #A15BD6; --ac-av-3: #E0703F;
+  --ac-av-4: #2E9BC6; --ac-av-5: #E5A512; --ac-av-6: #E0567A; --ac-av-7: #5E7A2E;
+  --ac-rail-bg: #FFFFFF;
+  --ac-list-bg: #FFFFFF;
+  --ac-head-bg: #111A2C;
+  --ac-inspector-bg: #F4F6F9;
+  --ac-font: "Manrope", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-font-display: "Manrope", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-font-mono: "DM Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --ac-radius: 9px;
+  --ac-radius-lg: 12px;
+  --ac-avatar-radius-ai: 10px;
+  --ac-icon-stroke: 1.9;
+  --ac-inspector-w: 340px;
+  --ac-chat-pad: 22px;
+  --ac-band-bg: #111A2C;
+  --ac-band-card: #18233A;
+  --ac-band-line: #2A3754;
+  --ac-band-ink: #E9EEF7;
+  --ac-band-ink-2: #98A4BC;
+  --ac-band-ink-3: #66728C;
+  --ac-band-run: #BFD3FF;
+  --ac-band-attn: #FFC4A6;
+  --ac-band-ask: linear-gradient(180deg, rgba(255, 106, 43, .14), #18233A 70%);
+  --ac-band-code-bg: rgba(0, 0, 0, .25);
+  --ac-band-code-ink: #FFE3D3;
+  /* dispatch's own: the navy that marks "chosen" and "mine" outside the crew bar */
+  --dp-ink: #111A2C;
+  --dp-on-ink: #FFFFFF;
+  --dp-mine-mention: #9DBBFF;
+  --dp-owner-line: #F2D48A;
+  --dp-online: #3DD68C;
+  /* message text: the same reading type as 夜航 */
+  --ac-msg-font: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-msg-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+  --ac-msg-font-size: 13px;
+  --ac-inline-code-bg: transparent;
+  --ac-inline-code-ink: #8A5300;
+}
+
+[data-mode="dark"] {
+  --ac-canvas: #0D1320;
+  --ac-surface: #0D1320;
+  --ac-raised: #172033;
+  --ac-sunk: #121A2A;
+  --ac-hover: #1C2639;
+  --ac-selected: #22304A;
+  --ac-line: #243048;
+  --ac-line-strong: #33415D;
+  --ac-backdrop: rgba(0, 0, 0, .6);
+  --ac-shadow-color: rgba(0, 0, 0, .45);
+  --ac-ink: #E9EEF7;
+  --ac-ink-2: #A4AEC2;
+  --ac-ink-3: #6E7A92;
+  --ac-accent: #3B7BF6;  --ac-accent-soft: rgba(59, 123, 246, .16);  --ac-accent-ink: #8FB4FF;  --ac-accent-fill: #2A62D8;
+  --ac-attn: #FF7A3D;    --ac-attn-soft: rgba(255, 122, 61, .14);    --ac-attn-line: rgba(255, 122, 61, .42);
+  --ac-run: #4F8CFF;     --ac-run-soft: rgba(79, 140, 255, .15);     --ac-run-ink: #A6C3FF;
+  --ac-ok: #2BC284;      --ac-ok-soft: rgba(43, 194, 132, .14);
+  --ac-err: #F06A60;     --ac-err-soft: rgba(240, 106, 96, .15);
+  --ac-gold: #F0B429;    --ac-gold-soft: rgba(240, 180, 41, .15);    --ac-gold-ink: #F4C95D;
+  --ac-q: #4F8CFF;       --ac-q-soft: rgba(79, 140, 255, .15);
+  --ac-mine-bg: #2A4A8C;
+  --ac-mine-ink: #EEF3FC;
+  --ac-bubble-bg: #172033;
+  --ac-rail-bg: #0A0F1A;
+  --ac-list-bg: #101827;
+  --ac-head-bg: #070C16;
+  --ac-inspector-bg: #101827;
+  /* the crew bar stays the darkest thing on screen */
+  --ac-band-bg: #070C16;
+  --ac-band-card: #121B2D;
+  --ac-band-line: #233050;
+  --ac-band-ask: linear-gradient(180deg, rgba(255, 106, 43, .16), #121B2D 70%);
+  --dp-ink: #E9EEF7;
+  --dp-on-ink: #0D1320;
+  --dp-mine-mention: #CFE0FF;
+  --dp-owner-line: rgba(240, 180, 41, .45);
+  --ac-inline-code-ink: #E9C98F;
+}
+
+body { font-weight: 500; }
+.rail { border-right: 1px solid var(--ac-line); }
+.ws-item.on, .ws-mark { background: var(--dp-ink); color: var(--dp-on-ink); }
+.ws-item.on::before { background: var(--dp-ink); }
+.new-group { background: var(--dp-ink); color: var(--dp-on-ink); border-color: var(--dp-ink); font-weight: 700; }
+.new-group:hover { border-color: var(--dp-ink); filter: brightness(1.2); }
+.gc.on { border-color: var(--dp-ink); box-shadow: 0 0 0 1px var(--dp-ink); }
+.g-label.hot { background: var(--ac-attn); color: #FFFFFF; font-weight: 700; border-radius: 10px; }
+.g-label.run { border-radius: 10px; font-weight: 700; }
+.g-label.ok { border-radius: 10px; font-weight: 700; }
+
+/* the crew bar */
+.band { padding: 10px 22px 12px; border-bottom: 0; }
+.band-top { gap: 12px; }
+.band-top .mosaic { display: none; }
+.band .group-title { font-size: 17px; font-weight: 800; line-height: 24px; }
+.band .group-goal { font-size: 12.5px; margin-top: 1px; }
+.band .state-pill { height: 19px; padding: 0 7px; border-radius: 10px; font-weight: 700; }
+.band .state-pill.need-user { background: var(--ac-attn); color: #FFFFFF; box-shadow: 0 0 0 4px rgba(255, 106, 43, .18); }
+.band .stat b { font-size: 15px; }
+.band .stat b small { font-size: 12px; }
+.band .stat-sep { height: 28px; }
+.band-stats { gap: 18px; }
+.band .perm-btn, .band .head-actions .icon-btn { border-radius: 8px; padding: 0 10px; }
+.band .head-actions .icon-btn { padding: 0; }
+.crew-card { border-radius: 10px; }
+.crew-card.ask { border-color: var(--ac-attn); }
+.crew-card.ask .btn.primary { background: var(--ac-attn); border-color: var(--ac-attn); }
+.crew-card.humans .presence.on { background: var(--dp-online); }
+
+/* chat on a grey page, white bubbles */
+.chat, .inbox-view { background: var(--ac-surface); }
+.layout-bubbles .bubble { border: 1px solid var(--ac-line); border-radius: 4px 14px 14px 14px; }
+.layout-bubbles .msg.mine .bubble { border-color: var(--ac-mine-bg); border-radius: 14px 4px 14px 14px; }
+.layout-bubbles .msg.mine .mention { color: var(--dp-mine-mention); }
+.layout-bubbles .msg.owner-msg .bubble { border-color: var(--dp-owner-line); box-shadow: inset 3px 0 var(--ac-gold); }
+.msg-meta .name { font-weight: 700; }
+.mention { font-weight: 700; color: var(--ac-run); }
+.sys-body { background: var(--ac-raised); border: 1px solid var(--ac-line); }
+.btn.primary { font-weight: 700; }
+.composer-box { border-radius: 14px; }
+.composer .send { border-radius: 10px; }
+.question, .merge-card { border-radius: 12px; }
+.merge-card .mc-head > .ic { background: var(--ac-ok-soft); width: 28px; height: 28px; padding: 6px; border-radius: 8px; }
+
+/* lanes */
+.inspector { border-left: 1px solid var(--ac-line); }
+.insp-tabs { background: var(--ac-inspector-bg); }
+.insp-tabs button.on { border-bottom-color: var(--dp-ink); }
+.lane-h { font-weight: 700; letter-spacing: .02em; }
+.tasks-lanes .task { border-radius: 10px; }
+.lane.blocked .task .t-who { font-weight: 600; }
+
+/* message text like 夜航: 13px, plain inline code in amber, quiet mentions */
+.bubble .md code { padding: 0; border-radius: 0; }
+.bubble .mention { font-weight: 400; }

@@ -1,0 +1,308 @@
+name: Desktop app
+
+# Builds every desktop package: for Windows and macOS, on 64-bit x86 and ARM,
+# an installer and a portable zip (unpack and run).
+#
+# Triggers:
+#   - Push tag `v*` (e.g. v0.3.6): full build + publish OTA, Windows & macOS to GitHub Release.
+#   - Push tag `mac-v*` (e.g. mac-v0.3.6): build macOS ONLY from tag `v0.3.6` and attach to the
+#     existing Release `v0.3.6` (the temporary `mac-v*` tag is removed automatically afterwards).
+#   - Manual workflow_dispatch: full build (artifacts only), or pass `release_tag` (e.g. v0.3.6)
+#     to backfill macOS packages onto an existing Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '仅补传 macOS 包到已有 Release 的 tag（如 v0.3.6）；留空则正常完整构建'
+        required: false
+        default: ''
+        type: string
+  push:
+    tags:
+      - 'v*'
+      - 'mac-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  # Resolve trigger mode (`mac_only`, `release_tag`, `checkout_ref`) once in bash
+  # because GitHub Actions expressions lack string slicing for `mac-v*`.
+  plan:
+    name: Plan build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mac_only: ${{ steps.p.outputs.mac_only }}
+      release_tag: ${{ steps.p.outputs.release_tag }}
+      checkout_ref: ${{ steps.p.outputs.checkout_ref }}
+    steps:
+      - id: p
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          MAC_ONLY=false
+          RELEASE_TAG=""
+          CHECKOUT_REF=""
+          if [[ "$REF" == refs/tags/mac-v* ]]; then
+            MAC_ONLY=true
+            RELEASE_TAG="${REF_NAME#mac-}"
+            CHECKOUT_REF="$RELEASE_TAG"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "${INPUT_TAG// /}" ]]; then
+            MAC_ONLY=true
+            RELEASE_TAG="${INPUT_TAG// /}"
+            CHECKOUT_REF="$RELEASE_TAG"
+          elif [[ "$REF" == refs/tags/v* ]]; then
+            RELEASE_TAG="$REF_NAME"
+          fi
+          if [[ -n "$RELEASE_TAG" && ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid release tag: $RELEASE_TAG"
+            exit 1
+          fi
+          echo "mac_only=$MAC_ONLY" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
+
+  ota:
+    name: OTA bundle (~2 MB)
+    needs: plan
+    if: ${{ needs.plan.outputs.mac_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build web & OTA bundle
+        run: |
+          npm run build
+          npm run bundle -w @agentchat/desktop
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" > /tmp/ota-notes.txt || true
+          else
+            git log -n 10 --no-merges --pretty=format:"- %s" > /tmp/ota-notes.txt || true
+          fi
+          node apps/desktop/scripts/pack-ota.mjs --notes-file /tmp/ota-notes.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-OTA
+          path: |
+            apps/desktop/dist/agentchat-bundle-*.zip
+            apps/desktop/dist/latest.json
+          if-no-files-found: error
+
+  build-win:
+    name: Build Windows
+    needs: plan
+    if: ${{ needs.plan.outputs.mac_only != 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run dist
+        env:
+          # No signing certificate here: Windows builds are unsigned.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-Windows
+          path: |
+            apps/desktop/dist/*-setup.exe
+            apps/desktop/dist/*-portable.zip
+          if-no-files-found: error
+
+  # Tier 1 macOS build on macos-latest. Runs independently of the core
+  # (OTA + Windows) release so macOS runner queue spikes never block releases.
+  build-mac:
+    name: Build macOS (macos-latest)
+    needs: plan
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.checkout_ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run dist:mac
+        env:
+          # Ad-hoc signed on macOS (see "identity": "-" in apps/desktop/package.json).
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-macOS-latest
+          path: |
+            apps/desktop/dist/*.dmg
+            apps/desktop/dist/*-portable.zip
+          if-no-files-found: error
+
+  # Tier 2 fallback on macos-15 when macos-latest fails or loses runner acquisition (`cancelled`).
+  # NOTE: Must use `always()` rather than `!cancelled()` — in GitHub Actions, an upstream `needs`
+  # job ending in `cancelled` makes downstream `cancelled()` return true too.
+  build-mac-15:
+    name: Build macOS (fallback macos-15)
+    needs: [plan, build-mac]
+    if: ${{ always() && needs.plan.result == 'success' && (needs.build-mac.result == 'failure' || needs.build-mac.result == 'cancelled') }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.checkout_ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-macOS-15
+          path: |
+            apps/desktop/dist/*.dmg
+            apps/desktop/dist/*-portable.zip
+          if-no-files-found: error
+
+  # Tier 3 fallback on the separate Intel pool (macos-15-intel) when both arm64 pools fail/cancel.
+  # Still produces both Apple Silicon (arm64) and Intel (x64) packages via electron-builder.
+  build-mac-intel:
+    name: Build macOS (fallback macos-15-intel)
+    needs: [plan, build-mac, build-mac-15]
+    if: ${{ always() && needs.plan.result == 'success' && needs.build-mac.result != 'success' && (needs.build-mac-15.result == 'failure' || needs.build-mac-15.result == 'cancelled') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.checkout_ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AgentChat-macOS-intel
+          path: |
+            apps/desktop/dist/*.dmg
+            apps/desktop/dist/*-portable.zip
+          if-no-files-found: error
+
+  # Publish OTA (~2 MB cross-platform hot-update) + Windows installers right away
+  # without waiting on macOS runners.
+  release:
+    name: Publish GitHub Release (OTA + Windows)
+    needs: [plan, ota, build-win]
+    if: ${{ needs.plan.outputs.mac_only != 'true' && needs.plan.outputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AgentChat-OTA
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: AgentChat-Windows
+          path: release-assets
+
+      - name: Attach Windows installers & OTA bundle zip
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          files: |
+            release-assets/*-setup.exe
+            release-assets/*-portable.zip
+            release-assets/agentchat-bundle-*.zip
+
+      - name: Publish latest.json after core release assets are live
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          files: release-assets/latest.json
+
+  # Attach macOS full installers (.dmg + portable zip) to the target Release as soon
+  # as any tier (macos-latest, macos-15, or macos-15-intel) finishes.
+  release-mac:
+    name: Attach macOS to GitHub Release
+    needs: [plan, release, build-mac, build-mac-15, build-mac-intel]
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.release_tag != '' && (needs.plan.outputs.mac_only == 'true' || needs.release.result == 'success') && (needs.build-mac.result == 'success' || needs.build-mac-15.result == 'success' || needs.build-mac-intel.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: AgentChat-macOS*
+          path: mac-assets
+          merge-multiple: true
+
+      - name: Attach macOS installers & portable zips
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          files: |
+            mac-assets/*.dmg
+            mac-assets/*-portable.zip
+
+      - name: Clean up temporary mac-v* trigger tag
+        if: startsWith(github.ref, 'refs/tags/mac-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -X DELETE \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/git/refs/tags/${{ github.ref_name }}" || true

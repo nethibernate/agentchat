@@ -1,0 +1,23 @@
+{
+  "id": "messenger",
+  "name": "飞书风",
+  "version": "1.0.0",
+  "author": "AgentChat",
+  "description": "熟悉的 IM：会话列表、气泡、彩色消息卡片，所有群要你处理的事汇总在置顶的「待处理」里。",
+  "scheme": "light",
+  "modes": ["light", "dark"],
+  "layout": {
+    "groupList": "conversations",
+    "groupHeader": "im",
+    "messages": "bubbles",
+    "attention": ["drawer", "inbox"],
+    "inspector": "tabs",
+    "tasks": "list",
+    "statusBar": false
+  },
+  "options": [],
+  "swatches": {
+    "light": ["#EEF0F3", "#FFFFFF", "#3370FF", "#FFFFFF", "#F7F8FA"],
+    "dark": ["#16181C", "#1B1D21", "#4C82FF", "#1B1D21", "#191B1F"]
+  }
+}

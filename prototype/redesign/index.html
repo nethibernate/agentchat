@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentChat 界面方案 · 4 版</title>
+<style>
+:root { --bg: #F3F3F1; --ink: #1B1D21; --ink2: #5C6068; --ink3: #8E9198; --line: #DFDFDB; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font: 14px/1.65 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; color: var(--ink); background: var(--bg); padding: 40px 48px 64px; }
+header { max-width: 1320px; margin: 0 auto 28px; }
+h1 { font-size: 22px; font-weight: 700; }
+header p { color: var(--ink2); margin-top: 6px; max-width: 760px; }
+.grid { max-width: 1320px; margin: 0 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px; }
+.opt { background: #fff; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
+.shot { position: relative; aspect-ratio: 16 / 10; overflow: hidden; border-bottom: 1px solid var(--line); background: #fff; }
+.shot iframe { position: absolute; top: 0; left: 0; width: 1440px; height: 900px; border: 0; transform-origin: 0 0; pointer-events: none; }
+.shot a { position: absolute; inset: 0; }
+.info { padding: 18px 20px 20px; }
+.info h2 { font-size: 17px; display: flex; align-items: baseline; gap: 10px; }
+.info h2 span { font-size: 13px; font-weight: 400; color: var(--ink3); }
+.info p { color: var(--ink2); margin-top: 6px; }
+.info ul { margin: 10px 0 0 18px; color: var(--ink2); font-size: 13px; }
+.info li + li { margin-top: 2px; }
+.info li b { color: var(--ink); font-weight: 600; }
+.open { display: inline-block; margin-top: 14px; color: #2F5BEA; font-weight: 500; text-decoration: none; }
+.open:hover { text-decoration: underline; }
+.common { max-width: 1320px; margin: 36px auto 0; padding: 18px 20px; border: 1px dashed var(--line); border-radius: 12px; color: var(--ink2); font-size: 13px; }
+.common b { color: var(--ink); }
+.opt.pick { border-color: #2F5BEA; box-shadow: 0 0 0 1px #2F5BEA; }
+.was { max-width: 1320px; margin: 40px auto 16px; font-size: 16px; color: var(--ink2); font-weight: 600; }
+@media (max-width: 960px) { body { padding: 24px 16px; } .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>AgentChat 界面方案</h1>
+  <p>同一个场景（「导出 CSV 报表」群：群主 Captain、3 个 AI、2 个人，有 2 个待批准、1 个已回答的提问、1 次合并）用不同方向重画。都是静态稿，点开看大图，右侧标签页可以点。最上面是 C 和 D 合并出来的第 5 版。</p>
+</header>
+
+<div class="grid">
+  <section class="opt pick">
+    <div class="shot"><iframe src="e-mix.html" loading="lazy" title="E"></iframe><a href="e-mix.html" aria-label="打开 E"></a></div>
+    <div class="info">
+      <h2>E · C + D 合并 <span>D 的框架和聊天 · C 的队伍栏和任务分栏</span></h2>
+      <p>左边、聊天区、彩色消息卡片、置顶「待处理」都用 D 的；中间顶部放 C 的 AI 工位卡，右侧是 C 的「卡住了 / 进行中 / 待办 / 完成」任务分栏。</p>
+      <ul>
+        <li><b>审批两处都能处理</b>：当前群在工位卡上直接批；所有群的汇总在置顶「待处理」里</li>
+        <li><b>会话列表</b>：每个群加一条任务进度条，橙色表示有任务卡住</li>
+        <li><b>队伍栏配色</b>：右下角可以切深色 / 浅色对比，浅色和飞书风更统一</li>
+      </ul>
+      <a class="open" href="e-mix.html">打开 E →</a>
+    </div>
+  </section>
+  <section class="opt pick">
+    <div class="shot"><iframe src="e-mix.html#light" loading="lazy" title="E 浅色队伍栏"></iframe><a href="e-mix.html#light" aria-label="打开 E 浅色"></a></div>
+    <div class="info">
+      <h2>E · 浅色队伍栏 <span>同一版，队伍栏换成浅色</span></h2>
+      <p>队伍栏不用深色底，整页都是浅色，更像飞书。代价是工位卡没那么醒目，要靠橙色描边和蓝色按钮把「等你批准」的卡标出来。</p>
+      <a class="open" href="e-mix.html#light">打开 E（浅色队伍栏）→</a>
+    </div>
+  </section>
+</div>
+
+<h3 class="was">之前的 4 版</h3>
+<div class="grid">
+  <section class="opt">
+    <div class="shot"><iframe src="a-light.html" loading="lazy" title="A"></iframe><a href="a-light.html" aria-label="打开 A"></a></div>
+    <div class="info">
+      <h2>A · 明窗 <span>浅色 · 安静 · 文档式</span></h2>
+      <p>浅色工作台，一个主色加一个「等你」色，其余全是灰阶。消息不用气泡，像文档一样排；群目标直接写在标题下面。</p>
+      <ul>
+        <li><b>等你处理</b>：输入框上方一叠卡片，一次只看一件，Y / N 快捷键，不再挤占聊天区</li>
+        <li><b>右侧</b>：进度 / 成员 / 工作副本 三个标签页，不再全部平铺</li>
+        <li><b>侧栏</b>：工作区栏合并进顶部切换；群按「等你处理 / 进行中 / 空闲 / 已完成」分组</li>
+      </ul>
+      <a class="open" href="a-light.html">打开 A →</a>
+    </div>
+  </section>
+
+  <section class="opt">
+    <div class="shot"><iframe src="b-dark.html" loading="lazy" title="B"></iframe><a href="b-dark.html" aria-label="打开 B"></a></div>
+    <div class="info">
+      <h2>B · 夜航 <span>深色 · 密集 · IDE 风</span></h2>
+      <p>给整天待在编辑器里的人。活动栏、资源栏、标签页、底部面板、状态栏；聊天按 IRC 排版，名字对齐成一列，合并记录就是 git 的样子。</p>
+      <ul>
+        <li><b>群聊变成标签页</b>：几个群同时开着来回切</li>
+        <li><b>等你处理</b>：底部面板，像 IDE 的「问题」面板，键盘 Y / A / N 处理</li>
+        <li><b>状态栏</b>：连接、权限、轮次、花费、运行中、待批准一行看完；通知放进资源栏</li>
+      </ul>
+      <a class="open" href="b-dark.html">打开 B →</a>
+    </div>
+  </section>
+
+  <section class="opt">
+    <div class="shot"><iframe src="c-crew.html" loading="lazy" title="C"></iframe><a href="c-crew.html" aria-label="打开 C"></a></div>
+    <div class="info">
+      <h2>C · 调度台 <span>团队优先 · 深色队伍栏 + 浅色工作区</span></h2>
+      <p>主角是「一支队伍」。顶部每个 AI 一张工位卡，实时显示它在做什么、上下文用了多少；谁要你批准，按钮就长在谁的卡上。</p>
+      <ul>
+        <li><b>任务</b>：右侧按「卡住了 / 进行中 / 待办 / 完成」分泳道，卡住的排最上面</li>
+        <li><b>侧栏</b>：每个群一张卡，带成员头像和任务进度条</li>
+        <li><b>代价</b>：队伍栏占高度，小屏上聊天区会短一些</li>
+      </ul>
+      <a class="open" href="c-crew.html">打开 C →</a>
+    </div>
+  </section>
+
+  <section class="opt">
+    <div class="shot"><iframe src="d-im.html" loading="lazy" title="D"></iframe><a href="d-im.html" aria-label="打开 D"></a></div>
+    <div class="info">
+      <h2>D · 飞书风 <span>熟悉的 IM · 气泡 + 消息卡片</span></h2>
+      <p>用大家天天在用的 IM 习惯，同事几乎不用学。AI 的结构化内容用带色条的消息卡片：蓝色分派任务、紫色提问、绿色合并。</p>
+      <ul>
+        <li><b>待处理</b>：会话列表置顶一个「待处理」，汇总所有群的审批和提问；群里一条置顶提示</li>
+        <li><b>右侧群信息</b>：待处理 / 任务 / 成员 / 目标 四个标签页</li>
+        <li><b>群头像</b>：成员头像拼成的九宫格，一眼看出群里有谁</li>
+      </ul>
+      <a class="open" href="d-im.html">打开 D →</a>
+    </div>
+  </section>
+</div>
+
+<div class="common">
+  <b>四版共同的改动：</b>emoji 图标全部换成线条图标；审批和提问集中到一个位置，不再两个托盘叠在输入框上方；右侧栏分标签页或可折叠；
+  正在工作的 AI 在顶部一眼可见并能直接停止。可以混搭，比如「A 的配色 + C 的工位卡」。
+</div>
+
+<script>
+// Scale each 1440×900 mockup to fit its card.
+const fit = () => document.querySelectorAll('.shot').forEach(s => { s.querySelector('iframe').style.transform = `scale(${s.clientWidth / 1440})`; });
+addEventListener('resize', fit); fit();
+</script>
+</body>
+</html>

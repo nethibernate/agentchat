@@ -1,0 +1,173 @@
+/* 夜航 (nightshift) — dark and dense, like an IDE.
+ * Groups as editor tabs, names in a column like IRC, approvals in a bottom
+ * panel, a status bar with everything at a glance. Amber is the one accent.
+ * Dark by default; also a light mode. */
+
+:root {
+  --ac-canvas: #131416;
+  --ac-surface: #131416;
+  --ac-raised: #1F2124;
+  --ac-sunk: #0E0F10;
+  --ac-hover: #26282C;
+  --ac-selected: #2C2F34;
+  --ac-line: #2A2C30;
+  --ac-line-strong: #383B40;
+  --ac-backdrop: rgba(0, 0, 0, .6);
+  --ac-shadow-color: rgba(0, 0, 0, .5);
+  --ac-ink: #E6E3DD;
+  --ac-ink-2: #A3A09A;
+  --ac-ink-3: #6F6D68;
+  --ac-on-accent: #111111;
+  --ac-accent: #F0A940;  --ac-accent-soft: rgba(240, 169, 64, .12);  --ac-accent-ink: #F0A940;  --ac-accent-fill: #F0A940;
+  --ac-attn: #F0A940;    --ac-attn-soft: rgba(240, 169, 64, .12);    --ac-attn-line: rgba(240, 169, 64, .38);  --ac-on-attn: #111111;
+  --ac-run: #63C5D9;     --ac-run-soft: rgba(99, 197, 217, .12);     --ac-run-ink: #63C5D9;
+  --ac-ok: #8DC98B;      --ac-ok-soft: rgba(141, 201, 139, .1);
+  --ac-err: #EE6E6A;     --ac-err-soft: rgba(238, 110, 106, .12);
+  --ac-gold: #F0A940;    --ac-gold-soft: rgba(240, 169, 64, .14);    --ac-gold-ink: #F0A940;  --ac-on-gold: #111111;
+  --ac-q: #C09BEA;       --ac-q-soft: rgba(192, 155, 234, .1);
+  --ac-mine-bg: transparent;
+  --ac-bubble-bg: transparent;
+  --ac-code-bg: #0E0F10;
+  --ac-code-ink: #E9C98F;
+  --ac-av-0: #7FC8A9; --ac-av-1: #8AA8F5; --ac-av-2: #C09BEA; --ac-av-3: #E39A74;
+  --ac-av-4: #6FBFD6; --ac-av-5: #E9C98F; --ac-av-6: #EE8FA9; --ac-av-7: #A8C97F;
+  --ac-on-avatar: #111111;
+  --ac-rail-bg: #0F1012;
+  --ac-rail-ink: #6F6D68;
+  --ac-list-bg: #18191C;
+  --ac-head-bg: #131416;
+  --ac-inspector-bg: #18191C;
+  --ac-status-bg: #0F1012;
+  --ac-font: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+  --ac-font-size: 13px;
+  --ac-radius-sm: 4px;
+  --ac-radius: 6px;
+  --ac-radius-lg: 6px;
+  --ac-avatar-radius-ai: 6px;
+  --ac-icon-stroke: 1.6;
+  --ac-inspector-w: 312px;
+  --ac-chat-pad: 18px;
+  --ns-tile: #1F2124;
+  --ns-mention: #8AA8F5;
+  --ns-code: #E9C98F;
+  --ns-card: #161719;
+  --ns-git: #C09BEA;
+  --ns-on-amber: #111111;
+}
+
+/* The same editor in daylight: paper-white panes, ink names, a deeper amber. */
+[data-mode="light"] {
+  --ac-canvas: #F7F6F3;
+  --ac-surface: #FBFAF7;
+  --ac-raised: #FFFFFF;
+  --ac-sunk: #EFEDE8;
+  --ac-hover: #EBE9E3;
+  --ac-selected: #E3E0D8;
+  --ac-line: #E0DDD5;
+  --ac-line-strong: #CCC8BE;
+  --ac-backdrop: rgba(30, 28, 24, .4);
+  --ac-shadow-color: rgba(30, 28, 24, .14);
+  --ac-ink: #26241F;
+  --ac-ink-2: #6A665E;
+  --ac-ink-3: #9A958B;
+  --ac-on-accent: #FFFFFF;
+  --ac-accent: #B26B00;  --ac-accent-soft: rgba(178, 107, 0, .1);   --ac-accent-ink: #9A5C00;  --ac-accent-fill: #9A5C00;
+  --ac-attn: #B26B00;    --ac-attn-soft: rgba(178, 107, 0, .1);     --ac-attn-line: rgba(178, 107, 0, .35);  --ac-on-attn: #FFFFFF;
+  --ac-run: #1D7F96;     --ac-run-soft: rgba(29, 127, 150, .1);     --ac-run-ink: #1D7F96;
+  --ac-ok: #3F8A3C;      --ac-ok-soft: rgba(63, 138, 60, .1);
+  --ac-err: #C4423D;     --ac-err-soft: rgba(196, 66, 61, .1);
+  --ac-gold: #B26B00;    --ac-gold-soft: rgba(178, 107, 0, .12);    --ac-gold-ink: #9A5C00;  --ac-on-gold: #FFFFFF;
+  --ac-q: #7A4FC0;       --ac-q-soft: rgba(122, 79, 192, .09);
+  --ac-code-bg: #EFEDE8;
+  --ac-code-ink: #8A5300;
+  --ac-av-0: #2E8A66; --ac-av-1: #3E63C9; --ac-av-2: #8251C2; --ac-av-3: #C05A2E;
+  --ac-av-4: #1F8AA6; --ac-av-5: #A0780F; --ac-av-6: #C24068; --ac-av-7: #5E8A28;
+  --ac-on-avatar: #FFFFFF;
+  --ac-rail-bg: #EDEBE6;
+  --ac-rail-ink: #8C877D;
+  --ac-list-bg: #F2F0EB;
+  --ac-head-bg: #FBFAF7;
+  --ac-inspector-bg: #F2F0EB;
+  --ac-status-bg: #EDEBE6;
+  --ns-tile: #E3E0D8;
+  --ns-mention: #3E63C9;
+  --ns-code: #8A5300;
+  --ns-card: #FFFFFF;
+  --ns-git: #7A4FC0;
+  --ns-on-amber: #FFFFFF;
+}
+
+/* activity bar */
+.rail { padding-top: 8px; }
+.ws-item { border-radius: 7px; background: var(--ns-tile); }
+.ws-item.on { background: var(--ac-accent); color: var(--ns-on-amber); border-radius: 7px; }
+.ws-item.on::before { left: -8px; width: 2px; top: 6px; bottom: 6px; height: auto; }
+.rail-btn:hover { background: none; color: var(--ac-ink); }
+
+/* explorer */
+.sidebar { border-right: 1px solid var(--ac-line); }
+.side-head { padding: 6px 6px 4px 8px; }
+.ws-switch { padding: 4px; }
+.ws-mark { display: none; }
+.ws-text b { font-size: 11px; font-weight: 500; letter-spacing: .08em; color: var(--ac-ink-2); }
+.ws-text small { font-family: var(--ac-font-mono); font-size: 10.5px; }
+.new-group { height: 26px; margin: 0 8px 6px; border-radius: 4px; background: transparent; border-color: var(--ac-line-strong); font-size: 12px; color: var(--ac-ink-2); }
+.group-list { padding: 0 0 8px; }
+.list-tree .row { border-radius: 0; padding-left: 16px; }
+.inbox-row { border-radius: 0; background: none; padding: 6px 12px; grid-template-columns: 22px minmax(0, 1fr) auto; }
+.inbox-row .inbox-ico { width: 22px; height: 22px; border-radius: 4px; grid-row: span 1; }
+.inbox-row .inbox-ico .ic { width: 13px; height: 13px; }
+.inbox-row .cv-last { display: none; }
+
+/* tabs header */
+.tab-strip { background: var(--ac-list-bg); }
+.tab.on { background: var(--ac-surface); box-shadow: inset 0 1px var(--ac-accent); }
+.crumbs { border-bottom: 1px solid var(--ac-line); }
+.group-head { border-bottom: 0; }
+
+/* messages in columns */
+.layout-columns { font-size: 13px; }
+.mention { color: var(--ns-mention); font-weight: 400; }
+.md code { background: none; color: var(--ns-code); padding: 0; }
+.steps-line { border: 0; padding: 0; height: auto; font-family: var(--ac-font-mono); font-size: 11.5px; color: var(--ac-ink-3); }
+.steps-line:hover { background: none; color: var(--ac-run); }
+.question { border-radius: 6px; max-width: 520px; font-family: var(--ac-font-mono); font-size: 12px; }
+.q-head { background: var(--ac-raised); color: var(--ac-ink); font-family: var(--ac-font); }
+.q-opts { border-radius: 4px; }
+.q-opt { padding: 6px 10px; background: none; font-size: 12px; }
+.q-opt.on { color: var(--ac-ok); background: var(--ac-ok-soft); box-shadow: inset 2px 0 var(--ac-ok); }
+.merge-card { border-radius: 6px; background: var(--ns-card); font-family: var(--ac-font-mono); }
+.merge-card .mc-head > .ic { color: var(--ns-git); }
+.caret { width: 7px; background: var(--ac-run); }
+
+/* bottom panel */
+.att-panel { background: var(--ac-list-bg); }
+.att-panel-list > .att-item { font-family: var(--ac-font-mono); }
+.att-panel .ap-cmd { display: inline; padding: 1px 6px; margin: 0 0 0 4px; white-space: nowrap; }
+.att-panel .btn { height: 26px; font-family: var(--ac-font-mono); font-size: 11.5px; border-radius: 4px; background: transparent; }
+.att-panel .btn.primary { background: var(--ac-accent); color: var(--ns-on-amber); }
+
+/* composer: a command line */
+.composer { padding: 0; border-top: 1px solid var(--ac-line); }
+.composer-box { border: 0; border-radius: 0; background: var(--ac-surface); display: flex; align-items: flex-start; }
+.composer-box:focus-within { box-shadow: none; }
+.prompt-mark { display: block; font-family: var(--ac-font-mono); color: var(--ac-accent); font-weight: 700; padding: 10px 0 0 16px; }
+.composer-box textarea { padding: 10px 12px 10px; }
+.composer-foot { padding: 8px 12px 0 0; }
+.composer-foot .icon-btn, .composer-hint, .composer .send { display: none; }
+.composer-keys { display: block; font-family: var(--ac-font-mono); }
+
+/* inspector: sections */
+.inspector { font-size: 12.5px; }
+.goal-text { font-size: 13px; font-weight: 400; }
+.decisions li { background: none; border-left: 2px solid var(--ac-line-strong); border-radius: 0; padding: 2px 0 2px 10px; }
+.progress i { border-radius: 0; height: 4px; }
+.members .member { padding: 7px 0; border-top-style: dashed !important; }
+.m-live { background: none; padding: 0; }
+
+/* status bar */
+.statusbar { border-top: 1px solid var(--ac-line); }
+.layout-columns .msg.mine .who { color: var(--ac-ink); }
+.att-panel-list { max-height: 30vh; }
+.att-panel .q-input { min-height: 28px; }

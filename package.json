@@ -1,0 +1,23 @@
+{
+  "name": "agentchat",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Group chat where people and AI coding agents solve problems together",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm run dev --workspace @agentchat/server",
+    "dev:web": "npm run dev --workspace @agentchat/web",
+    "build": "npm run build --workspace @agentchat/web",
+    "start": "npm run start --workspace @agentchat/server",
+    "reset-link": "tsx scripts/reset-link.mts",
+    "test": "npm test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

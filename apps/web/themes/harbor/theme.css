@@ -1,0 +1,172 @@
+/* 港湾 (harbor) — AgentChat's default theme.
+ * Feishu-like conversations and bubbles below; above the chat, a crew bar with
+ * a card for each AI. Light and dark color modes.
+ * Option "band": the crew bar stands out (dark, default) or matches the page (light). */
+
+:root {
+  --ac-canvas: #EEF0F3;
+  --ac-surface: #FFFFFF;
+  --ac-raised: #FFFFFF;
+  --ac-sunk: #F2F3F5;
+  --ac-hover: #E8EAED;
+  --ac-selected: #E1EAFF;
+  --ac-line: #DEE0E3;
+  --ac-line-strong: #D0D3D6;
+  --ac-ink: #1F2329;
+  --ac-ink-2: #646A73;
+  --ac-ink-3: #8F959E;
+  --ac-accent: #3370FF;  --ac-accent-soft: #E1EAFF;  --ac-accent-ink: #245BDB;
+  --ac-attn: #E07000;    --ac-attn-soft: #FFF3E5;    --ac-attn-line: #FFD2A1;
+  --ac-run: #3370FF;     --ac-run-soft: #E1EAFF;     --ac-run-ink: #245BDB;
+  --ac-ok: #2EA121;      --ac-ok-soft: #E4F5E2;      --ac-ok-ink: #23831A;
+  --ac-err: #F54A45;     --ac-err-soft: #FDE7E6;
+  --ac-q: #7F3BF5;       --ac-q-soft: #EFE6FE;
+  --ac-mine-bg: #E1EAFF;
+  --ac-bubble-bg: #F2F3F5;
+  --ac-av-0: #3370FF; --ac-av-1: #00A3A3; --ac-av-2: #7F3BF5; --ac-av-3: #E0703F;
+  --ac-av-4: #2B9BD1; --ac-av-5: #D49A00; --ac-av-6: #E5487F; --ac-av-7: #4E8A1E;
+  --ac-rail-bg: #EEF0F3;
+  --ac-list-bg: #F7F8FA;
+  --ac-inspector-bg: #F7F8FA;
+  --ac-font: "PingFang SC", "Microsoft YaHei", "Helvetica Neue", system-ui, sans-serif;
+  --ac-radius: 8px;
+  --ac-radius-lg: 10px;
+  --ac-avatar-radius-ai: 10px;
+  --ac-chat-pad: 20px;
+  /* harbor's own */
+  --hb-tile: #FFFFFF;                 /* workspace tiles, the "AI" badge */
+  --hb-inbox: #FFF8EE;                /* the pinned 待处理 row */
+  --hb-inbox-hover: #FFF1DD;
+  --hb-inbox-ico: linear-gradient(135deg, #FF9D2E, #FF7A00);
+  --hb-hot: #FF8800;                  /* "needs you" on the crew bar */
+  --hb-card-shadow: 0 2px 8px rgba(31, 35, 41, .05);
+
+  /* the crew bar: stands out */
+  --ac-band-bg: #121B2E;
+  --ac-band-card: #1A2439;
+  --ac-band-line: #2A3654;
+  --ac-band-ink: #EAF0F8;
+  --ac-band-ink-2: #9AA6BE;
+  --ac-band-ink-3: #67738D;
+  --ac-band-run: #9DBBFF;
+  --ac-band-attn: #FFC27A;
+  --ac-band-ask: linear-gradient(180deg, rgba(255, 136, 0, .16), #1A2439 72%);
+  --ac-band-code-bg: rgba(0, 0, 0, .3);
+  --ac-band-code-ink: #FFDDB5;
+  --hb-ask-line: #FF8800;
+  /* message text: the same reading type as 夜航 */
+  --ac-msg-font: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --ac-msg-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Microsoft YaHei", monospace;
+  --ac-msg-font-size: 13px;
+  --ac-inline-code-bg: transparent;
+  --ac-inline-code-ink: #8A5300;
+}
+[data-opt-band="light"] {
+  --ac-band-bg: #FFFFFF;
+  --ac-band-card: #F7F8FA;
+  --ac-band-line: #DEE0E3;
+  --ac-band-ink: #1F2329;
+  --ac-band-ink-2: #646A73;
+  --ac-band-ink-3: #8F959E;
+  --ac-band-run: #245BDB;
+  --ac-band-attn: #D25F00;
+  --ac-band-ask: #FFF6EB;
+  --ac-band-code-bg: #1F2329;
+  --ac-band-code-ink: #FFE2C2;
+  --hb-ask-line: #FFC27A;
+}
+
+[data-mode="dark"] {
+  --ac-canvas: #16181C;
+  --ac-surface: #1B1D21;
+  --ac-raised: #23262B;
+  --ac-sunk: #15171A;
+  --ac-hover: #2A2D33;
+  --ac-selected: #24324F;
+  --ac-line: #2E3137;
+  --ac-line-strong: #3D4148;
+  --ac-ink: #E6E8EB;
+  --ac-ink-2: #A3A8B0;
+  --ac-ink-3: #737882;
+  --ac-accent: #4C82FF;  --ac-accent-soft: rgba(76, 130, 255, .18);  --ac-accent-ink: #9AB8FF;  --ac-accent-fill: #2F63E0;
+  --ac-attn: #FF9A2E;    --ac-attn-soft: rgba(255, 154, 46, .14);    --ac-attn-line: rgba(255, 154, 46, .42);  --ac-on-attn: #1C1104;
+  --ac-run: #4C82FF;     --ac-run-soft: rgba(76, 130, 255, .16);     --ac-run-ink: #9AB8FF;
+  --ac-ok: #4CC25A;      --ac-ok-soft: rgba(76, 194, 90, .14);       --ac-ok-ink: #7ED889;
+  --ac-err: #FF6B66;     --ac-err-soft: rgba(255, 107, 102, .15);
+  --ac-q: #A97BFF;       --ac-q-soft: rgba(169, 123, 255, .15);
+  --ac-mine-bg: #24324F;
+  --ac-bubble-bg: #282B31;
+  --ac-rail-bg: #121417;
+  --ac-list-bg: #191B1F;
+  --ac-inspector-bg: #191B1F;
+  --hb-tile: #23262B;
+  --hb-inbox: rgba(255, 154, 46, .1);
+  --hb-inbox-hover: rgba(255, 154, 46, .16);
+  --hb-card-shadow: none;
+  /* standing out on a dark page: a deeper navy than the page */
+  --ac-band-bg: #0E1626;
+  --ac-band-card: #16213A;
+  --ac-band-line: #263453;
+  --ac-band-ask: linear-gradient(180deg, rgba(255, 136, 0, .16), #16213A 72%);
+  --ac-inline-code-ink: #E9C98F;
+}
+[data-mode="dark"][data-opt-band="light"] {
+  /* matching the page */
+  --ac-band-bg: #1B1D21;
+  --ac-band-card: #23262B;
+  --ac-band-line: #2E3137;
+  --ac-band-ink: #E6E8EB;
+  --ac-band-ink-2: #A3A8B0;
+  --ac-band-ink-3: #737882;
+  --ac-band-run: #9AB8FF;
+  --ac-band-attn: #FFB566;
+  --ac-band-ask: rgba(255, 154, 46, .1);
+  --ac-band-code-bg: #111214;
+  --ac-band-code-ink: #FFDDB5;
+  --hb-ask-line: rgba(255, 154, 46, .55);
+}
+
+/* rail: workspace tiles on the page color */
+.rail { border-right: 0; }
+.ws-item { background: var(--hb-tile); box-shadow: 0 0 0 1px var(--ac-line); }
+.ws-item.on { box-shadow: none; }
+
+/* the list */
+.sidebar { border-left: 1px solid var(--ac-line); }
+.side-head { padding-top: 12px; }
+.ws-mark { background: var(--ac-accent-fill); border-radius: 8px; color: var(--ac-on-accent); }
+.new-group { border-color: var(--ac-line); }
+.group-list { padding: 0 0 10px; }
+.cv, .inbox-row { border-radius: 0; padding: 10px 14px; }
+.inbox-row { background: var(--hb-inbox); margin-bottom: 0; }
+.inbox-row:hover { background: var(--hb-inbox-hover); filter: none; }
+.inbox-row .inbox-ico { background: var(--hb-inbox-ico); color: #FFFFFF; }
+.cv.on { background: var(--ac-selected); }
+
+/* crew bar */
+.band { padding: 10px 20px 12px; border-bottom: 0; }
+[data-opt-band="light"] .band { border-bottom: 1px solid var(--ac-line); }
+.band .state-pill.need-user { background: var(--hb-hot); color: #FFFFFF; font-weight: 500; }
+.band .group-title { font-size: 16px; font-weight: 600; }
+.crew-card { border-radius: 9px; }
+.crew-card.ask { border-color: var(--hb-ask-line); }
+
+/* chat */
+.chat { background: var(--ac-surface); }
+.msg-meta .name { font-weight: 400; font-size: 12px; color: var(--ac-ink-3); }
+.msg.mine .msg-meta .name { display: none; }
+.avatar.ai::after { content: "AI"; position: absolute; right: -4px; bottom: -4px; height: 13px; padding: 0 3px; border-radius: 3px; background: var(--hb-tile); color: var(--ac-ink-2); font-size: 8.5px; line-height: 13px; font-weight: 700; box-shadow: 0 0 0 1px var(--ac-line); }
+.avatar.xs.ai::after, .avatar.sm.ai::after, .mosaic .avatar::after, .crew .avatar::after, .theme-card .avatar::after { display: none; }
+.msg .avatar { width: 36px; height: 36px; font-size: 14px; }
+.question, .merge-card { box-shadow: var(--hb-card-shadow); }
+.merge-card .mc-head { background: var(--ac-ok-soft); }
+.merge-card .mc-head .mc-title { color: var(--ac-ok-ink); }
+
+/* side panel: tabs */
+.insp-tabs { background: var(--ac-surface); }
+.insp-tabs button { flex: 1; justify-content: center; }
+.insp-tabs button.on { color: var(--ac-accent); border-bottom-color: var(--ac-accent); }
+
+/* message text like 夜航: 13px, plain inline code in amber, quiet mentions */
+.bubble .md code { padding: 0; border-radius: 0; }
+.bubble .mention { font-weight: 400; }

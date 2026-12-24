@@ -29,8 +29,9 @@ export function Chat({ groupId }: { groupId: string }) {
   useEffect(() => { setTab(null); setJumpId(null); }, [groupId]);
   const showDeck = layout.attention.includes('deck');
   const showPanel = layout.attention.includes('panel');
-  // The crew cards show approvals; questions still need a place.
-  const crewOnly = layout.attention.includes('crew') && !showDeck && !showPanel && !layout.attention.includes('drawer');
+  // Themes with a crew bar keep compact approval buttons on the AI card, and also
+  // surface full approvals & questions in the composer deck right in the chat eye-line.
+  const crewDeck = layout.attention.includes('crew') && !showDeck && !showPanel && !layout.attention.includes('drawer');
 
   return (
     <>
@@ -39,8 +40,7 @@ export function Chat({ groupId }: { groupId: string }) {
         <div className="chat-body">
           <div className="chat-col">
             <Messages g={g} messages={messages} jumpId={jumpId} />
-            {showDeck && <Deck g={g} />}
-            {crewOnly && <Deck g={g} skip={['approval']} />}
+            {(showDeck || crewDeck) && <Deck g={g} />}
             {showPanel && <Panel g={g} />}
             <Composer group={g} />
           </div>

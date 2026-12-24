@@ -319,8 +319,31 @@ test('setMe(null) clears state and resets desktop badge to 0; desktop.onOpen hol
   assert.equal(getState().activeGroup, null, 'stale pendingOpenGroup must not survive past the first loadAll()');
 });
 
-test('quote prepends @author once and clientOf formats def/catalog/runtime labels', () => {
+test('quote and mention prepend @author once, focus composer, and clientOf formats labels', () => {
   reset();
+  const focus0 = getState().composerFocus;
+  actions.mention('g1', '服务器开发');
+  assert.equal(getState().drafts['g1'], '@服务器开发 ');
+  assert.equal(getState().composerFocus, focus0 + 1);
+  // Mentioning again must not duplicate @服务器开发.
+  actions.mention('g1', '服务器开发');
+  assert.equal(getState().drafts['g1'], '@服务器开发 ');
+  assert.equal(getState().composerFocus, focus0 + 2);
+  // Prefixing existing draft keeps the typed text intact.
+  actions.setDraft('g1', '要包含已退款');
+  actions.mention('g1', '服务器开发');
+  assert.equal(getState().drafts['g1'], '@服务器开发 要包含已退款');
+
+  // CJK prefix member ("服务器" vs "服务器开发"): existing "@服务器开发" must NOT block mentioning "服务器".
+  actions.onEvent({
+    type: 'group.upserted',
+    group: mkGroup('g1', { members: [mkAgent('m1', { name: '服务器' }), mkAgent('m2', { name: '服务器开发' })] }),
+  });
+  actions.setDraft('g1', '@服务器开发 一起看');
+  actions.mention('g1', '服务器');
+  assert.equal(getState().drafts['g1'], '@服务器 @服务器开发 一起看');
+
+  actions.setDraft('g1', '');
   actions.quote('g1', '> line 1', '小助');
   assert.equal(getState().drafts['g1'], '@小助\n\n> line 1\n\n');
   // Quoting again for the same author must not duplicate @小助.

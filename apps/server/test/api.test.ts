@@ -103,13 +103,16 @@ test('mentions match the longest member name only', async () => {
   const db = openDb(':memory:');
   db.prepare(`INSERT INTO users (id, name, role, password_hash, created_at) VALUES ('u','u','owner',NULL,0)`).run();
   db.prepare(`INSERT INTO groups (id, name, created_at) VALUES ('g','g',0)`).run();
-  for (const [id, n] of [['a', 'claude-opus'], ['b', 'claude-opus-5.5'], ['c', 'kiro']]) {
+  for (const [id, n] of [['a', 'claude-opus'], ['b', 'claude-opus-5.5'], ['c', 'kiro'], ['d', '服务器'], ['e', '服务器开发'], ['f', 'Git'], ['g1', 'Git专员']]) {
     db.prepare(`INSERT INTO members (id, group_id, kind, name) VALUES (?, 'g', 'agent', ?)`).run(id!, n!);
   }
   const s = new Store(db);
   assert.deepEqual(s.parseMentions('g', '请 @claude-opus-5.5 处理'), ['b']);
   assert.deepEqual(s.parseMentions('g', '@claude-opus，和 @kiro'), ['a', 'c']);
   assert.deepEqual(s.parseMentions('g', 'mail@kiroo'), []);
+  assert.deepEqual(s.parseMentions('g', '@服务器开发 看一下'), ['e']);
+  assert.deepEqual(s.parseMentions('g', '@Git专员 拉取一下'), ['g1']);
+  assert.deepEqual(s.parseMentions('g', '@服务器开发 和 @服务器 同步').sort(), ['d', 'e']);
 });
 
 test('incremental message catch-up (?after=) and per-group substring search', async () => {

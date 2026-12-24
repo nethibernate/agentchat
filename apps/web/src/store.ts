@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, type AgentModel, type AppNotification, type Catalog, type FolderNavMode, type Group, type GroupFolder, type GroupLimitDefaults, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
+import { bodyMentionsMember, DEFAULT_GROUP_BUDGET_USD, DEFAULT_THEME, DEFAULT_TURN_BUDGET_USD, MAX_AGENT_ROUNDS, type AgentModel, type AppNotification, type Catalog, type FolderNavMode, type Group, type GroupFolder, type GroupLimitDefaults, type Member, type Message, type NodeInfo, type RecentDir, type ServerEvent, type ColorMode, type ThemeChoice, type ThemeInfo, type ThemeList, type User, type UserInfo } from '@agentchat/shared';
 import { api } from './api.ts';
 import type { ProcessView } from './Process.tsx';
 import type { DiffView } from './Diff.tsx';
@@ -113,8 +113,6 @@ const saveDrafts = () => {
     try { localStorage.setItem(draftsKey(), JSON.stringify(kept)); } catch { /* storage full or off */ }
   }, 300);
 };
-
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export const useStore = <T,>(sel: (s: State) => T): T =>
   useSyncExternalStore(cb => { listeners.add(cb); return () => listeners.delete(cb); }, () => sel(state));
@@ -316,12 +314,22 @@ export const actions = {
     saveDrafts();
   },
 
+  // Put @name in front of a group's draft (if not already named) and focus the composer.
+  mention(groupId: string, name: string) {
+    let draft = state.drafts[groupId] ?? '';
+    const allNames = state.groups.find(g => g.id === groupId)?.members.map(m => m.name);
+    if (!bodyMentionsMember(draft, name, allNames)) draft = draft ? `@${name} ${draft}` : `@${name} `;
+    set({ drafts: { ...state.drafts, [groupId]: draft }, composerFocus: state.composerFocus + 1 });
+    saveDrafts();
+  },
+
   // Put a quote (a reply passage, a changed line) into a group's composer, with
   // @author in front when the draft does not name them yet. Visible and
   // editable before sending: nothing is added behind the person's back.
   quote(groupId: string, block: string, author?: string) {
     let draft = state.drafts[groupId] ?? '';
-    if (author && !new RegExp(`@${escapeRe(author)}(?=$|[^\\w.\\-])`, 'u').test(draft)) draft = `@${author} ${draft}`;
+    const allNames = state.groups.find(g => g.id === groupId)?.members.map(m => m.name);
+    if (author && !bodyMentionsMember(draft, author, allNames)) draft = `@${author} ${draft}`;
     const head = draft.replace(/\s+$/, '');
     set({ drafts: { ...state.drafts, [groupId]: `${head}${head ? '\n\n' : ''}${block}\n\n` }, composerFocus: state.composerFocus + 1 });
     saveDrafts();

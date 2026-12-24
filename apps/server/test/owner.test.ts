@@ -274,3 +274,146 @@ test('@all from a person wakes every AI and notifies every other person; from an
   const r = await h.srv.client().req('POST', `/api/invites/${c2}/redeem`, { name: 'All', password: 'password123' });
   assert.equal(r.status, 400);
 });
+
+test('layered escalation prompts and direct-reply routing avoid unnecessary owner relays', async () => {
+  const g = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5', 'claude-haiku-5.5']);
+  let ownerPhase = 0;
+  let workerPhase = 0;
+  script = async function* (req) {
+    if (req.model === OPUS) {
+      ownerPhase++;
+      if (ownerPhase === 1) {
+        assert.match(req.prompt, /不要当纯传话筒/);
+        assert.match(req.prompt, /包括成员直接向人类确认的结论/);
+        yield* reply('@claude-sonnet-5.5 实现订单导出接口');
+      } else {
+        // When worker finishes and hands back, owner receives the full Q&A context via lastSeenId.
+        assert.match(req.prompt, /是否包含已退款订单/);
+        assert.match(req.prompt, /需要包含，单独加一列状态/);
+        yield* reply('已复核，完成');
+      }
+      return;
+    }
+    if (req.model === SONNET) {
+      workerPhase++;
+      if (workerPhase === 1) {
+        assert.match(req.prompt, /不要绕道 @ 群主转达/);
+        assert.match(req.prompt, /只有涉及范围或方案变更.*才 @ claude-opus-5\.5/);
+        yield* reply('@alice 导出是否包含已退款订单？');
+      } else {
+        assert.match(req.prompt, /需要包含，单独加一列状态/);
+        yield* reply('@claude-opus-5.5 已按确认包含已退款订单并实现完成');
+      }
+      return;
+    }
+    yield* reply('收到');
+  };
+
+  // 1. Alice sends request → owner dispatches sonnet → sonnet asks @alice directly.
+  await h.say(g.id, '实现订单导出');
+  await h.idle(g.id);
+  assert.deepEqual(h.fake.turns.map(t => t.model), [OPUS, SONNET]);
+
+  // 2. Alice answers WITHOUT @sonnet → routes directly to sonnet (not owner!), then sonnet hands back to owner.
+  await h.say(g.id, '需要包含，单独加一列状态');
+  await h.idle(g.id);
+  assert.deepEqual(h.fake.turns.map(t => t.model), [OPUS, SONNET, SONNET, OPUS]);
+
+  // 3. Ambiguous case: both sonnet and haiku ask @alice → un-@ reply falls back to owner.
+  h.reset();
+  h.setScript((req, n) => script(req, n));
+  script = async function* (req) {
+    if (req.model === SONNET) yield* reply('@alice 问题 1？');
+    else if (req.model === 'claude-haiku-5-5') yield* reply('@alice 问题 2？');
+    else yield* reply('我来汇总');
+  };
+  await h.say(g.id, '@claude-sonnet-5.5 @claude-haiku-5.5 各自检查一下');
+  await h.idle(g.id);
+  assert.deepEqual(h.fake.turns.map(t => t.model).sort(), ['claude-haiku-5-5', SONNET]);
+  const beforeAmbig = h.fake.turns.length;
+  await h.say(g.id, '都按默认来');
+  await h.idle(g.id);
+  assert.deepEqual(h.fake.turns.slice(beforeAmbig).map(t => t.model), [OPUS], 'ambiguous waiting AIs fall back to owner');
+
+  // 4. Ownerless multi-AI 1-human group: single awaiting AI receives un-@ reply directly.
+  const noOwner = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5'], undefined, { setOwner: false });
+  h.reset();
+  h.setScript((req, n) => script(req, n));
+  let sCount = 0;
+  script = async function* (req) {
+    if (req.model === SONNET) {
+      sCount++;
+      yield* reply(sCount === 1 ? '@alice 字段默认值选 0 还是 null？' : '收到，用 0');
+      return;
+    }
+    yield* reply('ok');
+  };
+  await h.say(noOwner.id, '@claude-sonnet-5.5 改一下订单表');
+  await h.idle(noOwner.id);
+  await h.say(noOwner.id, '选 0');
+  await h.idle(noOwner.id);
+  assert.deepEqual(h.fake.turns.map(t => t.model), [SONNET, SONNET], 'ownerless 1-human reply wakes the sole awaiting AI');
+
+  // 5. Multi-human group: un-@ message does NOT bypass listen/triage to auto-wake a waiting AI.
+  const multi = await h.newGroup(['claude-opus-5.5', 'claude-sonnet-5.5']);
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const dave = h.srv.client();
+  const daveId = (await dave.req('POST', `/api/invites/${code}/redeem`, { name: 'dave', password: 'password123' })).data.user.id;
+  await h.owner.req('POST', `/api/groups/${multi.id}/members`, { userIds: [daveId] });
+  await h.owner.req('PATCH', `/api/groups/${multi.id}`, { listen: false });
+  h.reset();
+  h.setScript((req, n) => script(req, n));
+  script = () => reply('@alice 确认下方案？');
+  await h.say(multi.id, '@claude-sonnet-5.5 看一下');
+  await h.idle(multi.id);
+  const beforeMulti = h.fake.turns.length;
+  await h.say(multi.id, 'dave 你觉得呢');
+  await h.idle(multi.id);
+  assert.equal(h.fake.turns.length, beforeMulti, 'multi-human un-@ chat must not auto-wake the waiting AI');
+
+  // 6. Plain completion report @alice from a worker does NOT hijack the next un-@ new requirement from owner.
+  h.reset();
+  h.setScript((req, n) => script(req, n));
+  script = async function* (req) {
+    if (req.model === SONNET) yield* reply('@alice 端口已改成 8081 并重启验证通过。');
+    else yield* reply('收到新需求，我来统筹');
+  };
+  await h.say(g.id, '@claude-sonnet-5.5 帮我把端口改成 8081');
+  await h.idle(g.id);
+  const beforeNewReq = h.fake.turns.length;
+  await h.say(g.id, '接下来做一个用户排行榜功能');
+  await h.idle(g.id);
+  assert.deepEqual(h.fake.turns.slice(beforeNewReq).map(t => t.model), [OPUS], 'completion report @alice must not hijack new requirement from owner');
+
+  // 7. Out-of-order streaming completion: worker starts streaming before a side human message, finishes after with a question (seq > human.seq).
+  h.reset();
+  h.setScript((req, n) => script(req, n));
+  let releaseSonnet!: () => void;
+  const sonnetGate = new Promise<void>(r => { releaseSonnet = r; });
+  let sonnetCalls = 0;
+  script = async function* (req) {
+    if (req.model === SONNET) {
+      sonnetCalls++;
+      if (sonnetCalls === 1) {
+        await sonnetGate;
+        yield* reply('@alice 迁移历史数据时需要保留已删除记录吗？');
+      } else {
+        yield* reply('@claude-opus-5.5 已按确认不保留');
+      }
+      return;
+    }
+    yield* reply('收到');
+  };
+  await h.say(g.id, '@claude-sonnet-5.5 查一下历史数据迁移方案');
+  await h.until(async () => h.fake.turns.some(t => t.model === SONNET));
+  // Side message from alice to haiku while sonnet is still streaming (gets higher id than sonnet's streaming row).
+  await h.say(g.id, '@claude-haiku-5.5 顺手检查下样式');
+  await h.until(async () => h.fake.turns.some(t => t.model === 'claude-haiku-5-5') && (await h.group(g.id)).members.find((m: any) => m.name === 'claude-haiku-5.5').state === 'idle');
+  // Now sonnet finishes AFTER the side message with a question (higher completion seq).
+  releaseSonnet();
+  await h.idle(g.id);
+  const beforeAnswer = h.fake.turns.length;
+  await h.say(g.id, '不需要保留');
+  await h.idle(g.id);
+  assert.deepEqual(h.fake.turns.slice(beforeAnswer).map(t => t.model), [SONNET, OPUS], 'out-of-order finished AI question still receives un-@ direct reply');
+});

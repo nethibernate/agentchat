@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, memberDescription, mentionsAll, NAME_RULE, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, isReservedName, memberDescription, mentionsAll, NAME_RULE, parseExplicitMentionNames, soleAwaitingAgent, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
@@ -64,7 +64,6 @@ function clipResult(text: string, lines: number): string {
 }
 
 const fmtAge = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} 分钟` : `${Math.round(ms / 1000)} 秒`);
-const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Step names (ToolCall.name holds the display label) of group tools that only read.
 const READ_ONLY_LABELS = new Set([...READ_ONLY_TOOLS].map(n => toolLabel(GROUP_TOOL_PREFIX + n)));
@@ -265,10 +264,11 @@ export class AgentRunner {
 
     if (sender.kind === 'human') {
       // A person speaking resets the loop guard, clears "done", and takes over
-      // any pending hand-off. No @ at all → the owner handles it.
-      const changed = this.store.getRounds(gid) !== 0 || this.store.storedState(gid) === 'done';
+      // any pending hand-off. No @ at all → sole awaiting AI (1-human), else owner.
+      const wasDone = this.store.storedState(gid) === 'done';
+      const changed = this.store.getRounds(gid) !== 0 || wasDone;
       this.store.setRounds(gid, 0);
-      if (this.store.storedState(gid) === 'done') this.store.setStoredState(gid, 'idle');
+      if (wasDone) this.store.setStoredState(gid, 'idle');
       this.budgetNoticed.delete(gid);
       this.roundNoticed.delete(gid);
       for (const m of members) this.capNoticed.delete(m.id);
@@ -285,7 +285,20 @@ export class AgentRunner {
       }
       // Sole-AI auto-response: no owner, only 1 AI, and at most 1 human → un-@ goes straight to it.
       const sole = !owner && allAgents.length === 1 && allHumans.length <= 1 ? allAgents[0]! : null;
-      const targets = agents.length ? agents : msg.mentions.length ? [] : owner ? [owner] : sole ? [sole] : [];
+      // Direct-reply auto-routing: in a 1-human group, if exactly one idle AI is
+      // waiting on this human's reply, route an un-@ reply straight back to it
+      // instead of detouring through the owner (or dropping it when ownerless).
+      const awaiting = !msg.mentions.length && allHumans.length <= 1 && !wasDone
+        ? soleAwaitingAgent({
+            members,
+            messages: this.store.messagesBefore(gid, msg.id, 200),
+            humanMemberId: sender.id,
+            groupDone: wasDone,
+            busyIds: [...this.running.keys(), ...this.starting.keys(), ...this.queued],
+            tasks: this.store.listTasks(gid),
+          })
+        : null;
+      const targets = agents.length ? agents : msg.mentions.length ? [] : awaiting ? [awaiting] : owner ? [owner] : sole ? [sole] : [];
       // The owner reads everything new on its turn, listened-in messages included.
       if (owner && targets.some(t => t.id === owner.id)) this.listen.cancel(gid);
       // A person asking an AI whose account was out of usage: try again now.
@@ -1187,7 +1200,8 @@ export class AgentRunner {
       // so notifications, "needs you" and the reminder work as for any question in words.
       if (asked && msg.status === 'done' && !run.stoppedBy) {
         const q = asked;
-        const missing = members.filter(m => q.toIds.includes(m.id) && !new RegExp(`@${escapeRe(m.name)}(?=$|[^\\w.\\-])`, 'u').test(msg.body));
+        const explicit = parseExplicitMentionNames(members.map(m => m.name), msg.body);
+        const missing = members.filter(m => q.toIds.includes(m.id) && !explicit.has(m.name));
         if (missing.length) msg.body = `${msg.body.trimEnd()}\n\n${missing.map(m => '@' + m.name).join(' ')}`;
         msg.meta = { ...msg.meta, question: { id: randomUUID(), askerId: memberId, ...q, state: 'pending' } };
       }

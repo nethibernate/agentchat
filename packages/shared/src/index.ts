@@ -635,6 +635,7 @@ export interface FileDiff {
 
 export interface Message {
   id: number;
+  seq?: number; // completion order assigned when a message finishes (handles out-of-order streaming)
   groupId: string;
   senderId: string | null; // member id; null for system messages
   kind: 'text' | 'system';
@@ -675,6 +676,113 @@ export const canManageGroup = (g: Pick<Group, 'createdBy'>, me: Pick<User, 'id' 
 export const ALL_NAMES = ['all', '所有人'];
 export const isReservedName = (name: string) => ALL_NAMES.includes(name.trim().toLowerCase());
 export const mentionsAll = (body: string) => /@(all|所有人)(?=$|[^\w.\-])/iu.test(body);
+
+const escapeMentionRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Longest-first single-pass @mention extractor so prefix names (including CJK
+// names like "服务器" vs "服务器开发") never falsely match longer members.
+export function parseExplicitMentionNames(names: readonly string[], body: string): Set<string> {
+  const out = new Set<string>();
+  if (!names.length || !body.includes('@')) return out;
+  const unique = [...new Set(names.filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!unique.length) return out;
+  const re = new RegExp(`@(${unique.map(escapeMentionRe).join('|')})(?=$|[^\\w.\\-])`, 'gu');
+  for (const match of body.matchAll(re)) out.add(match[1]!);
+  return out;
+}
+
+export const bodyMentionsMember = (body: string, name: string, allNames?: readonly string[]) =>
+  allNames?.length
+    ? parseExplicitMentionNames([...allNames, name], body).has(name)
+    : new RegExp(`@${escapeMentionRe(name)}(?=$|[^\\w.\\-])`, 'u').test(body);
+
+// Strip code blocks, inline code, and URLs before checking whether a plain-text
+// @human reply is actually asking for confirmation/clarification rather than
+// reporting completion (e.g. "端口已改好 @胖虫").
+export function looksLikeQuestion(body: string): boolean {
+  const prose = body
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/https?:\/\/\S+/gi, ' ');
+  if (/[?？]/.test(prose)) return true;
+  return /(?:请问|请(?:你|先)?(?:确认|拍板|决定|指示|选择|告知|说明)|麻烦确认|需要你?(?:确认|拍板|决定)|确认一?下|选哪个|选哪种|用哪个|用哪种|是否(?:需要|可以|允许|继续|保留|包含)|要不要|需不需要|行不行|可不可以|(?:可以|行|好|对)吗(?=$|[，。！\s]))/u.test(prose);
+}
+
+// In a single-human group, find the sole idle AI currently waiting on
+// `humanMemberId` to reply (its latest finished message after the previous
+// human message carries a pending ask_human directed at them, or explicitly
+// @-mentioned them with a question or blocked task, without handing off to
+// another AI). Returns null when zero or multiple AIs are waiting, in
+// multi-human groups, or when the group is marked done.
+export function soleAwaitingAgent(opts: {
+  members: Member[];
+  messages: Message[];
+  humanMemberId: string;
+  groupDone?: boolean;
+  busyIds?: readonly string[];
+  tasks?: readonly Pick<Task, 'assigneeId' | 'status'>[];
+}): Member | null {
+  if (opts.groupDone) return null;
+  const humans = opts.members.filter(m => m.kind === 'human');
+  if (humans.length > 1) return null;
+  const human = humans.find(m => m.id === opts.humanMemberId);
+  if (!human) return null;
+  const humanIds = new Set(humans.map(m => m.id));
+  const agentById = new Map(opts.members.filter(m => m.kind === 'agent').map(m => [m.id, m]));
+  if (!agentById.size) return null;
+
+  // Use completion sequence `seq` when present on all finished messages so an AI
+  // turn that began streaming before the previous human message and finished after
+  // it is kept without ever comparing per-group `seq` against global `id`.
+  const useSeq = opts.messages.every(m => m.status === 'streaming' || m.seq !== undefined);
+  const orderOf = (m: Message) => (useSeq ? m.seq! : m.id);
+  let lastHumanOrder = -1;
+  for (const m of opts.messages) {
+    if (m.kind === 'text' && m.status === 'done' && m.senderId && humanIds.has(m.senderId)) {
+      const ord = orderOf(m);
+      if (ord > lastHumanOrder) lastHumanOrder = ord;
+    }
+  }
+
+  const latestByAgent = new Map<string, Message>();
+  for (const m of opts.messages) {
+    if (m.kind !== 'text' || m.status === 'streaming' || m.meta.approval || !m.senderId) continue;
+    if (!agentById.has(m.senderId)) continue;
+    if (lastHumanOrder >= 0 && orderOf(m) <= lastHumanOrder) continue;
+    const prev = latestByAgent.get(m.senderId);
+    if (!prev || orderOf(m) >= orderOf(prev)) latestByAgent.set(m.senderId, m);
+  }
+
+  const busySet = opts.busyIds?.length ? new Set(opts.busyIds) : null;
+  const blockedAgents = new Set(
+    (opts.tasks ?? []).filter(t => t.status === 'blocked' && t.assigneeId).map(t => t.assigneeId!),
+  );
+  const allNames = opts.members.map(m => m.name);
+  const awaiting: Member[] = [];
+  for (const [agentId, m] of latestByAgent) {
+    if (m.status !== 'done') continue;
+    const agent = agentById.get(agentId)!;
+    if (agent.state === 'busy' || busySet?.has(agentId)) continue;
+    const hasAll = mentionsAll(m.body);
+    const explicitNames = hasAll ? parseExplicitMentionNames(allNames, m.body) : null;
+    const addressesOtherAgent = hasAll
+      ? [...agentById.values()].some(other => other.id !== agentId && explicitNames!.has(other.name))
+      : m.mentions.some(id => id !== agentId && agentById.has(id));
+    if (addressesOtherAgent) continue;
+
+    const q = m.meta.question;
+    if (q) {
+      if (q.state === 'pending' && q.toIds.includes(opts.humanMemberId)) awaiting.push(agent);
+      continue;
+    }
+    const addressesHuman = m.mentions.includes(opts.humanMemberId)
+      && (!hasAll || explicitNames!.has(human.name));
+    if (addressesHuman && (looksLikeQuestion(m.body) || blockedAgents.has(agentId))) {
+      awaiting.push(agent);
+    }
+  }
+  return awaiting.length === 1 ? awaiting[0]! : null;
+}
 
 export const MAX_AGENT_ROUNDS = 20;
 export const MAX_ROUNDS_LIMIT = 500;

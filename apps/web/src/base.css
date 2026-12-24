@@ -551,6 +551,11 @@ button.ws-switch:hover { background: var(--ac-hover); }
 .msg-meta .name { color: var(--ac-ink); font-weight: 600; font-size: 13.5px; }
 .msg-meta .cost { font-family: var(--ac-font-mono); font-size: 11px; }
 .msg-meta .tag { align-self: center; }
+.msg-reply { display: inline-flex; align-items: center; gap: 3px; align-self: center; font-family: inherit; font-size: 11.5px; line-height: 1.3; color: var(--ac-ink-3); padding: 1px 6px; border-radius: var(--ac-radius-sm); opacity: 0; transition: opacity .12s, background .12s, color .12s; }
+.msg-reply .ic { width: 12px; height: 12px; }
+.msg:hover .msg-reply, .msg:focus-within .msg-reply { opacity: 1; }
+.msg-reply:hover { color: var(--ac-accent-ink); background: var(--ac-accent-soft); }
+@media (hover: none) { .msg-reply { opacity: .85; } }
 .bubble { font-family: var(--ac-msg-font); font-size: var(--ac-msg-font-size); font-weight: 400; line-height: 1.68; word-break: break-word; }
 .md code { font-family: var(--ac-msg-font-mono); font-size: .88em; font-weight: 400; color: var(--ac-inline-code-ink); background: var(--ac-inline-code-bg); padding: 0 4px; border-radius: 3px; }
 .msg.mine .md code { color: inherit; }
@@ -591,7 +596,8 @@ button.ws-switch:hover { background: var(--ac-hover); }
 
 /* columns */
 .layout-columns { --cols-t: 58px; --cols-who: 136px; gap: 0; padding: 14px 0 20px; }
-.layout-columns .msg { display: grid; grid-template-columns: var(--cols-t) var(--cols-who) minmax(0, 1fr); max-width: none; gap: 0; padding: 3px var(--ac-chat-pad) 3px 0; }
+.layout-columns .msg { position: relative; display: grid; grid-template-columns: var(--cols-t) var(--cols-who) minmax(0, 1fr); max-width: none; gap: 0; padding: 3px var(--ac-chat-pad) 3px 0; }
+.layout-columns .msg-reply { position: absolute; top: 3px; right: var(--ac-chat-pad); background: var(--ac-surface); border: 1px solid var(--ac-line); }
 .layout-columns .msg:hover { background: var(--ac-hover); }
 .layout-columns .t { font-family: var(--ac-font-mono); font-size: 11px; color: var(--ac-ink-3); text-align: right; padding: 3px 12px 0 0; }
 .layout-columns .who { text-align: right; padding-right: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -667,6 +673,8 @@ button.ws-switch:hover { background: var(--ac-hover); }
 .composer-foot .icon-btn { width: 28px; height: 28px; }
 .composer-hint { font-size: 12px; color: var(--ac-ink-3); margin-left: 4px; min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-hint b { color: var(--ac-ink-2); font-weight: 500; }
+.composer-hint .hint-mention { display: inline; font: inherit; font-weight: 500; color: var(--ac-accent-ink); padding: 0 2px; border-radius: 3px; }
+.composer-hint .hint-mention:hover { background: var(--ac-accent-soft); text-decoration: underline; }
 .composer-hint .warn { color: var(--ac-attn); font-weight: 500; }
 .composer-keys { display: none; font-size: 11px; color: var(--ac-ink-3); white-space: nowrap; }
 .composer-keys kbd { margin: 0 2px; }

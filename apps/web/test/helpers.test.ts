@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canManageGroup, isReservedName, memberDescription, mentionsAll, NAME_RULE, type Approval, type Group, type Message, type ToolCall } from '@agentchat/shared';
+import { bodyMentionsMember, canManageGroup, isReservedName, looksLikeQuestion, memberDescription, mentionsAll, NAME_RULE, parseExplicitMentionNames, soleAwaitingAgent, type Approval, type Group, type Member, type Message, type ToolCall } from '@agentchat/shared';
 
 // Minimal browser globals so web modules can be imported cleanly under Node.
 const g = globalThis as Record<string, unknown>;
@@ -495,4 +495,118 @@ test('folder-ui: disambiguated monograms and distinct auto color assignment', ()
   ]);
   assert.equal(colors.get('kr'), 'rose');
   assert.equal(new Set(colors.values()).size, 6);
+});
+
+test('bodyMentionsMember, parseExplicitMentionNames, looksLikeQuestion, and soleAwaitingAgent cover edge cases', () => {
+  assert.equal(bodyMentionsMember('@服务器 你好', '服务器'), true);
+  assert.equal(bodyMentionsMember('@服务器', '服务器'), true);
+  assert.equal(bodyMentionsMember('@服务器2 你好', '服务器'), false);
+  assert.equal(bodyMentionsMember('@claude-opus-5.5 ok', 'claude-opus'), false);
+  assert.equal(bodyMentionsMember('@claude-opus-5.5 ok', 'claude-opus-5.5'), true);
+
+  // Longest-first single-pass matching avoids CJK prefix shadowing ("服务器" vs "服务器开发", "Git" vs "Git专员").
+  const cjkNames = ['服务器', '服务器开发', 'Git', 'Git专员'];
+  assert.deepEqual([...parseExplicitMentionNames(cjkNames, '@服务器开发 请处理')], ['服务器开发']);
+  assert.deepEqual([...parseExplicitMentionNames(cjkNames, '@Git专员 拉一下代码')], ['Git专员']);
+  assert.deepEqual([...parseExplicitMentionNames(cjkNames, '@服务器开发 和 @服务器 一起看')].sort(), ['服务器', '服务器开发']);
+  assert.equal(bodyMentionsMember('@服务器开发 你好', '服务器', cjkNames), false);
+  assert.equal(bodyMentionsMember('@服务器开发 和 @服务器', '服务器', cjkNames), true);
+
+  // Question vs completion-report distinction (ignores ? inside code or URLs).
+  assert.equal(looksLikeQuestion('@alice 导出是否包含已退款订单？'), true);
+  assert.equal(looksLikeQuestion('@alice 默认值选 0 还是 null?'), true);
+  assert.equal(looksLikeQuestion('@alice 有两个方案，请确认用哪种'), true);
+  assert.equal(looksLikeQuestion('@alice 确认一下要不要保留旧表'), true);
+  assert.equal(looksLikeQuestion('@alice 这样改可以吗'), true);
+  assert.equal(looksLikeQuestion('@alice 端口已经改成 8081 并重启验证通过。'), false);
+  assert.equal(looksLikeQuestion('@alice 已修好 `user?.name` 并更新了 https://example.com/p?id=1，测试通过。'), false);
+  assert.equal(looksLikeQuestion('@alice 已修复：\n```ts\nconst v = a ? b : c;\n```\n验证通过。'), false);
+  assert.equal(looksLikeQuestion('@alice 已确认所有测试通过，请验收'), false);
+
+  const mkM = (id: string, name: string, kind: 'human' | 'agent', state: Member['state'] = 'idle'): Member => ({
+    id, kind, userId: kind === 'human' ? `u-${id}` : null, name,
+    model: kind === 'agent' ? 'claude-sonnet-5.5' : null, runtime: kind === 'agent' ? 'claude-code' : null,
+    effort: null, state, def: null, context: null, duty: '', avatar: '',
+  });
+  const mkText = (id: number, senderId: string, body: string, mentions: string[], over: Partial<Message> = {}): Message => ({
+    id, groupId: 'g1', senderId, kind: 'text', body, mentions, status: 'done', meta: {}, createdAt: 1000 + id, ...over,
+  });
+
+  const alice = mkM('h1', 'alice', 'human');
+  const bob = mkM('h2', 'bob', 'human');
+  const captain = mkM('a0', 'Captain', 'agent');
+  const server = mkM('a1', '服务器开发', 'agent');
+  const client = mkM('a2', '客户端开发', 'agent');
+  const members = [alice, captain, server, client];
+
+  // Single non-owner AI asks alice → returns server (even if another AI posted an unrelated message after it).
+  const basic = [
+    mkText(1, 'h1', '做订单导出', []),
+    mkText(2, 'a0', '@服务器开发 @客户端开发 分别做', ['a1', 'a2']),
+    mkText(3, 'a1', '@alice 要包含已退款订单吗？', ['h1']),
+    mkText(4, 'a2', '@Captain 前端好了', ['a0']),
+  ];
+  assert.equal(soleAwaitingAgent({ members, messages: basic, humanMemberId: 'h1' })?.id, 'a1');
+
+  // Plain completion report @alice without a question or blocked task does NOT hijack next message from owner.
+  const doneReport = [
+    mkText(1, 'h1', '@服务器开发 改端口', ['a1']),
+    mkText(2, 'a1', '@alice 端口已改成 8081 并验证通过。', ['h1']),
+  ];
+  assert.equal(soleAwaitingAgent({ members, messages: doneReport, humanMemberId: 'h1' }), null);
+  // Unless that AI has a blocked task awaiting human input.
+  assert.equal(
+    soleAwaitingAgent({
+      members,
+      messages: [mkText(1, 'h1', '部署', []), mkText(2, 'a1', '@alice 缺少线上密钥，已标记阻塞。', ['h1'])],
+      humanMemberId: 'h1',
+      tasks: [{ assigneeId: 'a1', status: 'blocked' }],
+    })?.id,
+    'a1',
+  );
+
+  // Out-of-order streaming completion: #10 started before human #11, finished after #11 (seq 13 > 11).
+  const outOfOrder = [
+    mkText(10, 'a1', '@alice 需要兼容旧表吗？', ['h1'], { seq: 13 }),
+    mkText(11, 'h1', '@客户端开发 按钮用蓝色', ['a2'], { seq: 11 }),
+    mkText(12, 'a2', '已改蓝色', [], { seq: 12 }),
+  ];
+  assert.equal(soleAwaitingAgent({ members, messages: outOfOrder, humanMemberId: 'h1' })?.id, 'a1');
+
+  // Marked done → null.
+  assert.equal(soleAwaitingAgent({ members, messages: basic, humanMemberId: 'h1', groupDone: true }), null);
+
+  // Busy or queued awaiting agent → null.
+  assert.equal(soleAwaitingAgent({ members: [alice, captain, { ...server, state: 'busy' }, client], messages: basic, humanMemberId: 'h1' }), null);
+  assert.equal(soleAwaitingAgent({ members, messages: basic, humanMemberId: 'h1', busyIds: ['a1'] }), null);
+
+  // Two AIs both awaiting alice → ambiguous → null.
+  const twoWaiting = [...basic, mkText(5, 'a2', '@alice 按钮放左边还是右边？', ['h1'])];
+  assert.equal(soleAwaitingAgent({ members, messages: twoWaiting, humanMemberId: 'h1' }), null);
+
+  // Awaiting AI later sent a newer message without @alice (or failed) → cleared.
+  const movedOn = [...basic, mkText(5, 'a1', '@Captain 自己查到了已做完', ['a0'])];
+  assert.equal(soleAwaitingAgent({ members, messages: movedOn, humanMemberId: 'h1' }), null);
+  const errored = [...basic, mkText(5, 'a1', '出错', [], { status: 'error' })];
+  assert.equal(soleAwaitingAgent({ members, messages: errored, humanMemberId: 'h1' }), null);
+
+  // AI mentioned both @alice and another AI → handed off, not waiting alone.
+  const handoff = [mkText(1, 'h1', '开始', []), mkText(2, 'a1', '@alice 同步一下，@客户端开发 继续接手', ['h1', 'a2'])];
+  assert.equal(soleAwaitingAgent({ members, messages: handoff, humanMemberId: 'h1' }), null);
+
+  // Pure @all announcement without explicit @alice → null; explicit @all + @alice question → matches.
+  const broadcast = [mkText(1, 'h1', '开始', []), mkText(2, 'a1', '@all 开始合并了，有问题吗？', ['h1', 'a0', 'a2'])];
+  assert.equal(soleAwaitingAgent({ members, messages: broadcast, humanMemberId: 'h1' }), null);
+  const explicitWithAll = [mkText(1, 'h1', '开始', []), mkText(2, 'a1', '@all 注意，@alice 请确认一下', ['h1', 'a0', 'a2'])];
+  assert.equal(soleAwaitingAgent({ members, messages: explicitWithAll, humanMemberId: 'h1' })?.id, 'a1');
+
+  // Pending ask_human → matches unconditionally; skipped ask_human → null.
+  const qBase = { id: 'q1', askerId: 'a1', question: '字段默认值？', options: [{ label: '0' }], multi: false, toIds: ['h1'] };
+  const askPending = [mkText(1, 'h1', '开始', []), mkText(2, 'a1', '已整理完毕。\n\n@alice', ['h1'], { meta: { question: { ...qBase, state: 'pending' } } })];
+  assert.equal(soleAwaitingAgent({ members, messages: askPending, humanMemberId: 'h1' })?.id, 'a1');
+  const askSkipped = [mkText(1, 'h1', '开始', []), mkText(2, 'a1', '请确认\n\n@alice', ['h1'], { meta: { question: { ...qBase, state: 'skipped' } } })];
+  assert.equal(soleAwaitingAgent({ members, messages: askSkipped, humanMemberId: 'h1' }), null);
+
+  // Multi-human group → always null.
+  assert.equal(soleAwaitingAgent({ members: [...members, bob], messages: basic, humanMemberId: 'h1' }), null);
 });

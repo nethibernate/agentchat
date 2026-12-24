@@ -7,7 +7,7 @@ import type {
   AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, FolderColor, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFolder, GroupLimitDefaults, GroupState,
   Member, MemberDirPlan, Message, MessageMeta, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, RecentDir, Task, WorktreeInfo,
 } from '@agentchat/shared';
-import { AUTO_AVATARS, COLLAB_PHASES, DEFAULT_GROUP_BUDGET_USD, DEFAULT_TURN_BUDGET_USD, DOC_LIMITS, DOC_PATH, FOLDER_COLORS, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, mentionsAll, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+import { AUTO_AVATARS, COLLAB_PHASES, DEFAULT_GROUP_BUDGET_USD, DEFAULT_TURN_BUDGET_USD, DOC_LIMITS, DOC_PATH, FOLDER_COLORS, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, mentionsAll, parseExplicitMentionNames, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 import type { WorktreeSave } from './agents/workspace.ts';
 
 export class HttpError extends Error {
@@ -31,6 +31,7 @@ const toDocInfo = (r: Row): GroupDocInfo => ({
 
 const toMessage = (r: Row): Message => ({
   id: Number(r.id),
+  ...(r.seq != null ? { seq: Number(r.seq) } : {}),
   groupId: String(r.group_id),
   senderId: (r.sender_id as string | null) ?? null,
   kind: r.kind as Message['kind'],
@@ -1495,14 +1496,10 @@ export class Store {
   // "@claude-opus" never shadows "@claude-opus-5.5".
   // `expandAll`: @all / @所有人 stands for every member of the group.
   parseMentions(groupId: string, body: string, expandAll = true): string[] {
-    const members = this.members(groupId).sort((a, b) => b.name.length - a.name.length);
+    const members = this.members(groupId);
     if (expandAll && mentionsAll(body)) return members.map(m => m.id);
-    const found = new Set<string>();
-    for (const m of members) {
-      const re = new RegExp(`@${m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^\\w.\\-])`, 'u');
-      if (re.test(body)) found.add(m.id);
-    }
-    return [...found];
+    const hit = parseExplicitMentionNames(members.map(m => m.name), body);
+    return members.filter(m => hit.has(m.name)).map(m => m.id);
   }
 
   postMessage(groupId: string, sender: Member, body: string): Message {

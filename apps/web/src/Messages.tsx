@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { memberDescription, type Group, type Member, type Message } from '@agentchat/shared';
+import { memberDescription, mentionsAll, parseExplicitMentionNames, soleAwaitingAgent, type Group, type Member, type Message } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, clientOf, useStore } from './store.ts';
 import { RichText } from './RichText.tsx';
@@ -186,6 +186,16 @@ const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender:
     </>
   );
   const cls = `msg ${mine ? 'mine' : ''} ${isAgent ? 'agent' : 'human'} ${m.status} ${isOwnerMsg ? 'owner-msg' : ''} ${cont ? 'cont' : ''} ${hit ? 'hit' : ''}`;
+  const replyBtn = !mine && rawSender && !streaming ? (
+    <button
+      type="button"
+      className="msg-reply"
+      title={`回复 @${sender.name}`}
+      onClick={() => actions.mention(m.groupId, sender.name)}
+    >
+      <Icon name="reply" />回复
+    </button>
+  ) : null;
 
   if (style === 'columns') {
     return (
@@ -196,6 +206,7 @@ const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender:
           <span className="who-text">{mine ? me(sender) : sender.name}{isAgent && <small>{isOwnerMsg ? '群主' : shortModel(sender)}</small>}</span>
         </span>
         <div className="msg-main">{content}{(m.meta.costUsd !== undefined || m.meta.usageText) && <div className="msg-foot">{meta}</div>}</div>
+        {replyBtn}
       </div>
     );
   }
@@ -210,6 +221,7 @@ const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender:
           {isAgent && sender.effort && style !== 'document' && <span className="tag">{sender.effort}</span>}
           <span className="when">{time(m.createdAt)}</span>
           {meta}
+          {replyBtn}
         </div>
         {content}
       </div>
@@ -287,6 +299,7 @@ export function Composer({ group }: { group: Group }) {
   useEffect(() => {
     const el = ta.current;
     if (!focusSeq || !el) return;
+    setQuery(null);
     el.focus();
     el.selectionStart = el.selectionEnd = el.value.length;
     el.scrollTop = el.scrollHeight;
@@ -340,11 +353,44 @@ export function Composer({ group }: { group: Group }) {
   const agents = group.members.filter(m => m.kind === 'agent');
   const humans = group.members.filter(m => m.kind === 'human');
   const owner = group.members.find(m => m.id === group.ownerId);
+  const myMember = humans.find(m => m.userId === me.id);
+  // Primitive selector so Composer never re-renders on streaming text chunks.
+  const awaitingId = useStore(s => {
+    if (!myMember || humans.length > 1 || group.state === 'done') return null;
+    const msgs = s.messages[group.id];
+    if (!msgs?.length) return null;
+    return soleAwaitingAgent({
+      members: group.members,
+      messages: msgs,
+      humanMemberId: myMember.id,
+      busyIds: group.queued,
+      tasks: group.tasks,
+    })?.id ?? null;
+  });
+  const awaiting = awaitingId ? agents.find(m => m.id === awaitingId) ?? null : null;
   // Single-AI auto-response: no owner, 1 AI, <= 1 human → un-@ messages go straight to it.
   const sole = !owner && agents.length === 1 && humans.length <= 1 ? agents[0]! : null;
-  const noOneHears = !owner && !sole && agents.length > 0 && text.trim() !== '' && !/@\S/.test(text);
+  const directTarget = awaiting && awaiting.id !== owner?.id && awaiting.id !== sole?.id ? awaiting : null;
+  const draftAll = mentionsAll(text);
+  const draftNames = draftAll ? null : parseExplicitMentionNames(group.members.map(m => m.name), text);
+  const addressedAgents = draftAll ? agents : agents.filter(a => draftNames!.has(a.name));
+  const addressedHumans = draftAll ? humans.filter(h => h.userId !== me.id) : humans.filter(h => draftNames!.has(h.name));
+  const addressedAny = addressedAgents.length > 0 || addressedHumans.length > 0;
+  const noOneHears = !owner && !sole && !awaiting && agents.length > 0 && text.trim() !== '' && !addressedAny;
   const hint = !agents.length ? '群里还没有 AI，点顶部「添加成员」拉 AI 进来'
+    : addressedAgents.length > 0 ? (
+      addressedAgents.length === agents.length && agents.length > 2
+        ? <>发送后将唤醒全部 <b>{agents.length} 位 AI</b></>
+        : <>发送后将唤醒 {addressedAgents.map((a, i) => <span key={a.id}>{i > 0 && '、'}<b>@{a.name}</b></span>)}</>
+    )
+    : addressedHumans.length > 0 ? '仅提及人类，发送后不会唤醒 AI'
     : noOneHears ? <span className="warn">这条消息没有 @ 任何 AI，本群没有群主，发出后不会有 AI 回复</span>
+    : directTarget ? (
+      <>
+        <b>@{directTarget.name}</b> 正在等你回复：不写 @ 时直接发给它
+        {owner && <>（找群主请 <button type="button" className="hint-mention" onClick={() => actions.mention(group.id, owner.name)}>@{owner.name}</button>）</>}
+      </>
+    )
     : sole ? <>没有 @ 任何人时，消息直接发给 <b>@{sole.name}</b></>
     : !owner ? '本群没有群主：只有被 @ 的 AI 会回复。可在成员列表里设一个群主'
     : humans.length < 2 ? <>没有 @ 任何人时，消息交给群主 <b>@{owner.name}</b> 统筹分派</>

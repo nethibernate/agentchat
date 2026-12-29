@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  CAPABILITY_LABEL, DEF_SCOPE_LABEL as SCOPE_LABEL, pickModelForDef,
+  CAPABILITY_LABEL, collectDefGroups, DEF_GROUP_MAX, DEF_SCOPE_LABEL as SCOPE_LABEL, groupDefs, normalizeDefGroup, pickModelForDef, UNGROUPED_DEF_LABEL,
   type AgentDefFields, type AgentDefInfo, type Capability, type DefLibrary, type DefLocation, type DefScope,
 } from '@agentchat/shared';
 import { api } from './api.ts';
@@ -9,6 +9,7 @@ import { Avatar } from './parts.tsx';
 import { AvatarPicker } from './avatars.tsx';
 import { desktop } from './desktop.ts';
 import { Modal, useSubmit } from './Modals.tsx';
+import { roleFileProblems } from './member-draft.ts';
 
 // The AI member library: definition files in project (.agentchat/), personal
 // (stored on this computer's paired node disk — Hub only forwards), global,
@@ -38,35 +39,39 @@ const qs = (w: Record<string, string | null | undefined>) =>
 
 const TIERS: Capability[] = ['top', 'strong', 'standard', 'light'];
 
+const ALL_DEF_GROUPS = '__all__';
+const NEW_GROUP_SENTINEL = '__new__';
+const isIme = (e: React.KeyboardEvent) => e.nativeEvent.isComposing || e.keyCode === 229;
+
 // Starter templates use capability tiers (never hardcoded model names) so they
 // work identically across Claude Code, Codex, Kiro, Antigravity, and APIs.
 const TEMPLATES: { key: string; id: string; fields: AgentDefFields; instructions: string }[] = [
   {
-    key: '策划', id: 'planner', fields: { name: '策划', description: '把模糊的需求整理成方案、验收标准和任务拆分', models: [], tier: 'top', effort: 'high', skills: [], access: 'read', avatar: 'custard' },
+    key: '产品策划', id: 'product-planner', fields: { name: '产品策划', group: '产品设计', description: '把模糊的需求整理成方案、验收标准和任务拆分', models: [], tier: 'top', effort: 'high', skills: [], access: 'read', avatar: 'custard' },
     instructions: '你是产品策划。收到需求时：\n1. 先确认目标用户和成功标准，有疑问就 @ 人类问清楚。\n2. 输出：背景、方案、验收标准（可逐条验证）、风险和待确认问题。\n3. 方案要能直接拆成开发任务，写明涉及哪些模块。',
   },
   {
-    key: '后端开发', id: 'backend', fields: { name: '后端开发', description: '负责接口、数据库、性能和后端测试', models: [], tier: 'top', effort: 'high', skills: [], access: 'write', avatar: 'redbean' },
+    key: '后端开发', id: 'backend', fields: { name: '后端开发', group: '游戏开发', description: '负责接口、数据库、性能和后端测试', models: [], tier: 'top', effort: 'high', skills: [], access: 'write', avatar: 'redbean' },
     instructions: '你是资深后端工程师。\n- 改接口前先看调用方；新接口写清楚请求和响应示例。\n- 数据库改动写迁移脚本，并说明回滚方式。\n- 每次改完运行相关测试，在回复里贴出结果。',
   },
   {
-    key: '前端开发', id: 'frontend', fields: { name: '前端开发', description: '负责页面、交互和前端测试', models: [], tier: 'strong', effort: 'high', skills: [], access: 'write', avatar: 'orange' },
+    key: '前端开发', id: 'frontend', fields: { name: '前端开发', group: '游戏开发', description: '负责页面、交互和前端测试', models: [], tier: 'strong', effort: 'high', skills: [], access: 'write', avatar: 'orange' },
     instructions: '你是资深前端工程师。\n- 先读现有组件和样式约定，保持一致。\n- 注意加载中、空数据、出错三种状态。\n- 改完运行类型检查和相关测试。',
   },
   {
-    key: '测试', id: 'qa', fields: { name: '测试', description: '编写和运行测试，复现并定位缺陷', models: [], tier: 'strong', effort: 'medium', skills: [], access: 'write', avatar: 'blueberry' },
+    key: '测试', id: 'qa', fields: { name: '测试', group: '通用', description: '编写和运行测试，复现并定位缺陷', models: [], tier: 'strong', effort: 'medium', skills: [], access: 'write', avatar: 'blueberry' },
     instructions: '你负责测试。\n- 根据需求和验收标准补充测试，覆盖边界情况。\n- 发现缺陷时写出复现步骤和期望结果，@ 对应的开发成员。',
   },
   {
-    key: '代码审查', id: 'reviewer', fields: { name: '代码审查', description: '只读审查改动，指出缺陷、风险和遗漏的测试', models: [], tier: 'top', effort: 'high', skills: [], access: 'read', avatar: 'mint' },
+    key: '代码审查', id: 'reviewer', fields: { name: '代码审查', group: '通用', description: '只读审查改动，指出缺陷、风险和遗漏的测试', models: [], tier: 'top', effort: 'high', skills: [], access: 'read', avatar: 'mint' },
     instructions: '你负责代码审查。先用 git log / git diff 看本次改动，再按「必须修 / 建议修 / 可以不管」分级列出问题，每条附文件和行号。不要修改文件。',
   },
   {
-    key: '文档', id: 'writer', fields: { name: '文档', description: '维护 README、接口文档和变更说明', models: [], tier: 'standard', effort: 'low', skills: [], access: 'write', avatar: 'cloud' },
+    key: '文档', id: 'writer', fields: { name: '文档', group: '产品设计', description: '维护 README、接口文档和变更说明', models: [], tier: 'standard', effort: 'low', skills: [], access: 'write', avatar: 'cloud' },
     instructions: '你负责文档。改动合并后更新 README 和相关文档，用简洁的中文写清用法和注意事项。',
   },
   {
-    key: 'Git专员', id: 'git', fields: { name: 'Git专员', description: '专注 Git 分支管理、规范提交、合并/变基、冲突排查与发布整理', models: [], tier: 'strong', effort: 'medium', skills: [], access: 'write', avatar: 'taro' },
+    key: 'Git专员', id: 'git', fields: { name: 'Git专员', group: '通用', description: '专注 Git 分支管理、规范提交、合并/变基、冲突排查与发布整理', models: [], tier: 'strong', effort: 'medium', skills: [], access: 'write', avatar: 'taro' },
     instructions: '你专门负责 Git 操作（分支、暂存提交、merge/rebase/cherry-pick、冲突处理、tag 与变更整理），不擅自改业务逻辑。\n- 写操作前先用 git status / git branch -vv 核对当前仓库与分支状态。\n- 涉及 force push、reset --hard、clean、删未合并分支等不可逆操作前，先说明影响并 @ 人类确认。\n- 按功能原子化提交，不提交临时文件或凭据；完成后汇报仓库、分支、commit SHA 和推送状态。',
   },
 ];
@@ -88,7 +93,7 @@ type EditTarget = {
 };
 
 const fieldsOfDef = (d: AgentDefInfo): AgentDefFields => ({
-  name: d.name, description: d.description, models: [...d.models], ...(d.tier ? { tier: d.tier } : {}),
+  name: d.name, group: d.group, description: d.description, models: [...d.models], ...(d.tier ? { tier: d.tier } : {}),
   effort: d.effort, skills: [...d.skills], access: d.access, avatar: d.avatar,
 });
 
@@ -103,6 +108,17 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
   const [lib, setLib] = useState<DefLibrary | null>(null);
   const [edit, setEdit] = useState<EditTarget | null>(null);
   const [panel, setPanel] = useState<null | 'new' | 'import' | 'claude'>(null);
+  const [newInitGroup, setNewInitGroup] = useState<string | undefined>(undefined);
+  const [newPanelNonce, setNewPanelNonce] = useState(0);
+  const [viewMode, setViewMode] = useState<'group' | 'location'>('group');
+  const [groupFilter, setGroupFilter] = useState<string>(ALL_DEF_GROUPS);
+  const [search, setSearch] = useState('');
+  const [customGroupCard, setCustomGroupCard] = useState<string | null>(null);
+  const [customGroupDraft, setCustomGroupDraft] = useState('');
+  const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
   // In the desktop app on a remote Hub, pass this computer's nodeId so personal
@@ -171,7 +187,7 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
       .catch(e => { if (live) setError((e as Error).message); });
     return () => { live = false; };
   }, [groupId, nodeId, nodeReady, catCheckedAt]);
-  const act = async (fn: () => Promise<void>) => { setError(''); try { await fn(); } catch (e) { setError((e as Error).message); } };
+  const act = async (fn: () => Promise<void>) => { setError(''); setNotice(''); try { await fn(); } catch (e) { setError((e as Error).message); } };
 
   const remove = (d: AgentDefInfo, label?: string) => act(async () => {
     const msg = label ?? `删除 ${d.name}（${SCOPE_LABEL[d.scope]}：${d.file}）？已经在群里的这个成员会继续用上次读到的设置。`;
@@ -211,6 +227,82 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
   const overrideForBuiltin = (id: string): AgentDefInfo | undefined =>
     remoteWriteBlocked ? undefined : (personalById.get(id) ?? (!nodeId ? globalById.get(id) : undefined));
 
+  const locOf = (d: AgentDefInfo): DefLocation | null =>
+    writableLocations.find(l => l.scope === d.scope && (l.scope !== 'project' || d.dir === l.dir)) ?? null;
+
+  // Unified effective roles for "按分组" view: each winning role appears once under its
+  // effective group, keeping built-in customization & one-click reset intact.
+  type UnifiedRow = { key: string; base: AgentDefInfo; shown: AgentDefInfo; loc: DefLocation | null; isBuiltinRow: boolean; isCustomized: boolean; builtinOverride?: AgentDefInfo };
+  const unifiedRows = useMemo<UnifiedRow[]>(() => {
+    const out: UnifiedRow[] = [];
+    const seenIds = new Set<string>();
+    const all = effectiveLib?.agents ?? [];
+    for (const a of all) {
+      if (a.shadowedBy) continue;
+      if (remoteWriteBlocked && a.scope === 'personal') continue;
+      seenIds.add(a.id);
+      if (a.scope === 'builtin') {
+        out.push({ key: `builtin:${a.id}`, base: a, shown: a, loc: null, isBuiltinRow: true, isCustomized: false });
+      } else if (builtinIds.has(a.id) && (a.scope === 'personal' || (!nodeId && a.scope === 'global')) && !remoteWriteBlocked) {
+        const b = builtins.find(x => x.id === a.id)!;
+        out.push({ key: `builtin:${a.id}`, base: b, shown: a, loc: null, isBuiltinRow: true, isCustomized: true, builtinOverride: a });
+      } else {
+        out.push({ key: `${a.scope}:${a.file}`, base: a, shown: a, loc: locOf(a), isBuiltinRow: false, isCustomized: false });
+      }
+    }
+    // Include any built-in whose personal override is unavailable (e.g. remoteWriteBlocked).
+    for (const b of builtins) {
+      if (!seenIds.has(b.id)) out.push({ key: `builtin:${b.id}`, base: b, shown: b, loc: null, isBuiltinRow: true, isCustomized: false });
+    }
+    out.sort((a, b) => {
+      if (a.shown.id === 'captain' && b.shown.id !== 'captain') return -1;
+      if (b.shown.id === 'captain' && a.shown.id !== 'captain') return 1;
+      return a.shown.name.localeCompare(b.shown.name, 'zh-Hans-CN');
+    });
+    return out;
+  }, [effectiveLib, builtins, builtinIds, nodeId, remoteWriteBlocked, writableLocations]);
+
+  const allGroupedSections = useMemo(
+    () => groupDefs(unifiedRows.map(r => ({ ...r, group: r.shown.group }))),
+    [unifiedRows],
+  );
+  const allSectionByGroup = useMemo(
+    () => new Map(allGroupedSections.map(s => [s.group, s])),
+    [allGroupedSections],
+  );
+  const groupChoices = useMemo(
+    () => collectDefGroups(unifiedRows.map(r => r.shown)),
+    [unifiedRows],
+  );
+
+  // If the selected group filter disappears (e.g. after moving its last role or switching node), reset to All.
+  useEffect(() => {
+    if (groupFilter !== ALL_DEF_GROUPS && !allGroupedSections.some(s => s.group === groupFilter)) {
+      setGroupFilter(ALL_DEF_GROUPS);
+    }
+  }, [groupFilter, allGroupedSections]);
+
+  const q = search.trim().toLowerCase();
+  const matchesQuery = (d: AgentDefInfo) => !q
+    || d.name.toLowerCase().includes(q)
+    || d.id.toLowerCase().includes(q)
+    || d.description.toLowerCase().includes(q)
+    || d.group.toLowerCase().includes(q)
+    || (d.model ?? '').toLowerCase().includes(q)
+    || d.models.some(m => m.toLowerCase().includes(q));
+
+  const visibleGroupSections = useMemo(() => (
+    allGroupedSections
+      .filter(sec => groupFilter === ALL_DEF_GROUPS || sec.group === groupFilter)
+      .map(sec => ({ ...sec, items: sec.items.filter(r => matchesQuery(r.shown)) }))
+      .filter(sec => sec.items.length > 0)
+  ), [allGroupedSections, groupFilter, q]);
+
+  const shadowedCount = useMemo(
+    () => (effectiveLib?.agents ?? []).filter(a => !!a.shadowedBy && !(a.scope === 'builtin' && (overrideForBuiltin(a.id) || (remoteWriteBlocked && a.shadowedBy === 'personal')))).length,
+    [effectiveLib, personalById, globalById, nodeId, remoteWriteBlocked],
+  );
+
   // Hide overrides of built-in roles from the personal / local-global sections
   // because they are merged directly into the Built-in section with "恢复默认".
   const groups = writableLocations.map(l => ({
@@ -219,9 +311,71 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
       a.scope === l.scope
       && (l.scope !== 'project' || a.dir === l.dir)
       && !(l.scope === 'personal' && builtinIds.has(a.id))
-      && !(!nodeId && l.scope === 'global' && builtinIds.has(a.id)),
+      && !(!nodeId && l.scope === 'global' && builtinIds.has(a.id))
+      && matchesQuery(a),
     ),
   }));
+  const visibleBuiltins = builtins.filter(b => matchesQuery(overrideForBuiltin(b.id) ?? b));
+
+  const saveWhereFor = (d: AgentDefInfo, loc: DefLocation | null, builtinOverride?: AgentDefInfo): Where | null => {
+    if (loc) return whereOfDef(d, nodeId);
+    if (builtinOverride) return whereOfDef(builtinOverride, nodeId);
+    if (d.scope === 'builtin' && builtinSaveLoc) return whereOf(builtinSaveLoc);
+    return null;
+  };
+
+  const moveRoleToGroup = (d: AgentDefInfo, loc: DefLocation | null, nextGroup: string, builtinOverride?: AgentDefInfo) => act(async () => {
+    const shown = builtinOverride ?? d;
+    const targetWhere = saveWhereFor(d, loc, builtinOverride);
+    if (!targetWhere || roleFileProblems(shown).length > 0) return;
+    const clean = normalizeDefGroup(nextGroup);
+    if (clean === shown.group) return;
+    setGroupBusy(true);
+    try {
+      const nextLib = await api<DefLibrary>('PUT', '/api/defs/file', {
+        where: targetWhere,
+        groupId,
+        id: shown.id,
+        patchGroup: clean,
+      });
+      setLib(nextLib);
+      setCustomGroupCard(null);
+      setCustomGroupDraft('');
+    } finally {
+      setGroupBusy(false);
+    }
+  });
+
+  const renameGroup = (oldGroup: string, rawNext: string, rows: UnifiedRow[]) => act(async () => {
+    const nextGroup = normalizeDefGroup(rawNext);
+    if (nextGroup === oldGroup) { setRenamingGroup(null); return; }
+    const editable = rows
+      .map(r => ({ r, where: saveWhereFor(r.base, r.loc, r.builtinOverride) }))
+      .filter((x): x is { r: UnifiedRow; where: Where } => !!x.where && roleFileProblems(x.r.shown).length === 0);
+    if (!editable.length) { setRenamingGroup(null); return; }
+    setGroupBusy(true);
+    let latest: DefLibrary | null = null;
+    try {
+      for (const { r, where } of editable) {
+        latest = await api<DefLibrary>('PUT', '/api/defs/file', {
+          where,
+          groupId,
+          id: r.shown.id,
+          patchGroup: nextGroup,
+        });
+      }
+      if (groupFilter === oldGroup) setGroupFilter(nextGroup);
+      setRenamingGroup(null);
+      setRenameDraft('');
+      const skipped = rows.length - editable.length;
+      if (skipped > 0) {
+        setNotice(`已将 ${editable.length} 个可编辑角色移至「${nextGroup || UNGROUPED_DEF_LABEL}」，另有 ${skipped} 个只读或格式有误的角色保留在原分组。`);
+      }
+    } finally {
+      if (latest) setLib(latest);
+      setGroupBusy(false);
+    }
+  });
 
   const modelSummary = (d: AgentDefInfo) => {
     const base = d.models.length
@@ -232,35 +386,83 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
     return `${base}${d.skills.length > 0 ? ` · 技能：${d.skills.join('、')}` : ''}`;
   };
 
-  const card = (d: AgentDefInfo, loc: DefLocation | null, builtinOverride?: AgentDefInfo) => {
+  const card = (d: AgentDefInfo, loc: DefLocation | null, builtinOverride?: AgentDefInfo, opts: { showGroupTag?: boolean; showScopeTag?: boolean } = {}) => {
     const shown = builtinOverride ?? d;
-    const isBuiltinRow = !loc;
+    const isBuiltinRow = !loc && d.scope === 'builtin';
     const isCustomized = isBuiltinRow && !!builtinOverride;
     const editTarget: EditTarget | null = loc
       ? { where: whereOfDef(d, nodeId), id: d.id, isNew: false }
       : isCustomized && builtinOverride
         ? { where: whereOfDef(builtinOverride, nodeId), id: d.id, isNew: false }
-        : builtinSaveLoc
+        : isBuiltinRow && builtinSaveLoc
           ? { where: whereOf(builtinSaveLoc), id: d.id, isNew: false, editingBuiltin: true, fields: fieldsOfDef(d), instructions: d.instructions }
           : null;
     const exportScope = shown.scope;
+    const canQuickMove = !!saveWhereFor(d, loc, builtinOverride) && roleFileProblems(shown).length === 0;
+    const cardKey = `${d.scope}:${d.file}`;
+    const editingCustomGroup = customGroupCard === cardKey;
     return (
-      <div key={`${d.scope}:${d.file}`} className={`def-card ${shown.shadowedBy ? 'shadowed' : ''} ${shown.problems.length ? 'bad' : ''}`}>
+      <div key={cardKey} className={`def-card ${shown.shadowedBy ? 'shadowed' : ''} ${shown.problems.length ? 'bad' : ''}`}>
         <Avatar m={{ name: shown.name, def: { avatar: shown.avatar } }} />
         <div className="def-info">
           <b>
             {shown.name}
             <small>{shown.id}.md</small>
             {shown.access === 'read' && <span className="tag">只读</span>}
-            {isCustomized ? <span className="tag owner">内置 · 已自定义</span> : isBuiltinRow && <span className="tag">内置</span>}
+            {opts.showGroupTag && shown.group && <span className="tag grp">{shown.group}</span>}
+            {isCustomized ? <span className="tag owner">内置 · 已自定义</span>
+              : isBuiltinRow ? <span className="tag">内置</span>
+              : opts.showScopeTag && <span className="tag">{SCOPE_LABEL[shown.scope]}</span>}
           </b>
           <div className="def-sub">{modelSummary(shown)}</div>
           {shown.description && <div className="def-desc">{shown.description}</div>}
           {shown.shadowedBy && <div className="muted small">被{SCOPE_LABEL[shown.shadowedBy]}里的同名文件覆盖，不生效</div>}
           {shown.problems.map(p => <div key={p} className="c-err small">✖ {p}</div>)}
           {shown.warnings.map(w => <div key={w} className="c-warn small">⚠ {w}</div>)}
+          {editingCustomGroup && (
+            <div className="lib-inline-edit">
+              <input
+                autoFocus
+                value={customGroupDraft}
+                maxLength={DEF_GROUP_MAX}
+                placeholder="输入新分组名，例如 产品设计"
+                onChange={e => setCustomGroupDraft(e.target.value)}
+                onKeyDown={e => {
+                  if (isIme(e)) return;
+                  if (e.key === 'Enter' && customGroupDraft.trim()) void moveRoleToGroup(d, loc, customGroupDraft, builtinOverride);
+                  else if (e.key === 'Escape') { setCustomGroupCard(null); setCustomGroupDraft(''); }
+                }}
+              />
+              <button type="button" className="btn primary sm" disabled={groupBusy || !customGroupDraft.trim()}
+                onClick={() => void moveRoleToGroup(d, loc, customGroupDraft, builtinOverride)}>确定</button>
+              <button type="button" className="btn ghost sm" onClick={() => { setCustomGroupCard(null); setCustomGroupDraft(''); }}>取消</button>
+            </div>
+          )}
         </div>
         <div className="def-act">
+          {canQuickMove && (
+            <select
+              className="btn ghost sm"
+              aria-label={`修改 ${shown.name} 的分组`}
+              title="切换分组"
+              disabled={groupBusy}
+              value={shown.group}
+              onChange={e => {
+                const v = e.target.value;
+                if (v === NEW_GROUP_SENTINEL) {
+                  setCustomGroupCard(cardKey);
+                  setCustomGroupDraft('');
+                } else {
+                  setCustomGroupCard(null);
+                  void moveRoleToGroup(d, loc, v, builtinOverride);
+                }
+              }}
+            >
+              <option value="">{UNGROUPED_DEF_LABEL}</option>
+              {groupChoices.map(gName => <option key={gName} value={gName}>{gName}</option>)}
+              <option value={NEW_GROUP_SENTINEL}>＋ 新建分组…</option>
+            </select>
+          )}
           {editTarget && (
             <button className="btn ghost sm" onClick={() => setEdit(editTarget)}>编辑</button>
           )}
@@ -281,10 +483,20 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
     );
   };
 
+  const openNewInGroup = (grp?: string) => {
+    setNewInitGroup(grp);
+    setNewPanelNonce(n => n + 1);
+    setPanel('new');
+  };
+
   return (
-    <Modal title="AI 成员库" sub="每个 AI 成员是一个 Markdown 定义文件：头像、说明、能力档位/模型、指令和技能。修改只保存在你自己的节点或目录，不影响他人。" onClose={onClose} wide>
+    <Modal title="AI 成员库" sub="每个 AI 成员是一个 Markdown 定义文件：分组、头像、说明、能力档位/模型、指令和技能。修改只保存在你自己的节点或目录，不影响他人。" onClose={onClose} wide>
       <div className="lib-bar">
-        <button className="btn primary sm" disabled={!writableLocations.length} onClick={() => setPanel(panel === 'new' ? null : 'new')}>＋ 新建</button>
+        <button className="btn primary sm" disabled={!writableLocations.length}
+          onClick={() => {
+            if (panel === 'new') { setPanel(null); return; }
+            openNewInGroup(groupFilter !== ALL_DEF_GROUPS ? groupFilter : undefined);
+          }}>＋ 新建</button>
         <button className="btn ghost sm" disabled={!writableLocations.length} onClick={() => setPanel(panel === 'import' ? null : 'import')}>导入</button>
         {(!!desktop?.local || (me?.role === 'owner' && !nodeId)) && (
           <button className="btn ghost sm" disabled={!writableLocations.length} onClick={() => setPanel(panel === 'claude' ? null : 'claude')}>从 Claude Code 导入</button>
@@ -296,7 +508,32 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
             {onlineNodes.map(n => <option key={n.id} value={n.id}>节点 · {n.name}</option>)}
           </select>
         )}
+        <div className="seg sm lib-view-seg" role="tablist" aria-label="视图方式">
+          <button type="button" role="tab" aria-selected={viewMode === 'group'} className={viewMode === 'group' ? 'on' : ''} onClick={() => setViewMode('group')}>按分组</button>
+          <button type="button" role="tab" aria-selected={viewMode === 'location'} className={viewMode === 'location' ? 'on' : ''} onClick={() => setViewMode('location')}>按位置</button>
+        </div>
       </div>
+      {lib && (
+        <div className="lib-filter-bar">
+          {viewMode === 'group' && (
+            <div className="lib-grp-pills">
+              <button type="button" className={`lib-pill ${groupFilter === ALL_DEF_GROUPS ? 'on' : ''}`}
+                onClick={() => setGroupFilter(ALL_DEF_GROUPS)}>全部 ({unifiedRows.length})</button>
+              {allGroupedSections.map(sec => (
+                <button key={sec.group || '__ungrouped__'} type="button"
+                  className={`lib-pill ${groupFilter === sec.group ? 'on' : ''}`}
+                  onClick={() => setGroupFilter(sec.group)}>
+                  {sec.label} ({sec.items.length})
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="lib-search-box">
+            <input value={search} placeholder="搜索名称、分组、专长或模型…" onChange={e => setSearch(e.target.value)} />
+            {search && <button type="button" className="link-btn" onClick={() => setSearch('')}>清空</button>}
+          </div>
+        </div>
+      )}
       {remoteUnpaired && (
         <div className="warn-box">
           当前连接到远程服务器且尚未配对这台电脑。请先在「我的电脑」连上本机节点，再新建、编辑或导入个人角色（你的角色文件只存在自己电脑上，不会上传到远程服务器）。
@@ -307,22 +544,97 @@ export function LibraryModal({ groupId, onClose }: { groupId?: string; onClose: 
           你的电脑「{lib.nodeOffline.nodeName}」当前不在线。连上桌面客户端后即可查看和编辑存在你本机硬盘的角色，当前仅展示内置默认角色。
         </div>
       )}
-      {panel === 'new' && effectiveLib && writableLocations.length > 0 && <NewPanel lib={effectiveLib} onPick={t => { setPanel(null); setEdit(t); }} />}
+      {panel === 'new' && effectiveLib && writableLocations.length > 0 && (
+        <NewPanel
+          key={newPanelNonce}
+          lib={effectiveLib}
+          groupChoices={groupChoices}
+          initialGroup={newInitGroup}
+          onPick={t => { setPanel(null); setEdit(t); }}
+        />
+      )}
       {panel === 'import' && effectiveLib && writableLocations.length > 0 && <ImportPanel lib={effectiveLib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
       {panel === 'claude' && effectiveLib && writableLocations.length > 0 && <ClaudePanel lib={effectiveLib} groupId={groupId} onDone={l => { setLib(l); setPanel(null); }} />}
+      {notice && <div className="warn-box">{notice}</div>}
       {error && <div className="error">{error}</div>}
-      {!lib ? <div className="muted small">读取中…</div> : groups.map(({ loc, defs }) => (
-        <section key={locKey(loc)} className="lib-sec">
-          <h4>{locLabel(loc)} <small title={loc.path}>{loc.path}</small></h4>
-          {!defs.length && <div className="muted small">这里还没有自定义角色。</div>}
-          {defs.map(d => card(d, loc))}
-        </section>
-      ))}
-      {builtins.length > 0 && (
-        <section className="lib-sec">
-          <h4>内置角色 <small>可直接点击「编辑」修改头像、模型或指令（自动保存到你自己的位置，仅对你生效，随时可恢复默认）</small></h4>
-          {builtins.map(d => card(d, null, overrideForBuiltin(d.id)))}
-        </section>
+      {!lib ? <div className="muted small">读取中…</div> : viewMode === 'group' ? (
+        <>
+          {!visibleGroupSections.length && (
+            <div className="muted small" style={{ padding: '14px 0' }}>
+              {q ? `没有匹配「${search.trim()}」的角色。` : '当前分组下还没有角色。'}
+            </div>
+          )}
+          {visibleGroupSections.map(sec => {
+            const fullItems = allSectionByGroup.get(sec.group)?.items ?? sec.items;
+            const partialSearch = sec.items.length < fullItems.length;
+            const isRenaming = renamingGroup === sec.group;
+            const canRenameSec = sec.group !== '' && fullItems.some(r => !!saveWhereFor(r.base, r.loc, r.builtinOverride) && roleFileProblems(r.shown).length === 0);
+            return (
+              <section key={sec.group || '__ungrouped__'} className="lib-sec">
+                <h4 className="lib-sec-head">
+                  {isRenaming ? (
+                    <span className="lib-inline-edit">
+                      <input
+                        autoFocus
+                        value={renameDraft}
+                        maxLength={DEF_GROUP_MAX}
+                        placeholder={partialSearch ? `将重命名整组全部 ${fullItems.length} 个角色（留空移入未分组）` : '新分组名（留空移入未分组）'}
+                        onChange={e => setRenameDraft(e.target.value)}
+                        onKeyDown={e => {
+                          if (isIme(e)) return;
+                          if (e.key === 'Enter') void renameGroup(sec.group, renameDraft, fullItems);
+                          else if (e.key === 'Escape') { setRenamingGroup(null); setRenameDraft(''); }
+                        }}
+                      />
+                      <button type="button" className="btn primary sm" disabled={groupBusy} onClick={() => void renameGroup(sec.group, renameDraft, fullItems)}>保存</button>
+                      <button type="button" className="btn ghost sm" onClick={() => { setRenamingGroup(null); setRenameDraft(''); }}>取消</button>
+                    </span>
+                  ) : (
+                    <>
+                      <span>{sec.label}</span>
+                      <span className="tag" title={partialSearch ? `当前搜索命中 ${sec.items.length} / 整组共 ${fullItems.length} 个角色` : undefined}>
+                        {partialSearch ? `${sec.items.length} / ${fullItems.length}` : sec.items.length}
+                      </span>
+                      <span className="grow" />
+                      {canRenameSec && (
+                        <button type="button" className="link-btn" disabled={groupBusy}
+                          title={partialSearch ? `重命名「${sec.label}」整组全部 ${fullItems.length} 个角色` : undefined}
+                          onClick={() => { setRenamingGroup(sec.group); setRenameDraft(sec.group); }}>
+                          {partialSearch ? '重命名整组' : '重命名'}
+                        </button>
+                      )}
+                      {writableLocations.length > 0 && (
+                        <button type="button" className="link-btn" onClick={() => openNewInGroup(sec.group)}>＋ 在此分组新建</button>
+                      )}
+                    </>
+                  )}
+                </h4>
+                {sec.items.map(r => card(r.base, r.loc, r.builtinOverride, { showScopeTag: true }))}
+              </section>
+            );
+          })}
+          {shadowedCount > 0 && (
+            <div className="muted small" style={{ marginTop: 6 }}>
+              另有 {shadowedCount} 个被更高优先级同名文件覆盖的定义，切到「按位置」可查看全部磁盘文件。
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          {groups.map(({ loc, defs }) => (
+            <section key={locKey(loc)} className="lib-sec">
+              <h4>{locLabel(loc)} <small title={loc.path}>{loc.path}</small></h4>
+              {!defs.length && <div className="muted small">{q ? '该位置没有匹配的角色。' : '这里还没有自定义角色。'}</div>}
+              {defs.map(d => card(d, loc, undefined, { showGroupTag: true }))}
+            </section>
+          ))}
+          {visibleBuiltins.length > 0 && (
+            <section className="lib-sec">
+              <h4>内置角色 <small>可直接点击「编辑」或切分组修改（自动保存到你自己的位置，仅对你生效，随时可恢复默认）</small></h4>
+              {visibleBuiltins.map(d => card(d, null, overrideForBuiltin(d.id), { showGroupTag: true }))}
+            </section>
+          )}
+        </>
       )}
       {lib && (
         <section className="lib-sec">
@@ -351,17 +663,57 @@ function LocationSelect({ lib, value, onChange }: { lib: DefLibrary; value: numb
   );
 }
 
-function NewPanel({ lib, onPick }: { lib: DefLibrary; onPick: (t: EditTarget) => void }) {
+function NewPanel({ lib, groupChoices, initialGroup, onPick }: { lib: DefLibrary; groupChoices: string[]; initialGroup?: string; onPick: (t: EditTarget) => void }) {
   const defaultLoc = Math.max(0, lib.locations.findIndex(l => l.scope === 'personal'));
   const [loc, setLoc] = useState(defaultLoc);
+  const [grpMode, setGrpMode] = useState<'auto' | 'ungrouped' | 'named'>(
+    initialGroup === undefined ? 'auto' : initialGroup === '' ? 'ungrouped' : 'named',
+  );
+  const [grp, setGrp] = useState(initialGroup ?? '');
   const where = whereOf(lib.locations[loc]!);
-  const blank: AgentDefFields = { name: '', description: '', models: [], tier: 'strong', effort: '', skills: [], access: 'write', avatar: '' };
+  const resolvedBlankGroup = grpMode === 'named' ? normalizeDefGroup(grp) : '';
+  const blank: AgentDefFields = { name: '', group: resolvedBlankGroup, description: '', models: [], tier: 'strong', effort: '', skills: [], access: 'write', avatar: '' };
+  const pickTpl = (t: (typeof TEMPLATES)[number]) => onPick({
+    where,
+    id: t.id,
+    isNew: true,
+    fields: {
+      ...t.fields,
+      group: grpMode === 'named' ? normalizeDefGroup(grp) : grpMode === 'ungrouped' ? '' : (t.fields.group ?? ''),
+    },
+    instructions: t.instructions,
+  });
   return (
     <div className="lib-panel">
       <label className="row"><span>存放位置</span><LocationSelect lib={lib} value={loc} onChange={setLoc} /></label>
+      <div className="row lib-grp-row">
+        <span>归属分组</span>
+        <input
+          className="lib-grp-in"
+          value={grp}
+          maxLength={DEF_GROUP_MAX}
+          placeholder={grpMode === 'ungrouped' ? `已指定为「${UNGROUPED_DEF_LABEL}」` : '留空按模板默认（空白角色为未分组）'}
+          onChange={e => {
+            const v = e.target.value;
+            setGrp(v);
+            setGrpMode(v.trim() ? 'named' : 'auto');
+          }}
+        />
+        <div className="lib-grp-chips">
+          {groupChoices.map(gName => (
+            <button key={gName} type="button" className={`lib-pill sm ${grpMode === 'named' && grp.trim() === gName ? 'on' : ''}`}
+              onClick={() => { setGrp(gName); setGrpMode('named'); }}>{gName}</button>
+          ))}
+          <button type="button" className={`lib-pill sm ${grpMode === 'ungrouped' ? 'on' : ''}`}
+            onClick={() => { setGrp(''); setGrpMode('ungrouped'); }}>{UNGROUPED_DEF_LABEL}</button>
+          {grpMode !== 'auto' && (
+            <button type="button" className="lib-pill sm" onClick={() => { setGrp(''); setGrpMode('auto'); }}>按模板默认</button>
+          )}
+        </div>
+      </div>
       <div className="tpl-list">
         <button className="btn ghost sm" onClick={() => onPick({ where, id: '', isNew: true, fields: blank, instructions: '' })}>空白</button>
-        {TEMPLATES.map(t => <button key={t.key} className="btn ghost sm" onClick={() => onPick({ where, id: t.id, isNew: true, fields: t.fields, instructions: t.instructions })}><Avatar m={{ name: t.key, avatar: t.fields.avatar }} size="xs" /><span>{t.key}</span></button>)}
+        {TEMPLATES.map(t => <button key={t.key} className="btn ghost sm" onClick={() => pickTpl(t)}><Avatar m={{ name: t.key, avatar: t.fields.avatar }} size="xs" /><span>{t.key}</span></button>)}
       </div>
     </div>
   );
@@ -492,6 +844,7 @@ function DefEditor({ groupId, nodeId, lib, target, onClose, onSaved }: {
   const [fresh, setFresh] = useState<DefLibrary | null>(lib);
   useEffect(() => { api<DefLibrary>('GET', `/api/defs?${qs({ groupId, nodeId: targetNodeId ?? undefined })}`).then(setFresh).catch(() => {}); }, [groupId, targetNodeId]);
   const skillNames = useMemo(() => [...new Set((fresh?.skills ?? []).filter(s => !s.shadowedBy && !s.problems.length).map(s => s.name))], [fresh]);
+  const groupSuggestions = useMemo(() => collectDefGroups((fresh ?? lib)?.agents.filter(a => !a.shadowedBy) ?? []), [fresh, lib]);
 
   const save = useSubmit(async () => {
     if (!id.trim()) throw new Error('请填写文件名');
@@ -500,7 +853,7 @@ function DefEditor({ groupId, nodeId, lib, target, onClose, onSaved }: {
       ? { where: target.where, groupId, id: id.trim(), create: target.isNew, content: raw }
       : {
           where: target.where, groupId, id: id.trim(), create: target.isNew,
-          fields: { ...f, models: cleanModels, tier: cleanModels.length ? undefined : (f.tier ?? 'strong') },
+          fields: { ...f, group: normalizeDefGroup(f.group), models: cleanModels, tier: cleanModels.length ? undefined : (f.tier ?? 'strong') },
           instructions,
         };
     onSaved(await api<DefLibrary>('PUT', '/api/defs/file', body));
@@ -508,8 +861,9 @@ function DefEditor({ groupId, nodeId, lib, target, onClose, onSaved }: {
   const showRaw = async () => {
     if (raw !== null) { setRaw(null); return; }
     if (target.isNew) {
+      const gLine = normalizeDefGroup(f.group) ? `group: ${normalizeDefGroup(f.group)}\n` : '';
       const mLine = f.models[0] ? `model: ${f.models[0]}\n` : `tier: ${f.tier ?? 'strong'}\n`;
-      setRaw(`---\nname: ${f.name}\ndescription: ${f.description}\n${mLine}${f.effort ? `effort: ${f.effort}\n` : ''}---\n\n${instructions}\n`);
+      setRaw(`---\nname: ${f.name}\n${gLine}description: ${f.description}\n${mLine}${f.effort ? `effort: ${f.effort}\n` : ''}---\n\n${instructions}\n`);
       return;
     }
     const readFrom = target.editingBuiltin ? { scope: 'builtin' as const } : target.where;
@@ -541,6 +895,19 @@ function DefEditor({ groupId, nodeId, lib, target, onClose, onSaved }: {
           </div>
           {picking && <div className="wide"><AvatarPicker value={f.avatar} name={f.name || id} onChange={v => set({ avatar: v })} /></div>}
           <label className="wide">说明（群主据此分派）<input value={f.description} onChange={e => set({ description: e.target.value })} placeholder="一句话专长" /></label>
+          <div className="wide def-grp-field">
+            <label>分组（用于成员库归类与按组挑选）
+              <input value={f.group ?? ''} maxLength={DEF_GROUP_MAX} onChange={e => set({ group: e.target.value })} placeholder="例如 通用、游戏开发、产品设计（留空为未分组）" />
+            </label>
+            <div className="lib-grp-chips">
+              {groupSuggestions.map(gName => (
+                <button key={gName} type="button" className={`lib-pill sm ${(f.group ?? '').trim() === gName ? 'on' : ''}`}
+                  onClick={() => set({ group: gName })}>{gName}</button>
+              ))}
+              <button type="button" className={`lib-pill sm ${!(f.group ?? '').trim() ? 'on' : ''}`}
+                onClick={() => set({ group: '' })}>{UNGROUPED_DEF_LABEL}</button>
+            </div>
+          </div>
           <label>
             模型（留空则按档位自动匹配）
             <select

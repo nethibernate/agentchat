@@ -1,5 +1,6 @@
 ---
 name: 代码审查
+group: 通用
 description: 只读审查改动，指出缺陷、安全隐患、并发风险与遗漏的测试
 tier: top
 effort: high

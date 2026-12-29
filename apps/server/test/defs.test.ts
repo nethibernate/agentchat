@@ -647,3 +647,156 @@ test('human role descriptions (account default + per-group override) and per-gro
   assert.equal(resetRes.status, 200);
   assert.equal(resetRes.data.user.description, '游戏策划 负责玩法与表');
 });
+
+test('AI member library groups: built-in defaults, CRUD/clear/validation, and save-member with group', async () => {
+  // 1. Built-in roles ship with expected default groups (通用 & 游戏开发).
+  const initial = (await h.owner.req('GET', '/api/defs')).data;
+  const byId = new Map<string, any>(initial.agents.filter((a: any) => a.scope === 'builtin').map((a: any) => [a.id, a]));
+  assert.equal(byId.get('captain')?.group, '通用');
+  assert.equal(byId.get('git')?.group, '通用');
+  assert.equal(byId.get('reviewer')?.group, '通用');
+  assert.equal(byId.get('qa')?.group, '通用');
+  assert.equal(byId.get('planner')?.group, '游戏开发');
+  assert.equal(byId.get('client')?.group, '游戏开发');
+  assert.equal(byId.get('server')?.group, '游戏开发');
+
+  // 2. Create with custom group ("产品设计"), preserve group if omitted on update, clear when set to ''.
+  assert.equal((await put(global, 'ui-designer', {
+    fields: fields({ name: '交互设计师', group: '产品设计', description: '负责原型与交互设计' }),
+    instructions: '输出交互方案。',
+  })).status, 200);
+  const rawCreated = (await h.owner.req('GET', '/api/defs/file?scope=global&id=ui-designer')).data.content as string;
+  assert.match(rawCreated, /^group: 产品设计$/m);
+
+  // Older caller omitting `group` keeps existing group intact.
+  const keepRes = await put(global, 'ui-designer', {
+    fields: fields({ name: '交互设计师', description: '负责原型与交互设计 v2' }),
+    instructions: '输出交互方案 v2。',
+  });
+  assert.equal(keepRes.status, 200);
+  assert.equal(keepRes.data.agents.find((a: any) => a.id === 'ui-designer' && a.scope === 'global')?.group, '产品设计');
+
+  // Explicitly clearing group to '' removes `group:` from YAML frontmatter.
+  const clearRes = await put(global, 'ui-designer', {
+    fields: fields({ name: '交互设计师', group: '', description: '负责原型与交互设计 v2' }),
+    instructions: '输出交互方案 v2。',
+  });
+  assert.equal(clearRes.status, 200);
+  assert.equal(clearRes.data.agents.find((a: any) => a.id === 'ui-designer' && a.scope === 'global')?.group, '');
+  const rawCleared = (await h.owner.req('GET', '/api/defs/file?scope=global&id=ui-designer')).data.content as string;
+  assert.doesNotMatch(rawCleared, /^group:/m);
+
+  // Overlong group (>32 chars) rejected by fieldsSchema; raw .md with >32 chars warns and truncates cleanly.
+  assert.equal((await put(global, 'ui-designer', {
+    fields: fields({ name: '交互设计师', group: '分'.repeat(33) }),
+    instructions: 'x',
+  })).status, 400);
+  const rawOverlong = await put(global, 'overlong-grp', {
+    content: `---\nname: 超长分组\ngroup: ${'组'.repeat(40)}\ndescription: 测试\ntier: strong\n---\n\n正文\n`,
+  });
+  assert.equal(rawOverlong.status, 200);
+  const overlongDef = rawOverlong.data.agents.find((a: any) => a.id === 'overlong-grp' && a.scope === 'global');
+  assert.equal(overlongDef.group.length, 32);
+  assert.ok(overlongDef.warnings.some((w: string) => w.includes('分组名超过 32')));
+
+  // 3. Saving a temporary owner-created member into the library writes the requested `group`.
+  const g = await h.newGroup(['claude-opus-5.5']);
+  await h.owner.req('PATCH', `/api/groups/${g.id}`, { ownerCreate: 'allow' });
+  await h.owner.req('PUT', '/api/model-tags/claude-sonnet-5.5', {
+    cost: 'medium', capability: 'strong', strengths: ['编码'], ownerUse: true,
+  });
+  const { callTool } = await import('../src/agents/fake.ts');
+  h.setScript(async function* (req) {
+    if (req.prompt.includes('拉个数值策划')) {
+      await callTool(req, 'create_member', {
+        name: '数值策划', description: '负责战斗数值模型', instructions: '只给清晰数值公式', model: 'claude-sonnet-5.5',
+      });
+    }
+    yield* reply('好了');
+  });
+  await h.say(g.id, '拉个数值策划');
+  await h.idle(g.id);
+  const temp = (await h.group(g.id)).members.find((m: any) => m.name === '数值策划');
+  assert.ok(temp);
+  const saved = await h.owner.req('POST', `/api/groups/${g.id}/members/${temp.id}/save`, {
+    scope: 'global', fileId: 'num-planner', group: '产品设计',
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  const afterLib = (await h.owner.req('GET', '/api/defs')).data;
+  assert.equal(afterLib.agents.find((a: any) => a.id === 'num-planner' && a.scope === 'global')?.group, '产品设计');
+
+  // 4. Lossless patchGroup: preserves raw effort (omitted or unsupported), comments, unknown keys, and body verbatim.
+  const rawNoEffort = [
+    '---',
+    '# keep this comment',
+    'name: 仅按默认力度',
+    'description: 不写 effort 随模型默认',
+    'tier: strong',
+    'customKey: keep-me',
+    '---',
+    '',
+    '  保留首尾格式的正文',
+    '',
+  ].join('\n');
+  assert.equal((await put(global, 'no-effort-role', { content: rawNoEffort })).status, 200);
+  const patchedNoEffort = await put(global, 'no-effort-role', { patchGroup: '产品设计' });
+  assert.equal(patchedNoEffort.status, 200, JSON.stringify(patchedNoEffort.data));
+  const rawAfterMove = (await h.owner.req('GET', '/api/defs/file?scope=global&id=no-effort-role')).data.content as string;
+  assert.match(rawAfterMove, /^# keep this comment$/m);
+  assert.match(rawAfterMove, /^group: 产品设计$/m);
+  assert.match(rawAfterMove, /^customKey: keep-me$/m);
+  assert.doesNotMatch(rawAfterMove, /^effort:/m, 'patchGroup must not materialize runtime-resolved defaultEffort');
+  assert.ok(rawAfterMove.endsWith('\n---\n\n  保留首尾格式的正文\n'), `body must stay verbatim: ${JSON.stringify(rawAfterMove)}`);
+
+  // Role with explicit effort: high whose configured model is unavailable keeps effort: high intact when moving groups.
+  const rawMissingModel = [
+    '---',
+    'name: 异机角色',
+    'group: 旧组',
+    'description: 依赖未安装模型',
+    'model: missing-runtime-model',
+    'effort: high',
+    '---',
+    '',
+    '原指令。',
+    '',
+  ].join('\n');
+  assert.equal((await put(global, 'missing-model-role', { content: rawMissingModel })).status, 200);
+  assert.equal((await put(global, 'missing-model-role', { patchGroup: '新组' })).status, 200);
+  const rawMissingAfter = (await h.owner.req('GET', '/api/defs/file?scope=global&id=missing-model-role')).data.content as string;
+  assert.match(rawMissingAfter, /^group: 新组$/m);
+  assert.match(rawMissingAfter, /^effort: high$/m);
+  assert.match(rawMissingAfter, /^model: missing-runtime-model$/m);
+
+  // Clearing group via patchGroup: '' deletes only `group:` key while keeping everything else.
+  assert.equal((await put(global, 'missing-model-role', { patchGroup: '' })).status, 200);
+  const rawMissingCleared = (await h.owner.req('GET', '/api/defs/file?scope=global&id=missing-model-role')).data.content as string;
+  assert.doesNotMatch(rawMissingCleared, /^group:/m);
+  assert.match(rawMissingCleared, /^effort: high$/m);
+
+  // First-time built-in group override via patchGroup seeds verbatim from builtin/*.md (keeps effort: medium on qa).
+  const builtinQaMove = await put(global, 'qa', { patchGroup: '游戏开发' });
+  assert.equal(builtinQaMove.status, 200, JSON.stringify(builtinQaMove.data));
+  const rawQaOverride = (await h.owner.req('GET', '/api/defs/file?scope=global&id=qa')).data.content as string;
+  assert.match(rawQaOverride, /^group: 游戏开发$/m);
+  assert.match(rawQaOverride, /^tier: strong$/m);
+  assert.match(rawQaOverride, /^effort: medium$/m);
+  // Clean up qa global override so later assertions aren't affected.
+  assert.equal((await h.owner.req('DELETE', '/api/defs/file?scope=global&id=qa')).status, 200);
+
+  // Error boundaries: create + patchGroup → 400; missing non-builtin or missing project builtin id → 404.
+  assert.equal((await put(global, 'no-effort-role', { create: true, patchGroup: '通用' })).status, 400);
+  assert.equal((await put(global, 'does-not-exist-xyz', { patchGroup: '通用' })).status, 404);
+  assert.equal((await put(project(), 'captain', { patchGroup: '游戏开发' })).status, 404);
+
+  // Non-owner can patchGroup their own personal override of a built-in role, but gets 403 on global.
+  const { code: invCode } = (await h.owner.req('POST', '/api/invites')).data;
+  const member = h.srv.client();
+  await member.req('POST', `/api/invites/${invCode}/redeem`, { name: `grpM${Date.now() % 100000}`, password: 'password123' });
+  assert.equal((await member.req('PUT', '/api/defs/file', { where: { scope: 'global' }, id: 'qa', patchGroup: '产品设计' })).status, 403);
+  const mMove = await member.req('PUT', '/api/defs/file', { where: { scope: 'personal' }, id: 'qa', patchGroup: '产品设计' });
+  assert.equal(mMove.status, 200, JSON.stringify(mMove.data));
+  assert.equal(mMove.data.agents.find((a: any) => a.id === 'qa' && a.scope === 'personal')?.group, '产品设计');
+  const mRawQa = (await member.req('GET', '/api/defs/file?scope=personal&id=qa')).data.content as string;
+  assert.match(mRawQa, /^effort: medium$/m);
+});

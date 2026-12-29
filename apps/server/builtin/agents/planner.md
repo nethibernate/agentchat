@@ -1,5 +1,6 @@
 ---
 name: 策划
+group: 游戏开发
 description: 整理需求方案、配置表结构、验收标准与文档，对齐前后端口径
 tier: top
 effort: high

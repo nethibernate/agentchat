@@ -6,7 +6,7 @@ import { strFromU8, strToU8, zipSync, type Zippable } from 'fflate';
 import { z } from 'zod';
 import type { AgentDefInfo, DefLibrary, User } from '@agentchat/shared';
 import { HttpError, type Store } from './store.ts';
-import { catalogLookup, composeDef, DefinitionLibrary, fromClaudeSubagent, ID_RULE, interpret, packSkill, parseFrontmatter, safeSkillRelPath, type LibraryOpts, type ModelLookup, type Where } from './agents/library.ts';
+import { catalogLookup, composeDef, DefinitionLibrary, fromClaudeSubagent, ID_RULE, interpret, packSkill, parseFrontmatter, patchDefGroup, safeSkillRelPath, type LibraryOpts, type ModelLookup, type Where } from './agents/library.ts';
 import { samePath } from './git/worktree.ts';
 import type { NodeConn, NodeRegistry } from './node/remote-host.ts';
 import { unzipBounded, ZipError } from './zip.ts';
@@ -23,6 +23,7 @@ const readWhere = whereSchema.extend({ scope: anyScope });
 const tierSchema = z.enum(['top', 'strong', 'standard', 'light']);
 const fieldsSchema = z.object({
   name: z.string().trim().min(1).max(32),
+  group: z.string().trim().max(32, '分组名最多 32 个字符').optional(),
   description: z.string().trim().max(500),
   models: z.array(z.string().trim().min(1)).max(5),
   tier: tierSchema.optional(),
@@ -168,26 +169,39 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
     return { content: guard(() => library.read(w, dirs, q.id)) };
   });
 
-  // Save a definition: raw `content`, or the editor's `fields` + `instructions`
-  // (merged into the existing file so unknown frontmatter keys survive).
+  // Save a definition: raw `content`, lossless `patchGroup` (updates only `group`
+  // without touching effort/model/comments/body), or the editor's `fields` +
+  // `instructions` (merged into the existing file so unknown frontmatter keys survive).
   app.put('/api/defs/file', async req => {
     const user = requireUser(req);
     const b = z.object({
       where: whereSchema, id: z.string().regex(ID_RULE, '文件名只能用字母、数字、中文、- _ .'), create: z.boolean().optional(),
       groupId: z.string().optional(),
-      content: z.string().max(200_000).optional(), fields: fieldsSchema.optional(), instructions: z.string().max(200_000).optional(),
+      content: z.string().max(200_000).optional(),
+      patchGroup: z.string().trim().max(32, '分组名最多 32 个字符').optional(),
+      fields: fieldsSchema.optional(),
+      instructions: z.string().max(200_000).optional(),
     }).parse(req.body);
+    if (b.create && b.patchGroup !== undefined) throw new HttpError(400, '新建文件不能仅修改分组');
     const [w, dirs] = where(b.where, user, true, b);
+    const builtinSeed = () => (w.scope !== 'project' && library.exists({ scope: 'builtin' }, [], b.id) ? library.read({ scope: 'builtin' }, [], b.id) : null);
     if (w.scope === 'personal') {
       const target = personalTarget(user, b.where.nodeId);
       const conn = requireOnlinePersonal(target);
       if (conn) {
         let existing: string | null = null;
         if (!b.create && b.content === undefined) {
-          existing = await nodes.readNodeDef(conn, b.id).catch(() => null);
+          const fromNode = await nodes.readNodeDef(conn, b.id).catch(err => {
+            if (String((err as Error)?.message ?? '').includes('不存在')) return null;
+            throw err;
+          });
+          existing = fromNode ?? builtinSeed();
         }
         let content = b.content;
-        if (content === undefined) {
+        if (b.patchGroup !== undefined) {
+          if (!existing) throw new HttpError(404, '定义文件不存在');
+          content = guard(() => patchDefGroup(existing!, b.patchGroup!));
+        } else if (content === undefined) {
           if (!b.fields) throw new HttpError(400, '缺少内容');
           content = composeDef(existing, b.fields, b.instructions ?? '');
         }
@@ -200,9 +214,14 @@ export function registerDefRoutes(app: FastifyInstance, { store, library, models
     const exists = library.exists(w, dirs, b.id);
     if (b.create && exists) throw new HttpError(409, `这个位置已经有 ${b.id}.md`);
     let content = b.content;
-    if (content === undefined) {
+    if (b.patchGroup !== undefined) {
+      const base = exists ? library.read(w, dirs, b.id) : builtinSeed();
+      if (!base) throw new HttpError(404, '定义文件不存在');
+      content = guard(() => patchDefGroup(base, b.patchGroup!));
+    } else if (content === undefined) {
       if (!b.fields) throw new HttpError(400, '缺少内容');
-      content = composeDef(exists ? library.read(w, dirs, b.id) : null, b.fields, b.instructions ?? '');
+      const base = exists ? library.read(w, dirs, b.id) : (!b.create ? builtinSeed() : null);
+      content = composeDef(base, b.fields, b.instructions ?? '');
     }
     const parsed = parseFrontmatter(content);
     if (parsed.problems.some(p => p.includes('YAML'))) throw new HttpError(400, parsed.problems.join('；'));

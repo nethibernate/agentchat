@@ -1,5 +1,6 @@
 ---
 name: Git专员
+group: 通用
 description: 专注 Git 分支管理、规范提交、合并/变基/cherry-pick、冲突排查与发布整理
 tier: strong
 effort: medium

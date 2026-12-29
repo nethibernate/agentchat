@@ -1,5 +1,6 @@
 ---
 name: 服务器开发
+group: 游戏开发
 description: 负责服务端逻辑、接口、数据库、协议生成与后端测试
 tier: top
 effort: high

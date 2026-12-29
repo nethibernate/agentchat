@@ -301,12 +301,60 @@ export interface MemberDef {
   addedBy?: string;           // user who brought this def-based member into the group
 }
 
+export const UNGROUPED_DEF_LABEL = '未分组';
+export const DEF_GROUP_PRESETS = ['通用', '游戏开发', '产品设计'] as const;
+export const DEF_GROUP_MAX = 32;
+
+export const normalizeDefGroup = (raw: string | null | undefined): string =>
+  (raw ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, DEF_GROUP_MAX);
+
+const defGroupRank = (g: string): number => {
+  if (!g) return Number.MAX_SAFE_INTEGER;
+  const i = (DEF_GROUP_PRESETS as readonly string[]).indexOf(g);
+  return i >= 0 ? i : DEF_GROUP_PRESETS.length;
+};
+
+// Group definitions by their `group` label: preset groups first (通用 → 游戏开发 → 产品设计),
+// then custom groups alphabetically (zh-Hans), then ungrouped (`''` → "未分组") last.
+export function groupDefs<T extends { group?: string }>(defs: readonly T[]): { group: string; label: string; items: T[] }[] {
+  const buckets = new Map<string, T[]>();
+  for (const d of defs) {
+    const k = normalizeDefGroup(d.group);
+    const list = buckets.get(k);
+    if (list) list.push(d);
+    else buckets.set(k, [d]);
+  }
+  return [...buckets.entries()]
+    .sort(([a], [b]) => {
+      const ra = defGroupRank(a), rb = defGroupRank(b);
+      if (ra !== rb) return ra - rb;
+      return a.localeCompare(b, 'zh-Hans-CN');
+    })
+    .map(([group, items]) => ({ group, label: group || UNGROUPED_DEF_LABEL, items }));
+}
+
+// Ordered unique non-empty group names for quick-pick chips (existing groups + optional presets).
+export function collectDefGroups(defs: readonly { group?: string }[], includePresets = true): string[] {
+  const set = new Set<string>();
+  if (includePresets) for (const p of DEF_GROUP_PRESETS) set.add(p);
+  for (const d of defs) {
+    const g = normalizeDefGroup(d.group);
+    if (g) set.add(g);
+  }
+  return [...set].sort((a, b) => {
+    const ra = defGroupRank(a), rb = defGroupRank(b);
+    if (ra !== rb) return ra - rb;
+    return a.localeCompare(b, 'zh-Hans-CN');
+  });
+}
+
 export interface AgentDefInfo {
   id: string;                 // file name without .md
   scope: DefScope;
   dir: string | null;         // project scope: the workspace dir the file is in
   file: string;
   name: string;
+  group: string;              // library category (e.g. 通用 / 游戏开发 / 产品设计; '' = 未分组)
   description: string;
   models: string[];           // as written (empty = auto-pick by tier from available models)
   tier?: Capability;          // preferred capability tier when models is empty or as fallback
@@ -351,6 +399,7 @@ export interface DefLibrary {
 // The fields the editor sets; the file keeps any other frontmatter it had.
 export interface AgentDefFields {
   name: string;
+  group?: string;
   description: string;
   models: string[];
   tier?: Capability;

@@ -1056,6 +1056,8 @@ button.ws-switch:hover { background: var(--ac-hover); }
 .seg-desc > small { grid-area: 1 / 1; visibility: hidden; font-size: 12px; line-height: 1.6; }
 .seg-desc > small.on { visibility: visible; }
 .seg button.on { background: var(--ac-selected); color: var(--ac-ink); font-weight: 500; }
+.seg.sm { margin-bottom: 0; padding: 2px; }
+.seg.sm button { padding: 3px 10px; font-size: 12px; white-space: nowrap; }
 .perm-opt { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--ac-line); border-radius: var(--ac-radius); margin-bottom: 8px; cursor: pointer; transition: border-color .15s, background-color .15s; }
 .perm-opt:not(.disabled):hover { border-color: var(--ac-line-strong); }
 .perm-opt input[type=radio] { margin-top: 4px; flex: none; }
@@ -1129,15 +1131,37 @@ button.ws-switch:hover { background: var(--ac-hover); }
 .form input { background: var(--ac-sunk); color: var(--ac-ink); border: 1px solid var(--ac-line); border-radius: var(--ac-radius); padding: 8px 10px; outline: none; transition: border-color .15s, box-shadow .15s; }
 .form input:focus { border-color: var(--ac-accent); box-shadow: 0 0 0 2px var(--ac-accent-soft); }
 .form .btn { align-self: flex-start; }
-.lib-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.lib-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
 .lib-bar a.btn { text-decoration: none; color: inherit; }
+.lib-view-seg { margin-left: auto; }
+.lib-filter-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.lib-grp-pills, .lib-grp-chips, .wb-grp-pills { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+.field .lib-grp-chips { margin-top: 6px; }
+.lib-grp-pills { flex: 1 1 260px; }
+.lib-pill { border: 1px solid var(--ac-line); border-radius: 999px; background: var(--ac-sunk); color: var(--ac-ink-2); font: inherit; font-size: 12px; padding: 3px 10px; cursor: pointer; transition: border-color .15s, background-color .15s, color .15s; white-space: nowrap; }
+.lib-pill.sm { font-size: 11.5px; padding: 2px 8px; }
+.lib-pill:hover { border-color: var(--ac-accent); color: var(--ac-ink); }
+.lib-pill.on { background: var(--ac-accent-soft); border-color: var(--ac-accent); color: var(--ac-accent-ink); font-weight: 500; }
+.lib-search-box { display: flex; align-items: center; gap: 6px; flex: 0 1 220px; min-width: 160px; margin-left: auto; }
+.lib-search-box input, .lib-inline-edit input, .lib-grp-in { background: var(--ac-sunk); border: 1px solid var(--ac-line); border-radius: var(--ac-radius); padding: 4px 8px; color: var(--ac-ink); font: inherit; font-size: 12.5px; outline: none; transition: border-color .15s, box-shadow .15s; min-width: 0; }
+.lib-search-box input { width: 100%; }
+.lib-search-box input:focus, .lib-inline-edit input:focus, .lib-grp-in:focus { border-color: var(--ac-accent); box-shadow: 0 0 0 2px var(--ac-accent-soft); }
+.lib-grp-row { align-items: center !important; }
+.lib-grp-in { flex: 0 1 220px; width: 220px; }
+.lib-inline-edit { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.lib-sec-head { align-items: center !important; }
+.lib-sec-head .lib-inline-edit { margin-top: 0; }
+.lib-sec-head .grow { flex: 1; }
+.lib-sec-head .link-btn { font-size: 12px; font-weight: 400; margin-left: 4px; }
+.def-grp-field { display: flex; flex-direction: column; gap: 6px; }
+.def-info .tag.grp { background: var(--ac-accent-soft); color: var(--ac-accent-ink); border-color: transparent; }
 .lib-panel { border: 1px solid var(--ac-line); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; background: var(--ac-sunk); display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
 .lib-panel .row, .lib-sec .row, .join-pop .row, .team-sec .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; height: auto; padding: 0; white-space: normal; cursor: default; }
 .lib-panel .row:hover, .lib-sec .row:hover, .join-pop .row:hover, .team-sec .row:hover { background: none; }
 .lib-panel .row select { flex: 1; min-width: 180px; }
 .lib-panel select { background: var(--ac-sunk); border: 1px solid var(--ac-line); border-radius: 6px; padding: 4px 8px; color: inherit; font: inherit; max-width: 100%; outline: none; transition: border-color .15s, box-shadow .15s; }
 .lib-panel select:focus, .lib-sec select:focus, .owner-pol select.pol:focus, .team-sec select:focus { border-color: var(--ac-accent); box-shadow: 0 0 0 2px var(--ac-accent-soft); outline: none; }
-.def-act select { background: var(--ac-sunk); border: 1px solid var(--ac-line); border-radius: var(--ac-radius); height: 26px; padding: 0 8px; font-size: 12px; color: inherit; max-width: 100%; }
+.def-act select { background: var(--ac-sunk); border: 1px solid var(--ac-line); border-radius: var(--ac-radius); height: 26px; padding: 0 8px; font-size: 12px; color: inherit; max-width: 136px; text-overflow: ellipsis; }
 .tpl-list { display: flex; gap: 6px; flex-wrap: wrap; }
 .tpl-list .btn { display: inline-flex; align-items: center; gap: 5px; }
 .lib-panel .paste, .raw { width: 100%; background: var(--ac-sunk); border: 1px solid var(--ac-line); border-radius: var(--ac-radius); padding: 8px 10px; font-family: var(--ac-font-mono); font-size: 12px; color: inherit; resize: vertical; outline: none; transition: border-color .15s, box-shadow .15s; }
@@ -1480,6 +1504,8 @@ mark.hl { background: var(--ac-gold-soft); color: var(--ac-ink); border-radius: 
 .wb-empty-pad { padding: 20px 8px; text-align: center; }
 .wb-pick-list { display: flex; flex-direction: column; gap: 7px; }
 .wb-sec-h { font-size: 11.5px; font-weight: 600; color: var(--ac-ink-3); margin: 8px 2px 2px; }
+.wb-sec-h-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wb-sec-h-row .link-btn { font-size: 11.5px; font-weight: 500; margin: 0; }
 .wb-sec-h:first-child { margin-top: 0; }
 .wb-pick-item { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border: 1px solid var(--ac-line); border-radius: var(--ac-radius); background: var(--ac-sunk); transition: border-color .15s, background-color .15s; }
 .wb-pick-item:hover:not(.off) { border-color: var(--ac-accent); }

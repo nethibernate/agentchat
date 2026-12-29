@@ -1,5 +1,6 @@
 ---
 name: 客户端开发
+group: 游戏开发
 description: 负责客户端界面、交互、协议对接、配置读取与客户端测试
 tier: strong
 effort: high

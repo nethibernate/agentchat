@@ -1076,7 +1076,7 @@ export class AgentRunner {
           owner: isOwner ? {
             invite: canOwnerRecruit ? group.ownerInvite : 'deny',
             create: canOwnerRecruit ? group.ownerCreate : 'deny',
-            invitable: !canOwnerRecruit || group.ownerInvite === 'deny' ? [] : this.invitable(groupId, projectDirs, ownerNodeId, ownerUserId).map(a => `- ${a.name}（${a.id}，${DEF_SCOPE_LABEL[a.scope]}）：${a.description || '（没有说明）'}（${a.model}${a.effort ? ' · ' + a.effort : ''}${a.access === 'read' ? '，只读' : ''}）`),
+            invitable: !canOwnerRecruit || group.ownerInvite === 'deny' ? [] : this.invitable(groupId, projectDirs, ownerNodeId, ownerUserId).map(a => `- ${a.name}（${a.id}，${DEF_SCOPE_LABEL[a.scope]}${a.group ? `，${a.group}` : ''}）：${a.description || '（没有说明）'}（${a.model}${a.effort ? ' · ' + a.effort : ''}${a.access === 'read' ? '，只读' : ''}）`),
             models: !canOwnerRecruit || group.ownerCreate === 'deny' ? [] : this.ownerModels(ownerNodeId).map(describeModel),
           } : undefined,
           listening: isOwner ? listening : undefined,

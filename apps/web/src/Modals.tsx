@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentDefInfo, AgentModel, Catalog, DefLibrary, DirAccess, DirMode, FolderColor, Group, GroupFolder, Member, MemberDirPlan, NodeInfo, RecentDir, Runtime } from '@agentchat/shared';
-import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, FOLDER_COLORS, isReservedName, NAME_RULE, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
+import { canManageGroup, CAPTAIN_DEF, DEF_SCOPE_LABEL, DOC_LIMITS, FOLDER_COLORS, groupDefs, isReservedName, NAME_RULE, PERMISSION_TIERS, pickModelForDef, type PermissionTier } from '@agentchat/shared';
 import { assignFolderColors, computeFolderCodes, FOLDER_COLOR_LABELS, FOLDER_EMOJIS } from './folder-ui.ts';
 import { api } from './api.ts';
 import { actions, ALL_FOLDERS, useStore } from './store.ts';
@@ -388,6 +388,7 @@ function MemberWorkbench({
   const [recentByNode, setRecentByNode] = useState<Record<string, RecentDir[]>>({});
 
   const [leftTab, setLeftTab] = useState<'roles' | 'models' | 'users'>('roles');
+  const [roleGroup, setRoleGroup] = useState<string>('__all__');
   const [narrowTab, setNarrowTab] = useState<'pick' | 'cart'>('pick');
   const [search, setSearch] = useState('');
   const [items, setItems] = useState<PendingAgentDraft[]>([]);
@@ -618,8 +619,18 @@ function MemberWorkbench({
 
   const activeCatalog = catalogFor(targetNodeId);
   const sections = modelSections(activeCatalog);
+  const allRoleGroups = groupDefs(currentDefs ?? []);
+  useEffect(() => {
+    if (roleGroup !== '__all__' && currentDefs !== null && !allRoleGroups.some(g => g.group === roleGroup)) {
+      setRoleGroup('__all__');
+    }
+  }, [roleGroup, currentDefs, allRoleGroups]);
   const q = search.trim().toLowerCase();
-  const filteredDefs = (currentDefs ?? []).filter(d => !q || d.name.toLowerCase().includes(q) || d.description.toLowerCase().includes(q) || (d.model ?? '').toLowerCase().includes(q) || d.models.some(m => m.toLowerCase().includes(q)));
+  const filteredDefs = (currentDefs ?? []).filter(d => (
+    (roleGroup === '__all__' || d.group === roleGroup)
+    && (!q || d.name.toLowerCase().includes(q) || d.id.toLowerCase().includes(q) || d.group.toLowerCase().includes(q) || d.description.toLowerCase().includes(q) || (d.model ?? '').toLowerCase().includes(q) || d.models.some(m => m.toLowerCase().includes(q)))
+  ));
+  const groupedFilteredDefs = groupDefs(filteredDefs);
   const filteredSections = sections
     .map(s => ({ ...s, models: s.models.filter(m => !q || m.id.toLowerCase().includes(q) || m.client.toLowerCase().includes(q) || (m.provider ?? '').toLowerCase().includes(q) || (m.note ?? '').toLowerCase().includes(q)) }))
     .filter(s => !q || s.models.length > 0);
@@ -631,44 +642,79 @@ function MemberWorkbench({
     || items.some(x => (x.nodeId ?? null) !== (targetNodeId ?? null));
   const activeAvailModels = availModelsFor(targetNodeId);
 
+  const buildRoleDraft = (d: AgentDefInfo, uid: string, taken: Set<string>, node: NodeInfo | undefined): PendingAgentDraft => {
+    const modelWarn = roleModelIssue(d, availModelIdsFor(targetNodeId));
+    const preDirs: DirDraft[] = (!targetNodeId && d.scope === 'project' && d.dir)
+      ? [{ path: d.dir, access: (d.access === 'read' ? 'read' : 'write') as DirAccess, mode: 'direct' as DirMode, branch: '', sparse: '' }]
+      : [];
+    const name = suggestMemberName(d.name, effCreatorName, taken);
+    taken.add(name);
+    return {
+      uid,
+      kind: 'role',
+      sourceId: d.id,
+      nodeId: targetNodeId,
+      name,
+      baseName: d.name,
+      baseDescription: cleanOneLineDesc(d.description),
+      description: cleanOneLineDesc(d.description),
+      avatar: d.avatar,
+      access: d.access,
+      defModel: modelWarn ? '' : (d.model ?? ''),
+      defModelWanted: d.models.join(' / ') || (d.model ?? ''),
+      defModelProblem: modelWarn ?? '',
+      defEffort: d.effort ?? '',
+      modelId: '',
+      effort: '',
+      dirs: preDirs,
+      guard: defaultGuardrailForNode(node),
+      guardDirty: false,
+      showGuard: false,
+      showManualDir: false,
+      manualPath: '',
+    };
+  };
+
   const addRole = (d: AgentDefInfo) => {
     if (!canAddAi || !canAddRoleDef(d)) return;
     cartTouched.current = true;
     const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
     const uid = `ag-${uidSeq.current++}`;
-    const modelWarn = roleModelIssue(d, availModelIdsFor(targetNodeId));
-    const preDirs: DirDraft[] = (!targetNodeId && d.scope === 'project' && d.dir)
-      ? [{ path: d.dir, access: (d.access === 'read' ? 'read' : 'write') as DirAccess, mode: 'direct' as DirMode, branch: '', sparse: '' }]
-      : [];
     setItems(prev => {
       const taken = new Set([...existingMemberNames, ...(mode === 'create' ? [effCreatorName] : []), ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
-      const draft: PendingAgentDraft = {
-        uid,
-        kind: 'role',
-        sourceId: d.id,
-        nodeId: targetNodeId,
-        name: suggestMemberName(d.name, effCreatorName, taken),
-        baseName: d.name,
-        baseDescription: cleanOneLineDesc(d.description),
-        description: cleanOneLineDesc(d.description),
-        avatar: d.avatar,
-        access: d.access,
-        defModel: modelWarn ? '' : (d.model ?? ''),
-        defModelWanted: d.models.join(' / ') || (d.model ?? ''),
-        defModelProblem: modelWarn ?? '',
-        defEffort: d.effort ?? '',
-        modelId: '',
-        effort: '',
-        dirs: preDirs,
-        guard: defaultGuardrailForNode(node),
-        guardDirty: false,
-        showGuard: false,
-        showManualDir: false,
-        manualPath: '',
-      };
-      return [...prev, draft];
+      return [...prev, buildRoleDraft(d, uid, taken, node)];
     });
     setActiveUid(uid);
+    setLocalError('');
+  };
+
+  const inGroupRoleIds = new Set(mode === 'add' ? members.filter(m => m.kind === 'agent' && m.def?.id).map(m => m.def!.id) : []);
+  const skipCaptainInBatch = mode === 'add' || !!ownerUid;
+  const isBatchRoleEligible = (d: AgentDefInfo) =>
+    canAddRoleDef(d) && !(d.id === CAPTAIN_DEF && skipCaptainInBatch);
+  const isBatchRolePending = (d: AgentDefInfo, cart: readonly PendingAgentDraft[]) =>
+    isBatchRoleEligible(d) && !inGroupRoleIds.has(d.id) && !cart.some(x => x.kind === 'role' && x.sourceId === d.id);
+
+  const addRoleGroup = (defs: AgentDefInfo[]) => {
+    if (!canAddAi) return;
+    const toAdd = defs.filter(d => isBatchRolePending(d, items));
+    if (!toAdd.length) return;
+    cartTouched.current = true;
+    const node = targetNodeId ? nodes.find(n => n.id === targetNodeId) : undefined;
+    const planned = toAdd.map(d => ({ d, uid: `ag-${uidSeq.current++}` }));
+    const firstUid = planned[0]!.uid;
+    const captainPlan = mode === 'create' && !ownerUid ? planned.find(p => p.d.id === CAPTAIN_DEF) : undefined;
+    setItems(prev => {
+      const taken = new Set([...existingMemberNames, ...(mode === 'create' ? [effCreatorName] : []), ...selectedHumanNames, ...prev.map(x => x.name.trim()).filter(Boolean)]);
+      const added: PendingAgentDraft[] = [];
+      for (const { d, uid } of planned) {
+        if (prev.some(x => x.kind === 'role' && x.sourceId === d.id)) continue;
+        added.push(buildRoleDraft(d, uid, taken, node));
+      }
+      return added.length ? [...prev, ...added] : prev;
+    });
+    if (captainPlan) setOwnerUid(captainPlan.uid);
+    setActiveUid(firstUid);
     setLocalError('');
   };
 
@@ -924,7 +970,7 @@ function MemberWorkbench({
     if (e.key !== 'Enter' || isIme(e) || !canAddAi) return;
     e.preventDefault();
     if (leftTab === 'roles') {
-      const hit = filteredDefs.find(canAddRoleDef);
+      const hit = groupedFilteredDefs.flatMap(s => s.items).find(canAddRoleDef);
       if (hit) addRole(hit);
     } else if (leftTab === 'models') {
       const hit = filteredSections.find(s => s.available && s.models.length > 0)?.models[0];
@@ -989,13 +1035,27 @@ function MemberWorkbench({
             {leftTab !== 'users' && canAddAi && (
               <div className="wb-search-row">
                 <div className="wb-search-box">
-                  <input value={search} placeholder={`搜索${leftTab === 'roles' ? '角色' : '模型'}…（回车快速加入首位）`}
+                  <input value={search} placeholder={`搜索${leftTab === 'roles' ? '角色或分组' : '模型'}…（回车快速加入首位）`}
                     onChange={e => setSearch(e.target.value)} onKeyDown={onSearchKeyDown} />
                   {search && <button type="button" className="icon-btn wb-search-clr" aria-label="清空" onClick={() => setSearch('')}><Icon name="x" /></button>}
                 </div>
                 {leftTab === 'roles' && onLibrary && (
                   <button type="button" className="link-btn" onClick={onLibrary}>管理角色库…</button>
                 )}
+              </div>
+            )}
+            {leftTab === 'roles' && canAddAi && allRoleGroups.length > 1 && (
+              <div className="wb-grp-pills">
+                <button type="button" className={`lib-pill sm ${roleGroup === '__all__' ? 'on' : ''}`} onClick={() => setRoleGroup('__all__')}>
+                  全部 ({currentDefs?.length ?? 0})
+                </button>
+                {allRoleGroups.map(sec => (
+                  <button key={sec.group || '__ungrouped__'} type="button"
+                    className={`lib-pill sm ${roleGroup === sec.group ? 'on' : ''}`}
+                    onClick={() => setRoleGroup(sec.group)}>
+                    {sec.label} ({sec.items.length})
+                  </button>
+                ))}
               </div>
             )}
           </div>
@@ -1011,37 +1071,59 @@ function MemberWorkbench({
             {leftTab === 'roles' && canAddAi && (
               currentDefs === null ? <div className="muted small wb-empty-pad">读取角色库…</div> : (
                 <div className="wb-pick-list">
-                  {filteredDefs.map(d => {
-                    const fileErrs = roleFileProblems(d);
-                    const canAdd = fileErrs.length === 0;
-                    const modelWarn = canAdd ? roleModelIssue(d, activeAvailIds) : null;
-                    const cnt = roleCountOf(d.id);
-                    const taken = existingMemberNames.has(d.name);
+                  {groupedFilteredDefs.map(sec => {
+                    const batchPool = sec.items.filter(isBatchRoleEligible);
+                    const remaining = batchPool.filter(d => isBatchRolePending(d, items));
                     return (
-                      <div key={d.id} className={`wb-pick-item ${cnt ? 'picked' : ''} ${canAdd ? '' : 'off'}`}
-                        title={!canAdd ? fileErrs.join('；') : [d.description, modelWarn ? `⚠ ${modelWarn}（可先加入，在右侧改选模型）` : '', taken ? '群里已有同名成员，加入后自动建议新名字' : ''].filter(Boolean).join('\n')}>
-                        <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
-                        <div className="wb-pick-info">
-                          <div className="wb-pick-title">
-                            <b>{d.name}</b>
-                            {mode === 'create' && d.id === CAPTAIN_DEF && d.scope === 'builtin' && <span className="tag owner">推荐群主</span>}
-                            {d.access === 'read' && <span className="tag">只读</span>}
-                            {modelWarn && <span className="tag warn">需选模型</span>}
-                            {taken && <span className="tag warn">已有同名</span>}
-                            <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
+                      <Fragment key={sec.group || '__ungrouped__'}>
+                        {(allRoleGroups.length > 1 || sec.group) && (
+                          <div className="wb-sec-h wb-sec-h-row">
+                            <span>{sec.label} ({sec.items.length})</span>
+                            {batchPool.length > 1 && (
+                              remaining.length > 0 ? (
+                                <button type="button" className="link-btn" onClick={() => addRoleGroup(sec.items)}>
+                                  {remaining.length === batchPool.length && batchPool.length === sec.items.length ? '＋ 整组加入' : `＋ 加入其余 (${remaining.length})`}
+                                </button>
+                              ) : (
+                                <span className="muted">已全部加入</span>
+                              )
+                            )}
                           </div>
-                          <small>
-                            {!canAdd
-                              ? `文件有误：${fileErrs[0]}`
-                              : modelWarn
-                                ? `默认模型不可用（加入后改选）${d.description ? ` · ${d.description}` : ''}`
-                                : `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.description ? ' · ' + d.description : ''}`}
-                          </small>
-                        </div>
-                        <button type="button" className={`btn sm ${cnt ? 'wb-added-btn' : 'ghost'}`} disabled={!canAdd} onClick={() => addRole(d)}>
-                          {cnt ? `＋再加 (${cnt})` : '＋加入'}
-                        </button>
-                      </div>
+                        )}
+                        {sec.items.map(d => {
+                          const fileErrs = roleFileProblems(d);
+                          const canAdd = fileErrs.length === 0;
+                          const modelWarn = canAdd ? roleModelIssue(d, activeAvailIds) : null;
+                          const cnt = roleCountOf(d.id);
+                          const taken = existingMemberNames.has(d.name);
+                          return (
+                            <div key={d.id} className={`wb-pick-item ${cnt ? 'picked' : ''} ${canAdd ? '' : 'off'}`}
+                              title={!canAdd ? fileErrs.join('；') : [d.description, modelWarn ? `⚠ ${modelWarn}（可先加入，在右侧改选模型）` : '', taken ? '群里已有同名成员，加入后自动建议新名字' : ''].filter(Boolean).join('\n')}>
+                              <Avatar m={{ name: d.name, def: { avatar: d.avatar } }} size="sm" />
+                              <div className="wb-pick-info">
+                                <div className="wb-pick-title">
+                                  <b>{d.name}</b>
+                                  {mode === 'create' && d.id === CAPTAIN_DEF && d.scope === 'builtin' && <span className="tag owner">推荐群主</span>}
+                                  {d.access === 'read' && <span className="tag">只读</span>}
+                                  {modelWarn && <span className="tag warn">需选模型</span>}
+                                  {taken && <span className="tag warn">已有同名</span>}
+                                  <span className="tag">{DEF_SCOPE_LABEL[d.scope]}</span>
+                                </div>
+                                <small>
+                                  {!canAdd
+                                    ? `文件有误：${fileErrs[0]}`
+                                    : modelWarn
+                                      ? `默认模型不可用（加入后改选）${d.description ? ` · ${d.description}` : ''}`
+                                      : `${d.model}${d.effort ? ' · ' + d.effort : ''}${d.description ? ' · ' + d.description : ''}`}
+                                </small>
+                              </div>
+                              <button type="button" className={`btn sm ${cnt ? 'wb-added-btn' : 'ghost'}`} disabled={!canAdd} onClick={() => addRole(d)}>
+                                {cnt ? `＋再加 (${cnt})` : '＋加入'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </Fragment>
                     );
                   })}
                   {!filteredDefs.length && <div className="muted small wb-empty-pad">{search ? `没有匹配「${search}」的角色。` : '没有可用角色。'}</div>}

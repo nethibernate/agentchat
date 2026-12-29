@@ -1,5 +1,6 @@
 ---
 name: 测试
+group: 通用
 description: 编写和运行自动化测试，复现、定位缺陷并验证验收标准
 tier: strong
 effort: medium

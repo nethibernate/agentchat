@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bodyMentionsMember, canManageGroup, isReservedName, looksLikeQuestion, memberDescription, mentionsAll, NAME_RULE, parseExplicitMentionNames, soleAwaitingAgent, type Approval, type Group, type Member, type Message, type ToolCall } from '@agentchat/shared';
+import { bodyMentionsMember, canManageGroup, collectDefGroups, groupDefs, isReservedName, looksLikeQuestion, memberDescription, mentionsAll, NAME_RULE, normalizeDefGroup, parseExplicitMentionNames, soleAwaitingAgent, UNGROUPED_DEF_LABEL, type Approval, type Group, type Member, type Message, type ToolCall } from '@agentchat/shared';
 
 // Minimal browser globals so web modules can be imported cleanly under Node.
 const g = globalThis as Record<string, unknown>;
@@ -609,4 +609,39 @@ test('bodyMentionsMember, parseExplicitMentionNames, looksLikeQuestion, and sole
 
   // Multi-human group → always null.
   assert.equal(soleAwaitingAgent({ members: [...members, bob], messages: basic, humanMemberId: 'h1' }), null);
+});
+
+test('agent definition groups: normalizeDefGroup, groupDefs ordering, and collectDefGroups', () => {
+  assert.equal(normalizeDefGroup('  游戏开发\t\n '), '游戏开发');
+  assert.equal(normalizeDefGroup('a'.repeat(50)).length, 32);
+  assert.equal(normalizeDefGroup(null), '');
+
+  const grouped = groupDefs([
+    { id: 'x', group: '' },
+    { id: 'ops', group: '运维' },
+    { id: 'pd', group: '产品设计' },
+    { id: 'srv', group: '游戏开发' },
+    { id: 'cap', group: '通用' },
+    { id: 'cli', group: '游戏开发' },
+    { id: 'data', group: '数据分析' },
+  ]);
+  assert.deepEqual(
+    grouped.map(g => [g.group, g.label, g.items.map(i => i.id)]),
+    [
+      ['通用', '通用', ['cap']],
+      ['游戏开发', '游戏开发', ['srv', 'cli']],
+      ['产品设计', '产品设计', ['pd']],
+      ['数据分析', '数据分析', ['data']],
+      ['运维', '运维', ['ops']],
+      ['', UNGROUPED_DEF_LABEL, ['x']],
+    ],
+  );
+  assert.deepEqual(
+    collectDefGroups([{ group: '运维' }, { group: '' }, { group: '游戏开发' }]),
+    ['通用', '游戏开发', '产品设计', '运维'],
+  );
+  assert.deepEqual(
+    collectDefGroups([{ group: '运维' }, { group: '游戏开发' }], false),
+    ['游戏开发', '运维'],
+  );
 });

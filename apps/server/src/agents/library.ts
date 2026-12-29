@@ -7,7 +7,7 @@ import { samePath } from '../git/worktree.ts';
 import { fileURLToPath } from 'node:url';
 import { Document, isMap, parseDocument } from 'yaml';
 import {
-  DEF_SCOPE_LABEL, isReservedName, NAME_RULE, normalizeAvatar, pickModelForDef, type Access, type AgentDefFields, type AgentDefInfo, type AgentModel, type Capability, type Catalog, type DefLibrary,
+  DEF_GROUP_MAX, DEF_SCOPE_LABEL, isReservedName, NAME_RULE, normalizeAvatar, normalizeDefGroup, pickModelForDef, type Access, type AgentDefFields, type AgentDefInfo, type AgentModel, type Capability, type Catalog, type DefLibrary,
   type DefLocation, type DefScope, type SkillInfo,
 } from '@agentchat/shared';
 
@@ -284,6 +284,9 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
   const name = str(meta.name) || id;
   if (!NAME_RULE.test(name)) fileProblems.push('名字需要 1–32 个字符，不能有空格或 @');
   else if (isReservedName(name)) fileProblems.push('「all」「所有人」是保留名');
+  const rawGroup = str(meta.group).replace(/[\r\n\t]+/g, ' ').trim();
+  const group = normalizeDefGroup(rawGroup);
+  if (rawGroup.length > DEF_GROUP_MAX) warnings.push(`分组名超过 ${DEF_GROUP_MAX} 个字符，已截断`);
   const description = str(meta.description);
   if (!description) warnings.push('没有 description，群主不知道它擅长什么');
 
@@ -331,7 +334,7 @@ export function interpret(id: string, file: string, scope: DefScope, dir: string
   if (!body) warnings.push('没有写指令（正文为空）');
 
   return {
-    id, scope, dir, file, name, description, models: wanted, ...(tier ? { tier } : {}), model: chosen?.id ?? (lenient ? wanted[0] ?? null : null), effort, skills: skillNames, access,
+    id, scope, dir, file, name, group, description, models: wanted, ...(tier ? { tier } : {}), model: chosen?.id ?? (lenient ? wanted[0] ?? null : null), effort, skills: skillNames, access,
     avatar: normalizeAvatar(str(meta.avatar)), instructions: body, problems, fileProblems, modelProblem, warnings, shadowedBy: null,
   };
 }
@@ -354,6 +357,10 @@ export function composeDef(existing: string | null, f: AgentDefFields, instructi
     doc.set(k, Array.isArray(v) ? doc.createNode(v, { flow: true }) : v);
   };
   set('name', f.name, true);
+  if (f.group !== undefined) {
+    const g = normalizeDefGroup(f.group);
+    set('group', g, !!g);
+  }
   set('description', f.description, true);
   set('model', f.models.length === 1 ? f.models[0] : f.models, f.models.length > 0);
   set('tier', f.tier, !!f.tier);
@@ -364,8 +371,24 @@ export function composeDef(existing: string | null, f: AgentDefFields, instructi
   return `---\n${doc.toString({ flowCollectionPadding: false }).trimEnd()}\n---\n\n${instructions.trim()}\n`;
 }
 
+// Patch only the `group` frontmatter key on an existing definition file,
+// leaving comments, unknown keys, raw effort/tier/model, and body verbatim.
+export function patchDefGroup(existing: string, group: string): string {
+  const text = existing.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const m = text.match(/^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)([\s\S]*)$/);
+  if (!m) throw new Error('文件开头缺少 --- 包起来的设置（frontmatter）');
+  const doc = parseDocument(m[1]!);
+  if (doc.errors.length) throw new Error(`设置部分不是合法的 YAML：${doc.errors[0]!.message.split('\n')[0]}`);
+  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  (doc.contents as unknown as { flow: boolean }).flow = false;
+  const g = normalizeDefGroup(group);
+  if (g) doc.set('group', g);
+  else doc.delete('group');
+  return `---\n${doc.toString({ flowCollectionPadding: false }).trimEnd()}\n---\n${m[2]!}`;
+}
+
 export function fieldsOf(d: AgentDefInfo): AgentDefFields {
-  return { name: d.name, description: d.description, models: d.models, ...(d.tier ? { tier: d.tier } : {}), effort: d.effort, skills: d.skills, access: d.access, avatar: d.avatar };
+  return { name: d.name, group: d.group, description: d.description, models: d.models, ...(d.tier ? { tier: d.tier } : {}), effort: d.effort, skills: d.skills, access: d.access, avatar: d.avatar };
 }
 
 function markShadowed<T extends { scope: DefScope; shadowedBy: DefScope | null }>(items: T[], key: (t: T) => string): void {

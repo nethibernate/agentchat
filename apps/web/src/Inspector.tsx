@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { BranchOpResult, DefLibrary, Group, GroupBranch, Member, Message, RecentDir, Task, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
-import { canManageGroup, DEF_SCOPE_LABEL, isReservedName, memberDescription, NAME_RULE } from '@agentchat/shared';
+import { canManageGroup, collectDefGroups, DEF_GROUP_MAX, DEF_SCOPE_LABEL, isReservedName, memberDescription, NAME_RULE, normalizeDefGroup, UNGROUPED_DEF_LABEL } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, modelOf, useStore } from './store.ts';
 import { GoalSection, PhaseSection, memberStatus } from './Collab.tsx';
@@ -540,6 +540,7 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
   const [lib, setLib] = useState<DefLibrary | null>(null);
   const [loc, setLoc] = useState(0);
   const [fileId, setFileId] = useState(FILE_ID.test(m.name) ? m.name : '');
+  const [group, setGroup] = useState('');
   useEffect(() => {
     const q = m.nodeId ? `groupId=${encodeURIComponent(g.id)}&nodeId=${encodeURIComponent(m.nodeId)}` : `groupId=${encodeURIComponent(g.id)}`;
     api<DefLibrary>('GET', `/api/defs?${q}`)
@@ -549,9 +550,11 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
       }))
       .catch(() => setLib({ agents: [], skills: [], locations: [] }));
   }, [g.id, m.nodeId]);
+  const groupSuggestions = collectDefGroups((lib?.agents ?? []).filter(a => !a.shadowedBy));
   const { busy, error, run } = useSubmit(async () => {
     const l = lib!.locations[loc]!;
-    const body = { scope: l.scope, dir: l.dir, fileId: fileId.trim() };
+    const cleanGroup = normalizeDefGroup(group);
+    const body = { scope: l.scope, dir: l.dir, fileId: fileId.trim(), ...(cleanGroup ? { group: cleanGroup } : {}) };
     const url = `/api/groups/${g.id}/members/${m.id}/save`;
     try {
       await api('POST', url, body);
@@ -589,6 +592,15 @@ function SaveMemberModal({ g, m, onClose }: { g: Group; m: Member; onClose: () =
           </small></div>
         <div className="field"><label>文件名（不含 .md）</label>
           <input value={fileId} placeholder="例如 perf-tester" maxLength={64} onChange={e => setFileId(e.target.value)} /></div>
+        <div className="field"><label>归属分组（可选）</label>
+          <input value={group} placeholder="例如 通用、游戏开发、产品设计（留空为未分组）" maxLength={DEF_GROUP_MAX} onChange={e => setGroup(e.target.value)} />
+          <div className="lib-grp-chips">
+            {groupSuggestions.map(gName => (
+              <button key={gName} type="button" className={`lib-pill sm ${group.trim() === gName ? 'on' : ''}`} onClick={() => setGroup(gName)}>{gName}</button>
+            ))}
+            {group && <button type="button" className="lib-pill sm" onClick={() => setGroup('')}>{UNGROUPED_DEF_LABEL}</button>}
+          </div>
+        </div>
       </>}
       {error && <div className="error">{error}</div>}
       <div className="modal-foot"><button className="btn ghost" onClick={onClose}>取消</button>

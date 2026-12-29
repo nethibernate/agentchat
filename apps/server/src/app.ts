@@ -1143,6 +1143,7 @@ export async function buildApp(opts: AppOptions) {
       scope: z.enum(['project', 'global', 'personal']),
       dir: z.string().nullable().optional(),
       fileId: z.string().regex(ID_RULE, '文件名只能用字母、数字、中文、- _ .'),
+      group: z.string().trim().max(32, '分组名最多 32 个字符').optional(),
       overwrite: z.boolean().optional(),
     }).parse(req.body);
     const agent = store.getAgent(memberId);
@@ -1150,7 +1151,7 @@ export async function buildApp(opts: AppOptions) {
     const s = agent.snapshot;
     const savedDesc = memberDescription(agent);
     const content = composeDef(null, {
-      name: s.name, description: savedDesc, models: [s.model], effort: s.effort,
+      name: s.name, ...(b.group ? { group: b.group } : {}), description: savedDesc, models: [s.model], effort: s.effort,
       skills: s.skills, access: s.access, avatar: s.avatar || agent.avatar,
     }, s.instructions);
     const agentNodeId = store.nodeOfMember(memberId);

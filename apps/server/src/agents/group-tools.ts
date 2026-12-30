@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { GroupDoc, GroupDocInfo, Member, Question, Task } from '@agentchat/shared';
-import { COLLAB_PHASES, DOC_LIMITS, phaseName } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, formatAttachmentLines, phaseName } from '@agentchat/shared';
 import type { Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
 import type { GroupTool } from './adapter.ts';
@@ -48,6 +48,7 @@ export interface ToolContext {
   ask?(q: AskSpec): string;      // absent: this turn cannot carry a question
   owner?: OwnerActions;
   lark?: LarkContext;            // run lark-cli as the user (absent: no Feishu tool)
+  filePaths?: Record<string, string>; // chat attachment id → local read-only mirror path for this turn
 }
 
 // What the owner may do to the group's membership (M9). Each returns text for the model.
@@ -112,7 +113,9 @@ export function groupTools(ctx: ToolContext): GroupTool[] {
       const m = store.chatMessage(groupId, id);
       if (!m) throw new Error(`本群没有编号为 #${id} 的消息。`);
       const who = m.kind === 'system' ? '系统' : members().find(x => x.id === m.senderId)?.name ?? '已退出成员';
-      return `[#${m.id} ${who}]: ${m.body}`;
+      const atts = m.meta.attachments?.length ? formatAttachmentLines(m.meta.attachments, ctx.filePaths) : '';
+      const text = [m.body, atts].filter(Boolean).join('\n');
+      return `[#${m.id} ${who}]: ${text}`;
     },
   };
   // A decision for people, with options to click. It does not wait: the question

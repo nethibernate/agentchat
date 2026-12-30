@@ -1,5 +1,7 @@
-import { createSdkMcpServer, query, tool, USAGE_LIMIT_ERROR_PREFIXES, type ModelUsage, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { ACTIVITY_EVERY_MS, epochMs, GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type CompactRequest, type CompactResult, type GroupTool, type TurnRequest } from './adapter.ts';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createSdkMcpServer, query, tool, USAGE_LIMIT_ERROR_PREFIXES, type ModelUsage, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { FILE_LIMITS, SAFE_IMAGE_MIMES } from '@agentchat/shared';
+import { ACTIVITY_EVERY_MS, epochMs, GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type CompactRequest, type CompactResult, type GroupTool, type TurnImage, type TurnRequest } from './adapter.ts';
 import { findClaude } from './claude-bin.ts';
 import { costOf, priceFor } from './model-meta.ts';
 import { agentEnv, registerSecret } from './env.ts';
@@ -66,8 +68,40 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const stderr: string[] = [];
     const setup = providerSetup(req.runtime, req.model);
 
+    // Native multimodal images for Claude Code (skip for third-party Anthropic-compatible
+    // providers like DeepSeek that do not accept image content blocks).
+    const buildPrompt = (): string | AsyncIterable<SDKUserMessage> => {
+      if (setup.settingSources || !req.images?.length) return req.prompt;
+      const blocks: ({ type: 'text'; text: string } | { type: 'image'; source: { type: 'base64'; media_type: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; data: string } })[] = [
+        { type: 'text', text: req.prompt },
+      ];
+      for (const img of req.images as TurnImage[]) {
+        if (!SAFE_IMAGE_MIMES.has(img.mime) || !existsSync(img.path)) continue;
+        try {
+          if (statSync(img.path).size > FILE_LIMITS.maxImagePromptBytes) continue;
+          blocks.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: img.mime as 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp',
+              data: readFileSync(img.path).toString('base64'),
+            },
+          });
+        } catch { /* fallback: path is still present in text prompt */ }
+      }
+      if (blocks.length === 1) return req.prompt;
+      return (async function* (): AsyncIterable<SDKUserMessage> {
+        yield {
+          type: 'user',
+          parent_tool_use_id: null,
+          ...(req.resumeId ? { session_id: req.resumeId } : {}),
+          message: { role: 'user', content: blocks },
+        };
+      })();
+    };
+
     const q = query({
-      prompt: req.prompt,
+      prompt: buildPrompt(),
       options: {
         pathToClaudeCodeExecutable: exe,
         cwd,

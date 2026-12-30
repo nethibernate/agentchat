@@ -460,6 +460,95 @@ export const DOC_LIMITS = { body: 200_000, perGroup: 2_000_000, docs: 200, path:
 // A document path: segments of letters, digits, CJK, - _ . and spaces, joined by "/", no "..".
 export const DOC_PATH = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[\p{L}\p{N} _.\-]+(?:\/[\p{L}\p{N} _.\-]+)*$/u;
 
+// ---- chat file attachments (pure lossless relay, zero server-side parsing) ----
+export const FILE_LIMITS = {
+  maxBytes: 50 * 1024 * 1024,          // 50 MB per uploaded file
+  maxPerMessage: 10,                   // up to 10 attachments per chat message
+  maxNameLen: 200,
+  maxImagePromptBytes: 10 * 1024 * 1024, // inline native multimodal image cap per image
+  maxImagesPerTurn: 6,                 // inline native multimodal image cap per turn
+} as const;
+
+export const SAFE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+export interface FileAttachment {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  isImage: boolean;        // genuine raster image (png/jpeg/gif/webp verified by magic bytes; never svg)
+  uploadedBy: string;
+  createdAt: number;
+}
+
+export interface GroupFileInfo extends FileAttachment {
+  messageId: number | null;
+  uploadedByUserId?: string;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+// Sanitize a user-provided filename for display/metadata (strip path segments & control chars).
+export function sanitizeFileName(raw: string): string {
+  const leaf = raw.replace(/\\/g, '/').split('/').pop() ?? '';
+  const cleaned = leaf
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+/, '')
+    .slice(0, FILE_LIMITS.maxNameLen)
+    .trim();
+  return cleaned || 'file';
+}
+
+const WIN_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+// Deterministic, cross-platform-safe filename for read-only AI mirror dirs,
+// keeping the original file extension intact so native AI tools recognize it.
+export function safeMirrorFileName(id: string, name: string): string {
+  const prefix = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'file';
+  const clean = sanitizeFileName(name)
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/[\s.]+$/g, '');
+  const dot = clean.lastIndexOf('.');
+  let stem = dot > 0 ? clean.slice(0, dot) : clean;
+  const ext = dot > 0 && clean.length - dot <= 16 ? clean.slice(dot).replace(/[^a-zA-Z0-9._-]/g, '') : '';
+  stem = stem.replace(/[\s.]+$/g, '').slice(0, 96);
+  if (!stem || WIN_RESERVED.test(stem)) stem = 'file';
+  return `${prefix}_${stem}${ext}`;
+}
+
+export function attachmentSummary(attachments: readonly Pick<FileAttachment, 'name' | 'isImage'>[]): string {
+  if (!attachments.length) return '';
+  if (attachments.length === 1) {
+    const a = attachments[0]!;
+    return `${a.isImage ? '[图片]' : '[文件]'} ${a.name}`;
+  }
+  const allImg = attachments.every(a => a.isImage);
+  return `${allImg ? '[图片]' : '[文件]'} ${attachments[0]!.name} 等 ${attachments.length} 个`;
+}
+
+export function formatAttachmentLines(
+  attachments: readonly Pick<FileAttachment, 'id' | 'name' | 'size' | 'isImage'>[],
+  filePaths?: Record<string, string>,
+): string {
+  if (!attachments.length) return '';
+  return attachments.map(a => {
+    const localPath = filePaths?.[a.id];
+    const label = a.isImage ? '图片附件' : '文件附件';
+    return localPath
+      ? `[${label}: ${a.name} (${formatBytes(a.size)}) · 本机只读路径: ${localPath}]`
+      : `[${label}: ${a.name} (${formatBytes(a.size)}) · 未同步到本机]`;
+  }).join('\n');
+}
+
 export interface Group {
   id: string;
   folderId: string | null; // optional grouping folder in the sidebar (null = ungrouped)
@@ -477,6 +566,7 @@ export interface Group {
   tasks: Task[];
   worktrees: WorktreeInfo[];
   docs: GroupDocInfo[];   // the group's shared documents, by path
+  files?: GroupFileInfo[]; // chat file attachments posted in this group, newest first
   permission: PermissionTier;
   rules: string[];        // "always allow" rules set by the creator, e.g. "git push"
   budgetUsd: number;      // effective group budget in USD (0 = no limit)
@@ -656,6 +746,7 @@ export interface MessageMeta {
   merge?: MergeInfo;    // a "🔀 merged" notice: what the turn changed, for the diff view
   question?: Question;  // an AI's reply that asks people to decide
   decision?: { text: string; by: string };  // a "📌 decided" notice
+  attachments?: FileAttachment[];           // files uploaded and attached to this chat message
 }
 
 // One AI turn's work merged into a main checkout: base..tip in `repo`.

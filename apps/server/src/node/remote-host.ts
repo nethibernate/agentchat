@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { z } from 'zod';
 import type { AgentModel, BranchOp, BranchOpResult, Capability, Catalog, CostLevel, GroupBranch, Member, ModelTags, Runtime, RuntimeInfo, Speed, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
@@ -8,6 +9,7 @@ import { packSkill, sanitizeSkillFiles, type NodeDefsSnapshot } from '../agents/
 import { defaultTags } from '../agents/model-meta.ts';
 import type { TriageInput, TriageResult } from '../agents/triage.ts';
 import type { TreeOutcome, WorktreeSave } from '../agents/workspace.ts';
+import { groupFileBlobPath } from '../file-routes.ts';
 import { HttpError, type Store } from '../store.ts';
 import { Peer, PeerError } from './peer.ts';
 
@@ -119,7 +121,7 @@ export class NodeRegistry {
   // A connected node's detected models or tags changed (notify its owner without churning groups).
   onModelsChange?: (nodeId: string) => void;
 
-  constructor(private store: Store) {
+  constructor(private store: Store, private dataDir?: string) {
     store.nodeOnline = id => this.conns.has(id);
   }
 
@@ -363,6 +365,28 @@ export class NodeRegistry {
         const input = z.object(tool.shape).parse(p.input ?? {});
         return tool.run(input);
       })
+      // Fallback chunked binary download for nodes without direct HTTP fetch (e.g. pure-WS tests).
+      .handle('turn.fileChunk', (p: { turnId: string; fileId: string; offset: number; length: number }) => {
+        const t = turn(p);
+        if (!this.dataDir) throw new Error('文件存储未配置');
+        const fileId = typeof p.fileId === 'string' ? p.fileId : '';
+        const rec = this.store.getGroupFile(t.groupId, fileId);
+        if (!rec || rec.messageId === null) throw new Error('文件不存在');
+        const blob = groupFileBlobPath(this.dataDir, t.groupId, rec.id);
+        if (!existsSync(blob)) throw new Error('文件内容已丢失');
+        const offset = Math.max(0, Math.floor(Number(p.offset) || 0));
+        const maxLen = Math.min(512 * 1024, Math.max(1, Math.floor(Number(p.length) || 512 * 1024)));
+        if (offset >= rec.size) return { data: '', eof: true };
+        const toRead = Math.min(maxLen, rec.size - offset);
+        const buf = Buffer.alloc(toRead);
+        const fd = openSync(blob, 'r');
+        try {
+          const n = readSync(fd, buf, 0, toRead, offset);
+          return { data: buf.subarray(0, n).toString('base64'), eof: offset + n >= rec.size };
+        } finally {
+          closeSync(fd);
+        }
+      })
       .handle('models.updated', (p: Catalog) => {
         this.setModels(c.nodeId, p, true);
       })
@@ -420,7 +444,9 @@ export class RemoteHost implements AgentHost {
         if (files) skillBundles.push({ name: s.name, files });
       }
       dirs = await peer.request<TurnDirInfo>('turn.prepare', {
-        turnId, group: req.group, me: req.me, dirs: req.dirs, runtime: req.runtime, readOnly: req.readOnly, docs: req.docs ?? [],
+        turnId, group: req.group, me: req.me, dirs: req.dirs, runtime: req.runtime, readOnly: req.readOnly,
+        docs: req.docs ?? [],
+        files: req.files ?? [],
         // Send both Hub paths (fast hit on same machine) and packed bundles
         // so remote computers mirror skills into their local cache.
         skills: req.skills.map(s => (s.nodeId ? { ...s, dir: '' } : s)),
@@ -481,17 +507,28 @@ export class RemoteHost implements AgentHost {
     }
   }
 
-  // Trees are grouped by computer; an offline one keeps its trees (and says which branches).
+  // Trees and mirrored caches (group-docs / group-files) are grouped by computer;
+  // an offline node keeps its worktrees (reported in `kept`), while online nodes
+  // hosting direct-mode AIs (0 worktrees) also receive `group.remove` so their
+  // cached group-docs and group-files folders are cleaned up.
   async removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
     const byNode = new Map<string, WorktreeInfo[]>();
     for (const t of trees) {
       const id = this.store.nodeOfMember(t.memberId);
       if (id) byNode.set(id, [...(byNode.get(id) ?? []), t]);
     }
+    for (const m of this.store.members(groupId)) {
+      if (m.kind !== 'agent') continue;
+      const id = this.store.nodeOfMember(m.id);
+      if (id && !byNode.has(id)) byNode.set(id, []);
+    }
     const kept: string[] = [];
     for (const [id, list] of byNode) {
       const c = this.nodes.get(id);
-      if (!c) { kept.push(...list.map(t => `${t.branch}（${this.store.nodeById(id)?.name ?? '电脑'}不在线，工作副本留在那里）`)); continue; }
+      if (!c) {
+        if (list.length) kept.push(...list.map(t => `${t.branch}（${this.store.nodeById(id)?.name ?? '电脑'}不在线，工作副本留在那里）`));
+        continue;
+      }
       kept.push(...await c.peer.request<string[]>('group.remove', { groupId, trees: list }).catch(() => list.map(t => t.branch)));
     }
     return kept;
@@ -582,7 +619,7 @@ export class RoutingHost implements AgentHost {
   async removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
     const remote = trees.filter(t => this.store.nodeOfMember(t.memberId));
     const local = trees.filter(t => !remote.includes(t));
-    return [...await this.local.removeGroup(groupId, local), ...(remote.length ? await this.remote.removeGroup(groupId, remote) : [])];
+    return [...await this.local.removeGroup(groupId, local), ...await this.remote.removeGroup(groupId, remote)];
   }
 
   private split<T extends { memberId: string }>(trees: T[]) {

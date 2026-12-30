@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
+import { FILE_LIMITS, SAFE_IMAGE_MIMES } from '@agentchat/shared';
 import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type ApprovalRequest, type TurnRequest } from './adapter.ts';
 import { findCli, type CliName } from './cli-bin.ts';
 import { agentEnv } from './env.ts';
@@ -139,7 +140,7 @@ class AcpTurn {
   async drive(): Promise<void> {
     const { req, rpc } = this;
     if (req.signal.aborted) { this.out.push({ type: 'error', message: '已被停止' }); return; }
-    const init = await rpc.request<{ agentCapabilities?: { loadSession?: boolean; mcpCapabilities?: { http?: boolean }; sessionCapabilities?: { additionalDirectories?: unknown } } }>('initialize', {
+    const init = await rpc.request<{ agentCapabilities?: { loadSession?: boolean; mcpCapabilities?: { http?: boolean }; promptCapabilities?: { image?: boolean }; sessionCapabilities?: { additionalDirectories?: unknown } } }>('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'agentchat', title: 'AgentChat', version: '0.1' },
@@ -180,7 +181,17 @@ class AcpTurn {
     const toolsReachable = mcpServers.length > 0 && !this.mcpBlocked;
     const guide = !toolsReachable && req.tools.length ? `\n\n${textToolGuide(req.tools)}` : '';
     const text = (fresh ? `${req.systemAppend}\n\n---\n\n${req.prompt}` : req.prompt) + guide;
-    const res = await rpc.request<{ stopReason: string; usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number } }>('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text }] }, 0);
+    const promptBlocks: Record<string, unknown>[] = [{ type: 'text', text }];
+    if (caps.promptCapabilities?.image && req.images?.length) {
+      for (const img of req.images) {
+        if (!SAFE_IMAGE_MIMES.has(img.mime) || !existsSync(img.path)) continue;
+        try {
+          if (statSync(img.path).size > FILE_LIMITS.maxImagePromptBytes) continue;
+          promptBlocks.push({ type: 'image', mimeType: img.mime, data: readFileSync(img.path).toString('base64') });
+        } catch { /* fallback: path is still present in text prompt */ }
+      }
+    }
+    const res = await rpc.request<{ stopReason: string; usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number } }>('session/prompt', { sessionId: this.sessionId, prompt: promptBlocks }, 0);
     for (const id of this.reported) if (!this.finishedTools.has(id)) this.out.push({ type: 'tool_result', id, ok: res.stopReason === 'end_turn' });
     const durationMs = Date.now() - this.t0;
     if (this.contextPct !== null) this.out.push({ type: 'context', used: Math.round(this.contextPct), window: 100 });

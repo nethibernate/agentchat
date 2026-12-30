@@ -1,5 +1,5 @@
 import type { Approval, AuditEntry, BranchOp, BranchOpResult, DirAccess, DirMode, Group, GroupBranch, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
-import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from './adapter.ts';
+import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool, TurnImage } from './adapter.ts';
 import type { TreeOutcome } from './workspace.ts';
 
 // Where AI members' turns are executed: worktrees, runtimes, permission
@@ -45,6 +45,23 @@ export interface SkillBundle {
   files: SkillFile[];
 }
 
+export interface TurnFileRef {
+  id: string;
+  name: string;
+  diskName: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  isImage: boolean;
+  required: boolean;          // referenced in this turn's prompt history (always mirror)
+}
+
+export interface MirroredFiles {
+  dir: string;
+  paths: Record<string, string>; // fileId → absolute path on the executing computer
+  failed?: string[];
+}
+
 export interface PrepareRequest {
   group: Group;
   me: Member;
@@ -55,6 +72,11 @@ export interface PrepareRequest {
   // The group's shared documents: the host mirrors them into a read-only
   // folder on the AI's computer, so it can read protocol/*.proto like code.
   docs?: GroupDoc[];
+  // Committed chat file attachments of this group: mirrored read-only into
+  // `<dataDir>/group-files/<groupId>/` (hardlinked on Hub, sha256-cached on remote nodes).
+  files?: TurnFileRef[];
+  // Pre-mirrored files resolved by NodeAgent on a remote node before calling LocalHost.
+  mirroredFiles?: MirroredFiles;
   permits: PermitHooks;
 }
 
@@ -67,6 +89,8 @@ export interface TurnDirInfo {
   warnings: string[];
   skillRoot?: string;         // set: the runtime loads the skills itself; unset: list them in the prompt
   skills?: SkillInfo[];       // resolved skills on the executing host (may point to mirrored cache dirs)
+  filesDir?: string;          // read-only mirror dir of chat file attachments on the executing host
+  filePaths?: Record<string, string>; // fileId → absolute path on the executing host
   lark?: boolean;             // whether lark-cli is available on the computer running this turn
 }
 
@@ -74,6 +98,7 @@ export interface RunSpec {
   model: string;
   effort: string;
   prompt: string;
+  images?: TurnImage[];       // raster images from this turn's new messages
   systemAppend: string;
   resumeId: string | null;
   signal: AbortSignal;

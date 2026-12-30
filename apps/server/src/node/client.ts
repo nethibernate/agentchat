@@ -1,10 +1,11 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import type { BranchOp, Group, GroupDoc, Member, PermissionTier, Runtime, SkillInfo, WorktreeInfo } from '@agentchat/shared';
-import type { AgentAdapter, ApprovalRequest, GroupTool } from '../agents/adapter.ts';
+import { FILE_LIMITS, SAFE_IMAGE_MIMES, type BranchOp, type Group, type GroupDoc, type Member, type PermissionTier, type Runtime, type SkillInfo, type WorktreeInfo } from '@agentchat/shared';
+import type { AgentAdapter, ApprovalRequest, GroupTool, TurnImage } from '../agents/adapter.ts';
 import { ModelCatalog } from '../agents/catalog.ts';
-import type { BranchQuery, DiffQuery, PermitHooks, PreparedTurn, RunSpec, SkillBundle, SkillFile, TurnDirSpec } from '../agents/host.ts';
+import type { BranchQuery, DiffQuery, MirroredFiles, PermitHooks, PreparedTurn, RunSpec, SkillBundle, SkillFile, TurnDirSpec, TurnFileRef } from '../agents/host.ts';
 import { ID_RULE, mirrorSkillBundle, packSkill, parseFrontmatter, type NodeDefsSnapshot } from '../agents/library.ts';
 import { safeBranch, safeRemote } from '../git/worktree.ts';
 import { LocalHost } from '../agents/local-host.ts';
@@ -14,6 +15,7 @@ import type { SavedWorktree, WorktreeRecords, WorktreeSave } from '../agents/wor
 import { insideAny } from '../agents/commands.ts';
 import type { Triage, TriageInput } from '../agents/triage.ts';
 import { checkDir } from '../store.ts';
+import { rmDirWritable, rmFileWritable } from '../file-routes.ts';
 import { NODE_PROTOCOL, Peer } from './peer.ts';
 import type { ToolSpec } from './remote-host.ts';
 
@@ -38,6 +40,9 @@ export interface NodeOptions {
   mcp?: GroupToolServer;       // group tools for ACP agents, served on this computer
   catalog?: ModelCatalog;      // tests pass one with fake detection; daemon shares one across Hubs
   triage?: () => Triage | null; // runs listening-in triage locally when this node hosts a group's owner
+  // Optional direct binary download from Hub (connectNode uses HTTP Bearer stream;
+  // when omitted, falls back to bounded chunked RPC over the node Peer).
+  fetchFile?: (groupId: string, fileId: string, destTmpPath: string) => Promise<void>;
 }
 
 // Worktree records for the members this node runs: a copy sent with each
@@ -71,7 +76,7 @@ class NodeRecords implements WorktreeRecords {
   }
 }
 
-interface Live { turn: PreparedTurn; abort: AbortController; memberId: string; running: boolean; released: boolean }
+interface Live { turn: PreparedTurn; abort: AbortController; memberId: string; filesDir?: string; running: boolean; released: boolean }
 
 function releaseOnce(l: Live): void {
   if (l.released) return;
@@ -340,6 +345,131 @@ export class NodeAgent {
     return list;
   }
 
+  private hashFile(path: string): Promise<string> {
+    return new Promise((res, rej) => {
+      const h = createHash('sha256');
+      const rs = createReadStream(path);
+      rs.on('error', rej);
+      rs.on('data', chunk => h.update(chunk));
+      rs.on('end', () => res(h.digest('hex')));
+    });
+  }
+
+  private async downloadFileToTmp(peer: Peer, turnId: string, groupId: string, f: TurnFileRef, tmpPath: string): Promise<void> {
+    if (this.opts.fetchFile) {
+      await this.opts.fetchFile(groupId, f.id, tmpPath);
+      return;
+    }
+    const ws = createWriteStream(tmpPath);
+    let offset = 0;
+    try {
+      while (true) {
+        const res = await peer.request<{ data: string; eof: boolean }>('turn.fileChunk', {
+          turnId, fileId: f.id, offset, length: 512 * 1024,
+        });
+        const buf = res.data ? Buffer.from(res.data, 'base64') : Buffer.alloc(0);
+        if (buf.length) {
+          offset += buf.length;
+          if (offset > FILE_LIMITS.maxBytes) throw new Error('文件超过体积上限');
+          if (!ws.write(buf)) await new Promise<void>(r => ws.once('drain', r));
+        }
+        if (res.eof || !buf.length) break;
+      }
+      await new Promise<void>((res, rej) => { ws.on('error', rej); ws.on('finish', res); ws.end(); });
+    } catch (err) {
+      ws.destroy();
+      try { if (existsSync(tmpPath)) unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  // Mirror committed Hub chat attachments to `<dataDir>/group-files/<groupId>/`
+  // with sha256 cache verification (zero re-download on subsequent turns),
+  // locking files read-only (0o444) and cleaning up when all files are deleted.
+  private async syncTurnFiles(peer: Peer, turnId: string, groupId: string, rawFiles: TurnFileRef[]): Promise<MirroredFiles | undefined> {
+    const dir = join(this.opts.dataDir, 'group-files', groupId);
+    if (!rawFiles.length) {
+      rmDirWritable(dir);
+      return undefined;
+    }
+    mkdirSync(dir, { recursive: true });
+    const paths: Record<string, string> = {};
+    const failed: string[] = [];
+    const keep = new Set<string>();
+    const hex64 = /^[0-9a-f]{64}$/i;
+    const safeDisk = (v: string) => !!v && v.length <= 160 && v !== '.' && v !== '..' && !/[\\/\x00-\x1f]/.test(v);
+    // Sync required (current-turn history) files first, then newest older files up to a per-turn download cap.
+    const ordered = [...rawFiles].sort((a, b) => Number(!!b.required) - Number(!!a.required));
+    let downloadedThisTurn = 0;
+    const nonRequiredCap = 50 * 1024 * 1024;
+    for (const f of ordered) {
+      if (!f || !this.safeId(f.id) || !safeDisk(f.diskName) || !hex64.test(String(f.sha256 ?? ''))) {
+        if (f?.required) failed.push(String(f?.name ?? f?.id ?? 'file'));
+        continue;
+      }
+      if (!Number.isFinite(f.size) || f.size < 0 || f.size > FILE_LIMITS.maxBytes) {
+        if (f.required) failed.push(f.name);
+        continue;
+      }
+      const dest = join(dir, f.diskName);
+      if (relative(dir, dest).startsWith('..')) { if (f.required) failed.push(f.name); continue; }
+      const metaFile = join(dir, `.sha_${f.id}`);
+      keep.add(dest);
+      keep.add(metaFile);
+
+      let cached = false;
+      try {
+        if (existsSync(dest) && existsSync(metaFile)) {
+          const st = lstatSync(dest);
+          if (!st.isSymbolicLink() && st.isFile() && st.size === f.size && readFileSync(metaFile, 'utf8').trim() === f.sha256) {
+            if ((st.mode & 0o222) !== 0) {
+              if (await this.hashFile(dest) === f.sha256) {
+                try { chmodSync(dest, 0o444); } catch { /* ignore */ }
+                cached = true;
+              }
+            } else {
+              cached = true;
+            }
+          }
+        }
+      } catch { /* re-download */ }
+      if (cached) { paths[f.id] = dest; continue; }
+
+      if (!f.required && downloadedThisTurn + f.size > nonRequiredCap) continue;
+      const tmp = join(dir, `.tmp_${randomUUID()}`);
+      try {
+        await this.downloadFileToTmp(peer, turnId, groupId, f, tmp);
+        const st = statSync(tmp);
+        if (st.size > FILE_LIMITS.maxBytes || await this.hashFile(tmp) !== f.sha256) {
+          throw new Error('文件校验失败');
+        }
+        rmFileWritable(dest);
+        renameSync(tmp, dest);
+        try { chmodSync(dest, 0o444); } catch { /* ignore */ }
+        writeFileSync(metaFile, f.sha256);
+        downloadedThisTurn += st.size;
+        paths[f.id] = dest;
+      } catch {
+        rmFileWritable(tmp);
+        if (f.required) failed.push(f.name);
+      }
+    }
+    try {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (e.name.startsWith('.tmp_')) continue;
+        const p = join(dir, e.name);
+        if (!keep.has(p)) {
+          if (e.isDirectory()) rmDirWritable(p);
+          else rmFileWritable(p);
+        }
+      }
+    } catch { /* ignore */ }
+    if (!Object.keys(paths).length) rmDirWritable(dir);
+    return Object.keys(paths).length || failed.length
+      ? { dir, paths, ...(failed.length ? { failed } : {}) }
+      : undefined;
+  }
+
   private live(p: { turnId?: unknown }): Live {
     const l = typeof p.turnId === 'string' ? this.turns.get(p.turnId) : undefined;
     if (!l) throw new Error('没有这一轮');
@@ -390,7 +520,7 @@ export class NodeAgent {
       }))
       .handle('turn.prepare', async (p: {
         turnId: string; group: Group; me: Member; dirs: TurnDirSpec[]; runtime: Runtime; readOnly: boolean;
-        skills: SkillInfo[]; skillBundles?: SkillBundle[]; trees: SavedWorktree[]; docs?: GroupDoc[];
+        skills: SkillInfo[]; skillBundles?: SkillBundle[]; trees: SavedWorktree[]; docs?: GroupDoc[]; files?: TurnFileRef[];
       }) => {
         if (this.turns.has(p.turnId)) throw new Error('这一轮已经开始了');
         if (!this.safeId(p.group?.id)) throw new Error('群组标识无效');
@@ -432,15 +562,20 @@ export class NodeAgent {
           const mirrored = bundle ? mirrorSkillBundle(cacheRoot, s.name, bundle.files) : null;
           if (mirrored) skills.push({ ...s, dir: mirrored });
         }
+        const incomingFiles = Array.isArray(p.files) ? p.files.slice(0, 500) : [];
+        const mirroredFiles = (incomingFiles.length || existsSync(join(this.opts.dataDir, 'group-files', p.group.id)))
+          ? await this.syncTurnFiles(peer, turnId, p.group.id, incomingFiles)
+          : undefined;
         const turn = await this.host.prepare({
           group: p.group, me: p.me, dirs: p.dirs, runtime: p.runtime, readOnly: !!p.readOnly, skills, permits,
           docs: Array.isArray(p.docs) ? p.docs : [],
+          mirroredFiles,
         });
         if (peer.closed) {
           turn.release();
           throw new Error('连接已断开');
         }
-        this.turns.set(turnId, { turn, abort: new AbortController(), memberId: p.me.id, running: false, released: false });
+        this.turns.set(turnId, { turn, abort: new AbortController(), memberId: p.me.id, filesDir: mirroredFiles?.dir, running: false, released: false });
         const missing = requestedSkills.length - skills.length;
         return { ...turn.dirs, skills, warnings: [...turn.dirs.warnings, ...(missing ? [`${missing} 个技能的文件夹不在这台电脑上，这一轮没有加载`] : [])] };
       })
@@ -460,8 +595,22 @@ export class NodeAgent {
           shape: (z.fromJSONSchema(t.schema as Parameters<typeof z.fromJSONSchema>[0]) as z.ZodObject).shape,
           run: input => peer.request<string>('turn.tool', { turnId: p.turnId, name: t.name, input }),
         }));
+        // Defense-in-depth: a remote Hub may only reference images that were
+        // verified & cached inside this turn's read-only `filesDir`.
+        const safeImages: TurnImage[] = [];
+        if (l.filesDir && Array.isArray(p.spec?.images)) {
+          for (const img of p.spec.images.slice(0, FILE_LIMITS.maxImagesPerTurn)) {
+            if (!img || typeof img.path !== 'string' || typeof img.mime !== 'string' || !SAFE_IMAGE_MIMES.has(img.mime)) continue;
+            if (!insideAny(img.path, [l.filesDir])) continue;
+            try {
+              const st = lstatSync(img.path);
+              if (st.isSymbolicLink() || !st.isFile() || st.size > FILE_LIMITS.maxImagePromptBytes) continue;
+              safeImages.push({ path: img.path, mime: img.mime, name: String(img.name ?? basename(img.path)).slice(0, 200) });
+            } catch { /* skip unreadable */ }
+          }
+        }
         try {
-          for await (const event of l.turn.run({ ...p.spec, signal: l.abort.signal, tools })) {
+          for await (const event of l.turn.run({ ...p.spec, images: safeImages.length ? safeImages : undefined, signal: l.abort.signal, tools })) {
             peer.notify('turn.event', { turnId: p.turnId, event });
           }
         } catch (e) {

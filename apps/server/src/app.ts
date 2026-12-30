@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z, ZodError } from 'zod';
-import { COLLAB_PHASES, DOC_LIMITS, FOLDER_COLORS, isReservedName, MAX_ROUNDS_LIMIT, memberDescription, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
+import { COLLAB_PHASES, DOC_LIMITS, FILE_LIMITS, FOLDER_COLORS, isReservedName, MAX_ROUNDS_LIMIT, memberDescription, NAME_RULE, type AgentModel, type Member, type MemberDirPlan, type Message, type PermissionTier, type User } from '@agentchat/shared';
 import { safeBranch, samePath } from './git/worktree.ts';
 import { openDb } from './db.ts';
 import { Auth } from './auth.ts';
@@ -31,6 +31,7 @@ import type { Triage } from './agents/triage.ts';
 import { registerAuthRoutes } from './auth-routes.ts';
 import { registerDefRoutes } from './defs-routes.ts';
 import { registerDocRoutes } from './doc-routes.ts';
+import { registerFileRoutes, removeGroupFileStorage } from './file-routes.ts';
 import { registerThemeRoutes } from './theme-routes.ts';
 import { ThemeLibrary } from './themes.ts';
 import { LocalHost } from './agents/local-host.ts';
@@ -143,6 +144,7 @@ export async function buildApp(opts: AppOptions) {
   const protectedPaths = [
     ...(opts.dbFile === ':memory:' ? [] : ['', '-wal', '-shm', '-journal'].map(s => resolve(opts.dbFile) + s)),
     join(dataDir, 'api-sessions'),
+    join(dataDir, 'group-files-store'),
     join(dataDir, 'updates'),
     join(dataDir, 'updater.json'),
     join(dataDir, 'nodes'),
@@ -155,7 +157,7 @@ export async function buildApp(opts: AppOptions) {
     ] : []),
   ];
   // AIs run on this computer, or on their owner's (a paired node).
-  const nodes = new NodeRegistry(store);
+  const nodes = new NodeRegistry(store, dataDir);
   // Listening triage runs on whichever node hosts the group's owner AI:
   //   - owner on a remote node → forwarded via `triage.run` RPC (uses that node's model & login)
   //   - owner on this Hub     → runs locally with this machine's listen-model preference
@@ -1317,6 +1319,12 @@ export async function buildApp(opts: AppOptions) {
   // ---- shared docs, Feishu import, collab convert, worktrees, branches, diff ----
   registerDocRoutes(app, { store, hub, runner, requireUser, requireOwner, requireMember, isGroupAdmin });
 
+  // ---- chat file attachments (lossless relay + node binary download) ----
+  registerFileRoutes(app, {
+    dataDir, store, hub, requireUser, requireMember, isGroupAdmin,
+    userOf: id => auth.listUsersInfo([]).find(u => u.id === id),
+  });
+
   // ---- messages ----
   // Delete a group (Hub creator or collab group admin): its chat, tasks, AI sessions and worktrees.
   app.delete('/api/groups/:id', async req => {
@@ -1325,6 +1333,7 @@ export async function buildApp(opts: AppOptions) {
     requireGroupAdmin(id, user);
     const users = (store.members(id).filter(m => m.userId).map(m => m.userId!));
     const { keptBranches } = await runner.deleteGroup(id);
+    removeGroupFileStorage(dataDir, id);
     hub.groupDeleted(id, users);
     return { ok: true, keptBranches };
   });
@@ -1365,8 +1374,11 @@ export async function buildApp(opts: AppOptions) {
     const user = requireUser(req);
     const { id } = z.object({ id: z.string() }).parse(req.params);
     const sender = requireMember(id, user);
-    const { body } = z.object({ body: z.string().trim().min(1).max(20000) }).parse(req.body);
-    const message = store.postMessage(id, sender, body);
+    const { body, attachmentIds } = z.object({
+      body: z.string().trim().max(20000).default(''),
+      attachmentIds: z.array(z.string().min(1).max(64)).max(FILE_LIMITS.maxPerMessage).default([]),
+    }).refine(v => v.body.length > 0 || v.attachmentIds.length > 0, '请输入消息或选择要发送的文件').parse(req.body);
+    const message = store.postMessage(id, sender, body, attachmentIds);
     hub.groupChanged(id, [message]);
     runner.onMessage(message);
     return { message };

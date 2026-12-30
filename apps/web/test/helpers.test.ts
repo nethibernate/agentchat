@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bodyMentionsMember, canManageGroup, collectDefGroups, groupDefs, isReservedName, looksLikeQuestion, memberDescription, mentionsAll, NAME_RULE, normalizeDefGroup, parseExplicitMentionNames, soleAwaitingAgent, UNGROUPED_DEF_LABEL, type Approval, type Group, type Member, type Message, type ToolCall } from '@agentchat/shared';
+import { attachmentSummary, bodyMentionsMember, canManageGroup, collectDefGroups, formatAttachmentLines, formatBytes, groupDefs, isReservedName, looksLikeQuestion, memberDescription, mentionsAll, NAME_RULE, normalizeDefGroup, parseExplicitMentionNames, safeMirrorFileName, sanitizeFileName, soleAwaitingAgent, UNGROUPED_DEF_LABEL, type Approval, type Group, type Member, type Message, type ToolCall } from '@agentchat/shared';
 
 // Minimal browser globals so web modules can be imported cleanly under Node.
 const g = globalThis as Record<string, unknown>;
@@ -19,6 +19,7 @@ const { cleanDirectives, plainLine } = await import('../src/RichText.tsx');
 const { parseDiff, quoteLines } = await import('../src/Diff.tsx');
 const { fmtDuration, liveStep, stepKind, stepsSummary } = await import('../src/Process.tsx');
 const { preview, sortGroups } = await import('../src/GroupList.tsx');
+const { uniqueFileName } = await import('../src/Messages.tsx');
 const {
   buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
   roleFileProblems, roleModelIssue, sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
@@ -643,5 +644,54 @@ test('agent definition groups: normalizeDefGroup, groupDefs ordering, and collec
   assert.deepEqual(
     collectDefGroups([{ group: '运维' }, { group: '游戏开发' }], false),
     ['游戏开发', '运维'],
+  );
+});
+
+test('chat file helpers: formatBytes, sanitizeFileName, safeMirrorFileName, attachmentSummary, and preview', () => {
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(512), '512 B');
+  assert.equal(formatBytes(1536), '1.5 KB');
+  assert.equal(formatBytes(128 * 1024), '128 KB');
+  assert.equal(formatBytes(2.5 * 1024 * 1024), '2.5 MB');
+
+  assert.equal(sanitizeFileName('../../evil\\战斗需求.docx'), '战斗需求.docx');
+  assert.equal(sanitizeFileName('...hidden.txt'), 'hidden.txt');
+  assert.equal(sanitizeFileName('   '), 'file');
+
+  assert.equal(safeMirrorFileName('abcdef123456', '数值表:v1?.xlsx'), 'abcdef12_数值表_v1_.xlsx');
+  assert.equal(safeMirrorFileName('abcdef123456', 'CON.txt'), 'abcdef12_file.txt');
+  assert.equal(safeMirrorFileName('abcdef123456', '原型图.png'), 'abcdef12_原型图.png');
+
+  assert.equal(attachmentSummary([{ name: '原型.png', isImage: true }]), '[图片] 原型.png');
+  assert.equal(attachmentSummary([{ name: '数值表.xlsx', isImage: false }]), '[文件] 数值表.xlsx');
+  assert.equal(
+    attachmentSummary([{ name: 'a.png', isImage: true }, { name: 'b.xlsx', isImage: false }]),
+    '[文件] a.png 等 2 个',
+  );
+
+  assert.equal(
+    formatAttachmentLines(
+      [
+        { id: 'f1', name: '原型.png', size: 2048, isImage: true },
+        { id: 'f2', name: '表.xlsx', size: 512, isImage: false },
+      ],
+      { f1: '/mirror/f1_原型.png' },
+    ),
+    '[图片附件: 原型.png (2.0 KB) · 本机只读路径: /mirror/f1_原型.png]\n[文件附件: 表.xlsx (512 B) · 未同步到本机]',
+  );
+
+  const used = new Set<string>();
+  assert.equal(uniqueFileName('截图-20261230-101010.png', used), '截图-20261230-101010.png');
+  assert.equal(uniqueFileName('截图-20261230-101010.png', used), '截图-20261230-101010-2.png');
+  assert.equal(uniqueFileName('截图-20261230-101010.png', used), '截图-20261230-101010-3.png');
+
+  const g = mkGroup({ members: [{ id: 'm1', name: '策划A', kind: 'human', effort: null, userId: 'u1', model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '' }] });
+  assert.equal(
+    preview(g, {
+      id: 1, groupId: 'g1', senderId: 'm1', kind: 'text', body: '', mentions: [], status: 'done',
+      meta: { attachments: [{ id: 'f1', name: '需求.docx', mime: 'application/octet-stream', size: 100, sha256: '0'.repeat(64), isImage: false, uploadedBy: '策划A', createdAt: 0 }] },
+      createdAt: 0,
+    }),
+    '策划A：[文件] 需求.docx',
   );
 });

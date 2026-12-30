@@ -28,12 +28,14 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
   const waiting = itemsOf(g).length;
   const done = g.tasks.filter(t => t.status === 'done').length;
   const docs = g.docs ?? [];
+  const files = g.files ?? [];
+  const docsTotal = docs.length + files.length;
   // A confirmed document that changed after it was confirmed wants a look.
   const drift = docs.some(d => d.confirmedRev && d.confirmedRev < d.rev);
   const tabs: { id: Tab; label: string; count?: string; hot?: boolean }[] = [
     ...(drawer ? [{ id: 'todo' as const, label: '待处理', count: waiting ? String(waiting) : undefined, hot: waiting > 0 }] : []),
     { id: 'tasks', label: '任务与目标', count: g.tasks.length ? `${done}/${g.tasks.length}` : undefined },
-    { id: 'docs', label: '资料', count: docs.length ? String(docs.length) : undefined, hot: drift },
+    { id: 'docs', label: '资料', count: docsTotal ? String(docsTotal) : undefined, hot: drift },
     { id: 'members', label: '成员', count: String(g.members.length) },
   ];
   const hasBranchDirs = g.members.some(m => m.kind === 'agent' && (m.dirs ?? []).some(d => d.mode === 'branch'));
@@ -47,7 +49,7 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
     const parts: { id: string; label: string; aux?: string; node: React.ReactNode }[] = [
       ...(drawer && waiting ? [{ id: 'todo', label: '待处理', aux: String(waiting), node: <DrawerList g={g} /> }] : []),
       { id: 'tasks', label: '任务与目标', aux: g.tasks.length ? `${done}/${g.tasks.length}` : undefined, node: <Plan g={g} /> },
-      { id: 'docs', label: '资料', aux: docs.length ? String(docs.length) : undefined, node: <DocsPane g={g} /> },
+      { id: 'docs', label: '资料', aux: docsTotal ? String(docsTotal) : undefined, node: <DocsPane g={g} /> },
       { id: 'members', label: '成员', aux: String(g.members.length), node: <Members g={g} messages={messages} /> },
       ...(hasBranchDirs ? [{ id: 'branches', label: '本群分支', node: <GroupBranches g={g} bare /> }] : []),
       ...(g.worktrees.length ? [{ id: 'copies', label: '工作副本', aux: '自动合并', node: <Worktrees g={g} /> }] : []),

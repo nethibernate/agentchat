@@ -1,16 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DEF_SCOPE_LABEL, isReservedName, memberDescription, mentionsAll, NAME_RULE, parseExplicitMentionNames, soleAwaitingAgent, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
+import { DEF_SCOPE_LABEL, FILE_LIMITS, isReservedName, memberDescription, mentionsAll, NAME_RULE, parseExplicitMentionNames, SAFE_IMAGE_MIMES, soleAwaitingAgent, type AgentDefInfo, type AgentModel, type Catalog, type Approval, type GroupDoc, type Member, type MemberDirPlan, type MemberEdits, type MemberSpec, type Message, type OwnerPolicy, type PermissionTier, type SkillInfo, type ToolCall, type WorktreeRemoval, type WorktreeUsage, type BranchOp, type BranchOpResult, type GroupBranch } from '@agentchat/shared';
 import { HttpError, type AgentRow, type DefSnapshot, type Store } from '../store.ts';
 import type { Hub } from '../hub.ts';
-import type { AgentAdapter, ApprovalRequest, UsageLimit } from './adapter.ts';
+import type { AgentAdapter, ApprovalRequest, TurnImage, UsageLimit } from './adapter.ts';
 import { GROUP_TOOL_PREFIX, summarizeTool, toolLabel } from './adapter.ts';
 import { groupTools, parseTextTools, READ_ONLY_TOOLS, runTextCall, TOOLS_REV, type AskSpec, type NewMemberSpec, type OwnerActions } from './group-tools.ts';
 import { renderPrompt, systemAppend } from './prompt.ts';
 import { repoName, type TreeOutcome } from './workspace.ts';
 import { runtimeKind } from './catalog.ts';
 import type { GroupToolServer } from './mcp-http.ts';
-import type { AgentHost, BranchQuery, DiffQuery, PermitHooks, PermitResult, PreparedTurn } from './host.ts';
+import type { AgentHost, BranchQuery, DiffQuery, PermitHooks, PermitResult, PreparedTurn, TurnFileRef } from './host.ts';
 import { samePath } from '../git/worktree.ts';
 import { LocalHost } from './local-host.ts';
 import { CAPTAIN_DEF, catalogLookup, ID_RULE, type DefinitionLibrary, type LibraryOpts, type ModelLookup, type NodeDefsSnapshot } from './library.ts';
@@ -976,11 +976,26 @@ export class AgentRunner {
       path: d.path, isGitRepo: d.isGitRepo, mode: d.mode, access: d.access ?? 'write', base: d.base, branch: d.branch, sparse: d.sparse ?? [],
     }));
     const skills = def?.skills ?? [];
+    const historyFileIds = new Set<string>();
+    for (const m of history) {
+      for (const a of m.meta.attachments ?? []) historyFileIds.add(a.id);
+    }
+    const turnFiles: TurnFileRef[] = this.store.listGroupFileRecords(groupId).map(f => ({
+      id: f.id,
+      name: f.name,
+      diskName: f.diskName,
+      mime: f.mime,
+      size: f.size,
+      sha256: f.sha256,
+      isImage: f.isImage,
+      required: historyFileIds.has(f.id),
+    }));
     let prepared: PreparedTurn;
     try {
       prepared = await this.host.prepare({
         group, me, dirs: turnDirs, runtime, readOnly: def?.snapshot.access === 'read', skills, permits: this.permits(groupId, memberId),
         docs: this.store.allDocs(groupId),
+        files: turnFiles,
       });
     } catch (e) {
       // e.g. its computer refused a folder, or a worktree could not be made: say so in the group.
@@ -1044,6 +1059,7 @@ export class AgentRunner {
         return '问题会附在你这条回复下面，并通知对方；回答会作为一条新消息 @ 你。现在在回复里说明背景，然后结束本轮。';
       },
       owner: isOwner ? this.ownerActions(groupId, me, projectDirs) : undefined,
+      filePaths: dirs.filePaths,
       // Feishu: lark-cli runs on the computer hosting this turn (with that user's login and cwd).
       lark: dirs.lark && prepared.runLark ? {
         cwd: dirs.cwd,
@@ -1063,6 +1079,45 @@ export class AgentRunner {
 
     const effDesc = memberDescription(agent);
     const promptDef = def?.snapshot ? { ...def.snapshot, description: effDesc } : undefined;
+    const filePaths = dirs.filePaths ?? {};
+    // Collect raster images for native multimodal input (capped at
+    // FILE_LIMITS.maxImagesPerTurn, preserving chronological order).
+    // On a fresh session (newly joined or reset), only inspect the triggering
+    // tail burst so older historical screenshots are not injected as current
+    // attachments (their local read-only paths stay in the text history).
+    const imageSources: Message[] = (() => {
+      if (!fresh) return history;
+      let lastIdx = -1;
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (history[i]!.kind === 'text') { lastIdx = i; break; }
+      }
+      if (lastIdx < 0) return [];
+      const tail = history[lastIdx]!;
+      let start = lastIdx;
+      while (start > 0) {
+        const prev = history[start - 1]!;
+        if (prev.kind !== 'text' || prev.senderId !== tail.senderId) break;
+        if (tail.createdAt - prev.createdAt > 120_000) break;
+        start--;
+      }
+      return history.slice(start, lastIdx + 1);
+    })();
+    const turnImages: TurnImage[] = [];
+    const seenImgIds = new Set<string>();
+    for (let i = imageSources.length - 1; i >= 0 && turnImages.length < FILE_LIMITS.maxImagesPerTurn; i--) {
+      const atts = imageSources[i]!.meta.attachments;
+      if (!atts?.length) continue;
+      for (let j = atts.length - 1; j >= 0 && turnImages.length < FILE_LIMITS.maxImagesPerTurn; j--) {
+        const a = atts[j]!;
+        if (!a.isImage || !SAFE_IMAGE_MIMES.has(a.mime) || a.size > FILE_LIMITS.maxImagePromptBytes) continue;
+        if (seenImgIds.has(a.id)) continue;
+        const localPath = filePaths[a.id];
+        if (!localPath) continue;
+        seenImgIds.add(a.id);
+        turnImages.push({ path: localPath, mime: a.mime, name: a.name });
+      }
+    }
+    turnImages.reverse();
     try {
       const events = prepared.run({
         model: agent.model ?? '',
@@ -1083,10 +1138,12 @@ export class AgentRunner {
           omitted,
           canReadFull, canAsk, goal: group.goal, decisions: group.decisions,
           docs: group.docs,
+          filePaths,
           where: this.whereMembers(members),
           collabFlow: group.collabFlow ? { phase: group.phase } : undefined,
           lark: !dirs.lark ? undefined : kind !== 'codex' || codexRev(4) ? 'tool' : 'restart',
         }),
+        ...(turnImages.length ? { images: turnImages } : {}),
         systemAppend: systemAppend(agent.name, promptDef, kind, !promptDef ? effDesc : undefined),
         resumeId: agent.sessionId,
         signal: abort.signal,

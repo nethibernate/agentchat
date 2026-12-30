@@ -1,4 +1,4 @@
-import { memberDescription, type Member } from '@agentchat/shared';
+import { attachmentSummary, memberDescription, type Member, type Message } from '@agentchat/shared';
 import type { Store } from '../store.ts';
 import type { Triage, TriageInput } from './triage.ts';
 
@@ -72,6 +72,10 @@ export class ListenScheduler {
     if (!triage) { this.deps.wakeListening(owner.id, ''); return; }
 
     const name = (id: string | null) => byId.get(id ?? '')?.name ?? '（已离开的成员）';
+    const bodyOf = (m: Message) => {
+      const att = m.meta.attachments?.length ? attachmentSummary(m.meta.attachments) : '';
+      return [m.body.trim(), att].filter(Boolean).join('\n');
+    };
     const input: TriageInput = {
       groupName: group.name,
       ownerName: owner.name,
@@ -85,8 +89,8 @@ export class ListenScheduler {
       })),
       tasks: group.tasks.filter(t => t.status !== 'done').map(t => `#${t.id} ${t.title}（${t.assigneeId ? name(t.assigneeId) : '未分配'}，${t.status}）`),
       earlier: store.messagesBefore(gid, fromId, 12).filter(m => m.kind === 'text' && m.status === 'done')
-        .map(m => ({ sender: name(m.senderId), ai: byId.get(m.senderId ?? '')?.kind === 'agent', body: m.body })),
-      fresh: fresh.map(m => ({ sender: name(m.senderId), body: m.body })),
+        .map(m => ({ sender: name(m.senderId), ai: byId.get(m.senderId ?? '')?.kind === 'agent', body: bodyOf(m) })),
+      fresh: fresh.map(m => ({ sender: name(m.senderId), body: bodyOf(m) })),
     };
     this.judging.get(gid)?.abort();
     const abort = new AbortController();

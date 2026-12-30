@@ -347,8 +347,16 @@ export function shellWritesReadOnly(
   writeRoots: string[],
   refRoots: string[],
   docsDir?: string,
+  filesDir?: string,
 ): string | null {
-  const roRoots = [...refRoots, ...(docsDir ? [docsDir] : [])];
+  // Strict read-only roots (ref repos & group docs) also block conservative
+  // inline-script literal path mentions; mirrored chat attachments (`filesDir`)
+  // are isolated 0o444 copies where AI agents legitimately run `python -c` /
+  // `node -e` (e.g. openpyxl / python-docx) to read binary .xlsx/.docx files,
+  // so `filesDir` still blocks explicit shell writes/deletes/redirections
+  // while letting inline readers flow through normal group permission policy.
+  const strictRoRoots = [...refRoots, ...(docsDir ? [docsDir] : [])];
+  const roRoots = [...strictRoRoots, ...(filesDir ? [filesDir] : [])];
   if (!roRoots.length) return null;
   const allRoots = [...writeRoots, ...roRoots];
   const hitIn = (raw: string, cwd: string | undefined, targets: string[]): string | null => {
@@ -426,8 +434,11 @@ export function shellWritesReadOnly(
       const hit = refHit(baseCwd, undefined);
       if (hit) return hit;
     }
-    if (/\b(?:rm|del|erase|rmdir|remove-item|rimraf|unlink|shred|clear-content|mv|move|move-item|cp|copy|copy-item|sed|perl|python|python3|py|node|deno|ruby|awk|tee|set-content|add-content|out-file|mkdir|touch|new-item|git|powershell|pwsh|bash|sh|zsh|cmd|xargs)\b/i.test(cmd)) {
+    if (/\b(?:rm|del|erase|rmdir|remove-item|rimraf|unlink|shred|clear-content|mv|move|move-item|cp|copy|copy-item|tee|set-content|add-content|out-file|mkdir|touch|new-item)\b/i.test(cmd)) {
       const hit = mentionsRo(cmd, baseCwd, roRoots);
+      if (hit) return hit;
+    } else if (/\b(?:sed|perl|python|python3|py|node|deno|ruby|awk|git|powershell|pwsh|bash|sh|zsh|cmd|xargs)\b/i.test(cmd)) {
+      const hit = mentionsRo(cmd, baseCwd, strictRoRoots);
       if (hit) return hit;
     }
     return null;
@@ -460,7 +471,7 @@ export function shellWritesReadOnly(
       || ((prog === 'node' || prog === 'deno') && args.some(a => a === '-e' || a === '--eval' || a === '-p' || a === '--print' || (prog === 'deno' && a === 'eval')));
     if (isInlineScript) {
       if (curCwd) { const hit = refHit(curCwd, undefined); if (hit) return hit; }
-      const hit = mentionsRo(s, curCwd, roRoots);
+      const hit = mentionsRo(s, curCwd, strictRoRoots);
       if (hit) return hit;
       continue;
     }

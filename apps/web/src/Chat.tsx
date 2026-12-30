@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import { canManageGroup, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, type Group, type GroupLimitDefaults, type Message } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
@@ -26,23 +26,63 @@ export function Chat({ groupId }: { groupId: string }) {
   const layout = useLayout();
   const [tab, setTab] = useState<Parameters<typeof Inspector>[0]['tab']>(null);
   const [jumpId, setJumpId] = useState<{ id: number; seq: number } | null>(null);
-  useEffect(() => { setTab(null); setJumpId(null); }, [groupId]);
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const dropHandlerRef = useRef<((files: File[]) => void) | null>(null);
+  useEffect(() => { setTab(null); setJumpId(null); setDragging(false); dragDepth.current = 0; }, [groupId]);
   const showDeck = layout.attention.includes('deck');
   const showPanel = layout.attention.includes('panel');
   // Themes with a crew bar keep compact approval buttons on the AI card, and also
   // surface full approvals & questions in the composer deck right in the chat eye-line.
   const crewDeck = layout.attention.includes('crew') && !showDeck && !showPanel && !layout.attention.includes('drawer');
 
+  const hasDragFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  const onDragEnter = (e: DragEvent) => {
+    if (!hasDragFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current++;
+    setDragging(true);
+  };
+  const onDragOver = (e: DragEvent) => {
+    if (!hasDragFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+  const onDragLeave = (e: DragEvent) => {
+    if (!dragging) return;
+    e.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  };
+  const onDrop = (e: DragEvent) => {
+    if (!hasDragFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    const list = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (list.length) dropHandlerRef.current?.(list);
+  };
+
   return (
     <>
       <main className={`chat head-${layout.groupHeader}`}>
         <GroupHeader g={g} messages={messages} onDrawer={() => setTab('todo')} />
         <div className="chat-body">
-          <div className="chat-col">
+          <div className={`chat-col ${dragging ? 'drag-over' : ''}`}
+            onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
             <Messages g={g} messages={messages} jumpId={jumpId} />
             {(showDeck || crewDeck) && <Deck g={g} />}
             {showPanel && <Panel g={g} />}
-            <Composer group={g} />
+            <Composer group={g} dropHandlerRef={dropHandlerRef} />
+            {dragging && (
+              <div className="chat-drop-overlay" aria-hidden="true">
+                <div className="chat-drop-box">
+                  <Icon name="upload" />
+                  <b>松开鼠标添加到聊天框</b>
+                  <small>文件原样发到群里，群成员可下载，AI 自动获得本机只读路径</small>
+                </div>
+              </div>
+            )}
           </div>
           {side?.kind === 'diff' && messages ? (
             <aside className="side-panel wide">

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { ACTIVITY_EVERY_MS, epochMs, GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type CompactRequest, type CompactResult, type TurnRequest } from './adapter.ts';
@@ -172,9 +173,13 @@ class CodexTurn {
     const sandboxPolicy = req.fullAccess ? { type: 'dangerFullAccess' } : this.writable.length
       ? { type: 'workspaceWrite', writableRoots: this.writable, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
       : { type: 'readOnly', networkAccess: false };
+    const input: Record<string, unknown>[] = [{ type: 'text', text: req.prompt, text_elements: [] }];
+    for (const img of req.images ?? []) {
+      if (existsSync(img.path)) input.push({ type: 'localImage', path: img.path });
+    }
     const started = await rpc.request<{ turn: { id: string } }>('turn/start', {
       threadId: this.threadId,
-      input: [{ type: 'text', text: req.prompt, text_elements: [] }],
+      input,
       cwd: this.cwd,
       sandboxPolicy,
       approvalsReviewer: 'user',

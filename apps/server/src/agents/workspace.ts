@@ -24,7 +24,8 @@ export interface TurnDirs {
   warnings: string[];
   editsAllowed: boolean;                        // false: every dir is read-only this turn
   docsDir?: string;                            // the read-only mirror of the group's documents
-  readRoots?: string[];                         // more folders the agent may read without asking (refRoots, skills, docs)
+  filesDir?: string;                           // the read-only mirror of the group's chat file attachments
+  readRoots?: string[];                         // more folders the agent may read without asking (refRoots, skills, docs, files)
 }
 
 export type TreeOutcome = MergeOutcome & { tree: Tree };
@@ -155,15 +156,19 @@ export class AgentWorkspaces {
   autoDecide(d: TurnDirs, req: ApprovalRequest, canEdit = true): { allow: boolean; message?: string } | null {
     const writeRoots = [...d.trees.map(t => t.path), ...d.owned];
     // Shell commands: block direct writes/deletes/redirections targeting read-only
-    // reference directories or the mirrored group docs folder.
-    if (/^(Bash|PowerShell)$/i.test(req.tool) && (d.refRoots.length || d.docsDir)) {
+    // reference directories, mirrored group docs, or mirrored chat attachments.
+    if (/^(Bash|PowerShell)$/i.test(req.tool) && (d.refRoots.length || d.docsDir || d.filesDir)) {
       const cmd = typeof req.input.command === 'string' ? req.input.command : '';
       const cmdCwd = typeof req.input.cwd === 'string' && req.input.cwd ? req.input.cwd : d.cwds[0];
-      const hit = cmd ? shellWritesReadOnly(cmd, cmdCwd, writeRoots, d.refRoots, d.docsDir) : null;
+      const hit = cmd ? shellWritesReadOnly(cmd, cmdCwd, writeRoots, d.refRoots, d.docsDir, d.filesDir) : null;
       if (hit) {
-        return d.docsDir && key(hit) === key(d.docsDir)
-          ? { allow: false, message: '这是本群共享资料的只读副本，改了不会生效。要改资料请用 write_doc 工具（写明改了什么），改完群里的人会看到。' }
-          : { allow: false, message: '这是只读参考目录，不能通过命令修改或删除。如需改动这里的源码或配置，请在群里 @ 负责该仓库的成员来做。' };
+        if (d.docsDir && key(hit) === key(d.docsDir)) {
+          return { allow: false, message: '这是本群共享资料的只读副本，改了不会生效。要改资料请用 write_doc 工具（写明改了什么），改完群里的人会看到。' };
+        }
+        if (d.filesDir && key(hit) === key(d.filesDir)) {
+          return { allow: false, message: '这是本群聊天附件的只读副本，不能修改或删除。' };
+        }
+        return { allow: false, message: '这是只读参考目录，不能通过命令修改或删除。如需改动这里的源码或配置，请在群里 @ 负责该仓库的成员来做。' };
       }
     }
     const raw = req.input.file_path ?? req.input.notebook_path ?? req.input.path ?? req.blockedPath;
@@ -173,6 +178,9 @@ export class AgentWorkspaces {
     if (this.protectedPaths.some(p => inside(raw, p))) return { allow: false, message: '这是 AgentChat 自己的数据（群聊记录、账号、会话），不能读写。' };
     if (d.docsDir && inside(raw, d.docsDir) && !READ_TOOLS.test(req.tool)) {
       return { allow: false, message: '这是本群共享资料的只读副本，改了不会生效。要改资料请用 write_doc 工具（写明改了什么），改完群里的人会看到。' };
+    }
+    if (d.filesDir && inside(raw, d.filesDir) && !READ_TOOLS.test(req.tool)) {
+      return { allow: false, message: '这是本群聊天附件的只读副本，不能修改或删除。' };
     }
     if (READ_TOOLS.test(req.tool)) {
       const roots = [

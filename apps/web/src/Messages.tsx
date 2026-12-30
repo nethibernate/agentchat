@@ -1,6 +1,6 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { memberDescription, mentionsAll, parseExplicitMentionNames, soleAwaitingAgent, type Group, type Member, type Message } from '@agentchat/shared';
-import { api } from './api.ts';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type MutableRefObject } from 'react';
+import { FILE_LIMITS, formatBytes, memberDescription, mentionsAll, parseExplicitMentionNames, soleAwaitingAgent, type FileAttachment, type Group, type GroupFileInfo, type Member, type Message } from '@agentchat/shared';
+import { api, uploadGroupFile } from './api.ts';
 import { actions, clientOf, useStore } from './store.ts';
 import { RichText } from './RichText.tsx';
 import { StepsLine } from './Process.tsx';
@@ -23,6 +23,124 @@ const EMPTY_NAMES: string[] = [];
 
 function Body({ text, names }: { text: string; names: string[] }) {
   return <RichText text={text} mentions={names} />;
+}
+
+export const fileDownloadUrl = (groupId: string, fileId: string, inline = false) =>
+  `/api/groups/${encodeURIComponent(groupId)}/files/${encodeURIComponent(fileId)}${inline ? '?inline=1' : ''}`;
+
+export function fileExtLabel(name: string): string {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot >= name.length - 1) return 'FILE';
+  return name.slice(dot + 1, dot + 7).toUpperCase();
+}
+
+export function ImageLightbox({ src, name, size, downloadHref, onClose }: {
+  src: string; name: string; size?: number; downloadHref: string; onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return (
+    <div className="att-lightbox" onClick={onClose} role="dialog" aria-label={name}>
+      <div className="att-lightbox-bar" onClick={e => e.stopPropagation()}>
+        <span className="att-lightbox-name" title={name}>{name}{size !== undefined && <small> · {formatBytes(size)}</small>}</span>
+        <a className="btn ghost sm" href={downloadHref} download={name}><Icon name="download" />下载原图</a>
+        <button type="button" className="icon-btn" title="关闭 (Esc)" onClick={onClose}><Icon name="x" /></button>
+      </div>
+      <img className="att-lightbox-img" src={src} alt={name} onClick={e => e.stopPropagation()} />
+    </div>
+  );
+}
+
+function AttachmentList({ groupId, attachments, existingFileIds }: {
+  groupId: string; attachments: FileAttachment[]; existingFileIds: Set<string> | null;
+}) {
+  const [zoom, setZoom] = useState<FileAttachment | null>(null);
+  const [broken, setBroken] = useState<Record<string, true>>({});
+  const images = attachments.filter(a => a.isImage);
+  const others = attachments.filter(a => !a.isImage);
+  return (
+    <>
+      {images.length > 0 && (
+        <div className="att-images">
+          {images.map(a => {
+            const gone = !!existingFileIds && !existingFileIds.has(a.id);
+            const inlineUrl = fileDownloadUrl(groupId, a.id, true);
+            const dlUrl = fileDownloadUrl(groupId, a.id, false);
+            if (gone || broken[a.id]) {
+              return (
+                <div key={a.id} className="att-img-card deleted" title={gone ? '该图片已删除' : '图片无法加载'}>
+                  <div className="att-img-gone">
+                    <Icon name="image" />
+                    <span>{gone ? '图片已删除' : '图片无法加载'}</span>
+                  </div>
+                  <div className="att-img-foot">
+                    <span title={a.name}>{a.name}</span>
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <div key={a.id} className="att-img-card">
+                <button type="button" className="att-img-btn" title={`查看原图：${a.name}`} onClick={() => setZoom(a)}>
+                  <img
+                    className="att-img-thumb"
+                    src={inlineUrl}
+                    alt={a.name}
+                    loading="lazy"
+                    onError={() => setBroken(prev => (prev[a.id] ? prev : { ...prev, [a.id]: true }))}
+                  />
+                </button>
+                <div className="att-img-foot">
+                  <span title={a.name}>{a.name}</span>
+                  <a href={dlUrl} download={a.name} title={`下载 ${a.name}`} onClick={e => e.stopPropagation()}><Icon name="download" /></a>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {others.length > 0 && (
+        <div className="att-files">
+          {others.map(a => {
+            const gone = !!existingFileIds && !existingFileIds.has(a.id);
+            if (gone) {
+              return (
+                <div key={a.id} className="att-file deleted" title={`文件已删除：${a.name}`}>
+                  <span className="att-ext">{fileExtLabel(a.name)}</span>
+                  <span className="att-file-meta">
+                    <b>{a.name}</b>
+                    <small>{formatBytes(a.size)} · 已删除</small>
+                  </span>
+                </div>
+              );
+            }
+            return (
+              <a key={a.id} className="att-file" href={fileDownloadUrl(groupId, a.id, false)} download={a.name} title={`点击下载 ${a.name}（${formatBytes(a.size)}）`}>
+                <span className="att-ext">{fileExtLabel(a.name)}</span>
+                <span className="att-file-meta">
+                  <b>{a.name}</b>
+                  <small>{formatBytes(a.size)}</small>
+                </span>
+                <Icon name="download" className="att-dl" />
+              </a>
+            );
+          })}
+        </div>
+      )}
+      {zoom && (!existingFileIds || existingFileIds.has(zoom.id)) && (
+        <ImageLightbox
+          src={fileDownloadUrl(groupId, zoom.id, true)}
+          name={zoom.name}
+          size={zoom.size}
+          downloadHref={fileDownloadUrl(groupId, zoom.id, false)}
+          onClose={() => setZoom(null)}
+        />
+      )}
+    </>
+  );
 }
 
 export function Messages({ g, messages, jumpId }: { g: Group; messages: Message[] | undefined; jumpId?: { id: number; seq: number } | null }) {
@@ -88,6 +206,12 @@ export function Messages({ g, messages, jumpId }: { g: Group; messages: Message[
   };
 
   const membersById = new Map(g.members.map(x => [x.id, x]));
+  // When the group's committed file list is below the 500-row cap, use it to
+  // immediately grey out attachments deleted from the Inspector.
+  const existingFileIds = useMemo(
+    () => (g.files !== undefined && g.files.length < 500 ? new Set(g.files.map(f => f.id)) : null),
+    [g.files],
+  );
   return (
     <>
       <section className={`messages layout-${style}`} ref={box} onScroll={onScroll}>
@@ -114,6 +238,7 @@ export function Messages({ g, messages, jumpId }: { g: Group; messages: Message[
               isOwnerMsg={!!sender?.id && sender.id === g.ownerId}
               names={names}
               hit={highlightId === m.id}
+              existingFileIds={m.meta.attachments?.length ? existingFileIds : null}
             />
           );
         })}
@@ -139,6 +264,7 @@ interface MessageViewProps {
   isOwnerMsg: boolean;
   names: string[];
   hit: boolean;
+  existingFileIds: Set<string> | null;
 }
 
 const sameSender = (a?: Member, b?: Member) =>
@@ -146,7 +272,7 @@ const sameSender = (a?: Member, b?: Member) =>
 
 const sameStrings = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender: rawSender, clientLabel, isOwnerMsg, names, hit }: MessageViewProps) {
+const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender: rawSender, clientLabel, isOwnerMsg, names, hit, existingFileIds }: MessageViewProps) {
   if (m.kind === 'system') {
     if (m.meta.merge?.files.length) {
       return <div className={`sys-merge${hit ? ' hit' : ''}`} data-msg-id={m.id}><MergeCard m={m} g={g} onOpen={file => actions.showSide({ kind: 'diff', id: m.id, file })} /></div>;
@@ -172,13 +298,15 @@ const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender:
       {m.meta.durationMs !== undefined && <span className="cost">{Math.round(m.meta.durationMs / 1000)}s</span>}
     </>
   );
+  const atts = m.meta.attachments;
   const content = (
     <>
-      {(m.body || !streaming) && (
+      {(m.body || (!streaming && !atts?.length)) && (
         <div className="bubble" data-quote={m.status === 'done' ? m.id : undefined}>
           <Body text={m.body} names={names} />{streaming && <span className="caret" />}
         </div>
       )}
+      {atts && atts.length > 0 && <AttachmentList groupId={m.groupId} attachments={atts} existingFileIds={existingFileIds} />}
       {streaming && !m.body && <div className="typing"><i /><i /><i /> 思考中</div>}
       {m.meta.question && m.status === 'done' && <QuestionCard q={m.meta.question} messageId={m.id} g={g} />}
       <StepsLine m={m} onOpen={() => actions.showSide({ kind: 'reply', id: m.id })} />
@@ -228,7 +356,7 @@ const MessageView = memo(function MessageView({ m, g, style, mine, cont, sender:
     </div>
   );
 }, (a, b) => {
-  if (a.m !== b.m || a.mine !== b.mine || a.cont !== b.cont || a.style !== b.style || a.isOwnerMsg !== b.isOwnerMsg || a.hit !== b.hit || a.clientLabel !== b.clientLabel) return false;
+  if (a.m !== b.m || a.mine !== b.mine || a.cont !== b.cont || a.style !== b.style || a.isOwnerMsg !== b.isOwnerMsg || a.hit !== b.hit || a.clientLabel !== b.clientLabel || a.existingFileIds !== b.existingFileIds) return false;
   if (!sameSender(a.sender, b.sender) || !sameStrings(a.names, b.names)) return false;
   // Interactive cards depend on live group members/state.
   if (a.m.meta.question?.state === 'pending' || a.m.meta.merge?.files.length) return a.g === b.g;
@@ -284,7 +412,42 @@ const ALL_OPTION = { id: '@all', name: 'all' } as const;
 const isAll = (m: Member | typeof ALL_OPTION): m is typeof ALL_OPTION => m === ALL_OPTION;
 const MAX_BODY = 20_000;  // the server refuses longer messages
 
-export function Composer({ group }: { group: Group }) {
+interface PendingUpload {
+  localId: string;
+  name: string;
+  size: number;
+  previewUrl?: string;
+  progress: number;
+  status: 'uploading' | 'done' | 'error';
+  file?: GroupFileInfo;
+  error?: string;
+}
+
+export function uniqueFileName(base: string, used: Set<string>): string {
+  if (!used.has(base)) { used.add(base); return base; }
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : '';
+  let n = 2;
+  let candidate = `${stem}-${n}${ext}`;
+  while (used.has(candidate)) { n++; candidate = `${stem}-${n}${ext}`; }
+  used.add(candidate);
+  return candidate;
+}
+
+function pastedFileName(f: File, used?: Set<string>): string {
+  const raw = f.name?.trim();
+  if (!/^image\//i.test(f.type)) return raw || 'file';
+  if (raw && !/^image\.(png|jpe?g|webp|gif)$/i.test(raw)) return raw;
+  const ext = f.type === 'image/jpeg' ? 'jpg' : f.type === 'image/webp' ? 'webp' : f.type === 'image/gif' ? 'gif' : 'png';
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const base = `截图-${stamp}.${ext}`;
+  return used ? uniqueFileName(base, used) : base;
+}
+
+export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerRef?: MutableRefObject<((files: File[]) => void) | null> }) {
   const me = useStore(s => s.me)!;
   useStore(s => s.catalog);
   // The draft lives in the store, per group: it survives switching groups, and quotes land in it.
@@ -295,7 +458,35 @@ export function Composer({ group }: { group: Group }) {
   const [query, setQuery] = useState<string | null>(null);
   const [idx, setIdx] = useState(0);
   const [sending, setSending] = useState(false);
+  const [pending, setPending] = useState<PendingUpload[]>([]);
+  const [uploadNote, setUploadNote] = useState('');
   const ta = useRef<HTMLTextAreaElement>(null);
+  const fileIn = useRef<HTMLInputElement>(null);
+  const groupIdRef = useRef(group.id);
+  const pendingRef = useRef<PendingUpload[]>(pending);
+  const uploadAbortsRef = useRef(new Map<string, AbortController>());
+  const removedIdsRef = useRef(new Set<string>());
+  pendingRef.current = pending;
+
+  // Abort in-flight uploads, revoke preview URLs, and clean up unsent drafts on group switch or unmount.
+  useEffect(() => {
+    const gid = group.id;
+    groupIdRef.current = gid;
+    setUploadNote('');
+    return () => {
+      for (const ctrl of uploadAbortsRef.current.values()) ctrl.abort();
+      uploadAbortsRef.current.clear();
+      removedIdsRef.current.clear();
+      const stale = pendingRef.current;
+      pendingRef.current = [];
+      for (const p of stale) {
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+        if (p.file) void api('DELETE', `/api/groups/${gid}/files/${p.file.id}?draft=1`).catch(() => {});
+      }
+      setPending([]);
+    };
+  }, [group.id]);
+
   useEffect(() => {
     const el = ta.current;
     if (!focusSeq || !el) return;
@@ -304,6 +495,95 @@ export function Composer({ group }: { group: Group }) {
     el.selectionStart = el.selectionEnd = el.value.length;
     el.scrollTop = el.scrollHeight;
   }, [focusSeq]);
+
+  const addFiles = (rawList: File[]) => {
+    if (!rawList.length) return;
+    setUploadNote('');
+    const gid = group.id;
+    const currentCount = pendingRef.current.filter(p => p.status !== 'error').length;
+    const room = Math.max(0, FILE_LIMITS.maxPerMessage - currentCount);
+    if (room === 0) {
+      setUploadNote(`单条消息最多附带 ${FILE_LIMITS.maxPerMessage} 个文件`);
+      return;
+    }
+    const chosen = rawList.slice(0, room);
+    if (rawList.length > room) {
+      setUploadNote(`单条消息最多附带 ${FILE_LIMITS.maxPerMessage} 个文件，已选取前 ${room} 个`);
+    }
+    const usedNames = new Set(pendingRef.current.map(p => p.name));
+    for (const file of chosen) {
+      const displayName = pastedFileName(file, usedNames);
+      const localId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      if (file.size > FILE_LIMITS.maxBytes) {
+        setPending(prev => [...prev, {
+          localId, name: displayName, size: file.size, progress: 0, status: 'error',
+          error: `超过 ${Math.round(FILE_LIMITS.maxBytes / (1024 * 1024))} MB 上限`,
+        }]);
+        continue;
+      }
+      const previewUrl = /^image\/(png|jpeg|gif|webp)$/i.test(file.type) ? URL.createObjectURL(file) : undefined;
+      const ctrl = new AbortController();
+      uploadAbortsRef.current.set(localId, ctrl);
+      setPending(prev => [...prev, { localId, name: displayName, size: file.size, previewUrl, progress: 0, status: 'uploading' }]);
+      uploadGroupFile(gid, file, displayName, pct => {
+        if (groupIdRef.current !== gid || removedIdsRef.current.has(localId)) return;
+        setPending(prev => prev.map(p => (p.localId === localId ? { ...p, progress: pct } : p)));
+      }, ctrl.signal).then(uploaded => {
+        uploadAbortsRef.current.delete(localId);
+        if (groupIdRef.current !== gid || removedIdsRef.current.has(localId)) {
+          removedIdsRef.current.delete(localId);
+          void api('DELETE', `/api/groups/${gid}/files/${uploaded.id}?draft=1`).catch(() => {});
+          return;
+        }
+        setPending(prev => prev.map(p => (p.localId === localId ? { ...p, status: 'done', progress: 100, file: uploaded, name: uploaded.name } : p)));
+      }).catch(err => {
+        uploadAbortsRef.current.delete(localId);
+        if (groupIdRef.current !== gid || removedIdsRef.current.has(localId)) {
+          removedIdsRef.current.delete(localId);
+          return;
+        }
+        setPending(prev => prev.map(p => (p.localId === localId ? { ...p, status: 'error', error: String((err as Error)?.message ?? '上传失败') } : p)));
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!dropHandlerRef) return;
+    dropHandlerRef.current = addFiles;
+    return () => { dropHandlerRef.current = null; };
+  });
+
+  const removePending = (item: PendingUpload) => {
+    removedIdsRef.current.add(item.localId);
+    uploadAbortsRef.current.get(item.localId)?.abort();
+    uploadAbortsRef.current.delete(item.localId);
+    if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    setPending(prev => prev.filter(p => p.localId !== item.localId));
+    if (item.file) {
+      void api('DELETE', `/api/groups/${group.id}/files/${item.file.id}?draft=1`).catch(() => {});
+    }
+  };
+
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.files?.length) {
+      for (const f of Array.from(dt.files)) files.push(f);
+    } else if (dt.items?.length) {
+      for (const it of Array.from(dt.items)) {
+        if (it.kind === 'file') {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (!files.length) return;
+    // If clipboard only has files/images (no plain text), prevent bogus text paste.
+    if (!dt.getData('text/plain')) e.preventDefault();
+    addFiles(files);
+  };
+
   const others = group.members.filter(m => m.userId !== me.id);
   const mq = query?.toLowerCase() ?? '';
   const showAll = query !== null && others.length > 1 && (['all', '所有人'].some(w => w.startsWith(mq)));
@@ -332,13 +612,32 @@ export function Composer({ group }: { group: Group }) {
     setQuery('');
     requestAnimationFrame(() => { el.focus(); el.selectionStart = el.selectionEnd = pos + insert.length; });
   };
+  const uploadingCount = pending.filter(p => p.status === 'uploading').length;
+  const readyFiles = pending.filter(p => p.status === 'done' && p.file);
+  const canSend = (text.trim().length > 0 || readyFiles.length > 0) && uploadingCount === 0 && !sending && text.trim().length <= MAX_BODY;
+
   const send = async () => {
+    const gid = group.id;
     const body = text.trim();
-    if (!body || sending || body.length > MAX_BODY) return;
+    if (!canSend) return;
     setSending(true);
-    try { await api('POST', `/api/groups/${group.id}/messages`, { body }); actions.setDraft(group.id, ''); }
-    catch (e) { alert((e as Error).message); }
-    finally { setSending(false); ta.current?.focus(); }
+    try {
+      const attachmentIds = readyFiles.map(p => p.file!.id);
+      await api('POST', `/api/groups/${gid}/messages`, { body, ...(attachmentIds.length ? { attachmentIds } : {}) });
+      actions.setDraft(gid, '');
+      if (groupIdRef.current === gid) {
+        setUploadNote('');
+        const prev = pendingRef.current;
+        pendingRef.current = [];
+        for (const p of prev) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+        setPending([]);
+      }
+    } catch (e) {
+      alert((e as Error).message);
+    } finally {
+      setSending(false);
+      if (groupIdRef.current === gid) ta.current?.focus();
+    }
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return; // let the IME finish Chinese input
@@ -376,7 +675,7 @@ export function Composer({ group }: { group: Group }) {
   const addressedAgents = draftAll ? agents : agents.filter(a => draftNames!.has(a.name));
   const addressedHumans = draftAll ? humans.filter(h => h.userId !== me.id) : humans.filter(h => draftNames!.has(h.name));
   const addressedAny = addressedAgents.length > 0 || addressedHumans.length > 0;
-  const noOneHears = !owner && !sole && !awaiting && agents.length > 0 && text.trim() !== '' && !addressedAny;
+  const noOneHears = !owner && !sole && !awaiting && agents.length > 0 && (text.trim() !== '' || readyFiles.length > 0) && !addressedAny;
   const hint = !agents.length ? '群里还没有 AI，点顶部「添加成员」拉 AI 进来'
     : addressedAgents.length > 0 ? (
       addressedAgents.length === agents.length && agents.length > 2
@@ -423,15 +722,50 @@ export function Composer({ group }: { group: Group }) {
         </div>
       )}
       <div className="composer-box">
+        <input
+          ref={fileIn}
+          type="file"
+          multiple
+          hidden
+          onChange={e => {
+            const list = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = '';
+            addFiles(list);
+          }}
+        />
+        {pending.length > 0 && (
+          <div className="composer-atts">
+            {pending.map(p => (
+              <div key={p.localId} className={`composer-att-chip ${p.status}`}>
+                {p.previewUrl
+                  ? <img className="composer-att-thumb" src={p.previewUrl} alt={p.name} />
+                  : <span className="att-ext sm">{fileExtLabel(p.name)}</span>}
+                <div className="composer-att-info">
+                  <b title={p.name}>{p.name}</b>
+                  <small>
+                    {p.status === 'uploading' ? `上传中 ${p.progress}%`
+                      : p.status === 'error' ? (p.error ?? '上传失败')
+                      : formatBytes(p.size)}
+                  </small>
+                  {p.status === 'uploading' && <span className="composer-att-bar"><i style={{ width: `${p.progress}%` }} /></span>}
+                </div>
+                <button type="button" className="icon-btn composer-att-rm" title="移除" onClick={() => removePending(p)}><Icon name="x" /></button>
+              </div>
+            ))}
+          </div>
+        )}
+        {uploadNote && <div className="composer-att-note">{uploadNote}</div>}
         <span className="prompt-mark" aria-hidden="true">›</span>
-        <textarea ref={ta} rows={text.includes('\n') ? 5 : 2} value={text} placeholder={`发送给 ${group.name}，@ 指定成员`}
+        <textarea ref={ta} rows={text.includes('\n') ? 5 : 2} value={text} placeholder={`发送给 ${group.name}，@ 指定成员，支持拖拽或粘贴文件`}
           aria-label="输入消息"
+          onPaste={onPaste}
           onChange={e => { setText(e.target.value); updateQuery(e.target); }} onKeyDown={onKey} onClick={e => updateQuery(e.currentTarget)} />
         <div className="composer-foot">
-          <button className="icon-btn" title="@ 成员" onClick={startMention}><Icon name="at" /></button>
-          <span className="composer-hint">{hint}</span>
+          <button type="button" className="icon-btn" title="@ 成员" onClick={startMention}><Icon name="at" /></button>
+          <button type="button" className="icon-btn" title="发送文件或图片（支持拖拽 / Ctrl+V 贴图，单文件最大 50 MB）" onClick={() => fileIn.current?.click()}><Icon name="paperclip" /></button>
+          <span className="composer-hint">{uploadingCount > 0 ? `正在上传 ${uploadingCount} 个文件…` : hint}</span>
           <span className="composer-keys"><kbd>Enter</kbd> 发送 <kbd>Shift+Enter</kbd> 换行</span>
-          <button className="btn primary send" onClick={send} disabled={!text.trim() || sending || text.trim().length > MAX_BODY}><Icon name="send" />发送</button>
+          <button className="btn primary send" onClick={send} disabled={!canSend}><Icon name="send" />发送</button>
         </div>
       </div>
       {text.length > MAX_BODY * 0.9 && (

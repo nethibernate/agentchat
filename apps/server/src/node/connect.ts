@@ -1,8 +1,9 @@
 import { createServer } from 'node:http';
+import { createWriteStream, existsSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import type { PermissionTier } from '@agentchat/shared';
+import { FILE_LIMITS, type PermissionTier } from '@agentchat/shared';
 import type { AgentAdapter } from '../agents/adapter.ts';
 import { AcpAdapter, ACP_AGENTS } from '../agents/acp.ts';
 import { ApiAdapter } from '../agents/api.ts';
@@ -79,12 +80,38 @@ export async function connectNode(link: NodeLink): Promise<{ stop(): void }> {
     overrides: () => prefs.getTagOverrides(),
   });
   const adapters = nodeAdapters(link.dataDir, catalog);
+  const hubOrigin = link.hub.replace(/\/+$/, '');
+  const fetchFile = async (groupId: string, fileId: string, destTmpPath: string): Promise<void> => {
+    const url = `${hubOrigin}/api/node/groups/${encodeURIComponent(groupId)}/files/${encodeURIComponent(fileId)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'error',
+      headers: { authorization: `Bearer ${link.token}` },
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!res.ok || !res.body) throw new Error(`下载群文件失败 (${res.status})`);
+    const ws = createWriteStream(destTmpPath);
+    let written = 0;
+    try {
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        written += chunk.byteLength;
+        if (written > FILE_LIMITS.maxBytes) throw new Error('文件超过体积上限');
+        if (!ws.write(chunk)) await new Promise<void>(r => ws.once('drain', r));
+      }
+      await new Promise<void>((r, rej) => { ws.on('error', rej); ws.on('finish', r); ws.end(); });
+    } catch (err) {
+      ws.destroy();
+      try { if (existsSync(destTmpPath)) unlinkSync(destTmpPath); } catch { /* ignore */ }
+      throw err;
+    }
+  };
   const agent = new NodeAgent({
     adapters, catalog, dataDir: link.dataDir, worktreeRoot: join(link.dataDir, 'wt'),
     defsDir,
     mcp: link.mcp ?? await localMcp(),
     allowedDirs: link.allowedDirs, ceiling: link.ceiling,
     triage: () => buildLocalTriage(catalog, adapters, prefs.getListenModel()),
+    fetchFile,
   });
   const report = link.onState ?? (() => {});
   let wait = 1000;

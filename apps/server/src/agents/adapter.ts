@@ -26,6 +26,14 @@ export const GROUP_TOOL_PREFIX = 'mcp__agentchat__';
 // Runtimes report { type: 'activity' } at most this often.
 export const ACTIVITY_EVERY_MS = 5000;
 
+// A local raster image attached to this turn's new messages, passed natively
+// to runtimes that support multimodal prompt input alongside its local path.
+export interface TurnImage {
+  path: string;               // absolute path on the executing computer's disk (read-only mirror)
+  mime: string;               // 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'
+  name: string;               // display filename
+}
+
 export interface TurnRequest {
   runtime: Runtime;
   model: string;
@@ -35,6 +43,7 @@ export interface TurnRequest {
   writableDirs: string[];     // dirs this agent may write without asking (its worktrees, dirs it holds); [] when !editsAllowed
   fullAccess?: boolean;       // the group lets everything through: no sandbox limits on top of AgentChat's rules
   prompt: string;             // this turn's new group messages
+  images?: TurnImage[];       // raster images from this turn's new messages (native multimodal passthrough)
   systemAppend: string;       // stable instructions for this member
   resumeId: string | null;    // runtime session to continue
   signal: AbortSignal;        // aborted when a person presses stop

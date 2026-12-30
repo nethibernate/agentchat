@@ -1,4 +1,4 @@
-import type { Group, GroupFolder, Message, ThemeLayout } from '@agentchat/shared';
+import { attachmentSummary, type Group, type GroupFolder, type Message, type ThemeLayout } from '@agentchat/shared';
 import { actions, useStore } from './store.ts';
 import { plainLine } from './RichText.tsx';
 import { InboxRow, itemsOf } from './Attention.tsx';
@@ -23,7 +23,10 @@ export function preview(g: Group, m: Message | null): string {
   if (!m) return '';
   if (m.kind === 'system') return plainLine(m.body).replace(/^[⚠⏸⏳⏰✅🔀🚀📌👑🎯]️?\s*/u, '');
   const who = g.members.find(x => x.id === m.senderId)?.name ?? '已退出';
-  return `${who}：${m.status === 'error' ? '出错 · ' : ''}${plainLine(m.body)}`;
+  const text = plainLine(m.body);
+  const att = m.meta.attachments?.length ? attachmentSummary(m.meta.attachments) : '';
+  const summary = [text, att].filter(Boolean).join(' ');
+  return `${who}：${m.status === 'error' ? '出错 · ' : ''}${summary}`;
 }
 
 // What the list says under a group's name: what waits for me first, else who is working, else the last message.

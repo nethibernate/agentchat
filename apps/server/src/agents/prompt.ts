@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { COLLAB_PHASES, memberDescription, PERMISSION_TIERS, phaseName, type Decision, type GroupDocInfo, type Member, type Message, type OwnerPolicy, type PermissionTier, type Task } from '@agentchat/shared';
+import { attachmentSummary, COLLAB_PHASES, formatAttachmentLines, memberDescription, PERMISSION_TIERS, phaseName, type Decision, type GroupDocInfo, type Member, type Message, type OwnerPolicy, type PermissionTier, type Task } from '@agentchat/shared';
 
 const PERMISSION_LINE: Record<PermissionTier, string> = {
   readonly: '只能读文件和运行只读命令，不能修改文件。',
@@ -107,6 +107,7 @@ export interface PromptContext {
   canAsk?: boolean;                  // the member has ask_human this turn
   lark?: 'tool' | 'restart';         // lark_cli: the member has it / its Codex thread predates it
   docs?: GroupDocInfo[];             // group shared documents (available in any group)
+  filePaths?: Record<string, string>; // chat file attachment id → absolute read-only path on this AI's computer
   // memberId → whose AI it is, which computer, which folders and mode (shown to the owner)
   where?: Map<string, string>;
   collabFlow?: { phase: number };    // optional 4-phase collaboration flow
@@ -139,25 +140,33 @@ function questionNote(m: Message, name: (id: string | null) => string): string {
   return `\n（提问 ${q.toIds.map(name).join('、')}：${q.question}${opts}。${state}）`;
 }
 
+function attachmentLines(m: Message, filePaths?: Record<string, string>): string {
+  return m.meta.attachments?.length ? formatAttachmentLines(m.meta.attachments, filePaths) : '';
+}
+
 function historyLines(c: PromptContext, name: (id: string | null) => string, isHuman: (id: string | null) => boolean): string[] {
   // Approval requests are not part of the history: each AI learns the outcome
   // of its own request from the tool result.
   const items = c.history.filter(m => !m.meta.approval).map(m => ({
     m,
     body: m.body + questionNote(m, name),
+    attachments: attachmentLines(m, c.filePaths),
+    attShort: m.meta.attachments?.length ? attachmentSummary(m.meta.attachments) : '',
     head: `[#${m.id} ${m.kind === 'system' ? '系统' : name(m.senderId)}]: `,
     priority: m.kind !== 'system' && (m.mentions.includes(c.me.id) || isHuman(m.senderId)),
   }));
   const more = (m: Message, body: string) => (c.canReadFull ? `…（共 ${body.length} 字，全文用 ${tag('read_message')} #${m.id}）` : `…（共 ${body.length} 字，后面省略）`);
   const level: ('full' | 'short' | 'line')[] = items.map(x => (x.priority ? 'full' : 'short'));
   const render = (i: number) => {
-    const { m, head, body } = items[i]!;
+    const { m, head, body, attachments, attShort } = items[i]!;
     if (level[i] === 'line') {
-      const flat = body.replace(/\s+/g, ' ').trim();
-      return head + (flat.length > HISTORY.oneLine ? flat.slice(0, HISTORY.oneLine) + '…' : flat);
+      const base = [body.replace(/\s+/g, ' ').trim(), attShort].filter(Boolean).join(' ');
+      return head + (base.length > HISTORY.oneLine ? base.slice(0, HISTORY.oneLine) + '…' : base);
     }
     const cap = level[i] === 'full' ? HISTORY.full : HISTORY.short;
-    return head + (body.length > cap ? body.slice(0, cap) + more(m, body) : body);
+    const clipped = body.length > cap ? body.slice(0, cap) + more(m, body) : body;
+    if (!attachments) return head + clipped;
+    return head + (clipped ? `${clipped}\n${attachments}` : attachments);
   };
   const lines = items.map((_, i) => render(i));
   let total = lines.reduce((n, l) => n + l.length, 0);

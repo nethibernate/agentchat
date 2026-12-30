@@ -23,6 +23,7 @@ export interface ApiModelConfig {
   model: string;         // model id sent to the API
   provider?: string;
   efforts?: string[];    // sent as reasoning_effort when set
+  vision?: boolean;      // true when this OpenAI-compatible model accepts image_url content blocks
   price?: ModelPrice;    // optional USD per 1M tokens for budget tracking
   contextWindow?: number; // optional context window size in tokens
 }

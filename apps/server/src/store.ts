@@ -4,10 +4,10 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { DB } from './db.ts';
 import { tx } from './db.ts';
 import type {
-  AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, FolderColor, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFolder, GroupLimitDefaults, GroupState,
+  AppNotification, Approval, AuditDecision, AuditEntry, Decision, DirAccess, DirMode, FileAttachment, FolderColor, Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFileInfo, GroupFolder, GroupLimitDefaults, GroupState,
   Member, MemberDirPlan, Message, MessageMeta, NodeInfo, NotificationKind, PendingQuestion, PermissionTier, Question, RecentDir, Task, WorktreeInfo,
 } from '@agentchat/shared';
-import { AUTO_AVATARS, COLLAB_PHASES, DEFAULT_GROUP_BUDGET_USD, DEFAULT_TURN_BUDGET_USD, DOC_LIMITS, DOC_PATH, FOLDER_COLORS, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, mentionsAll, parseExplicitMentionNames, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
+import { attachmentSummary, AUTO_AVATARS, COLLAB_PHASES, DEFAULT_GROUP_BUDGET_USD, DEFAULT_TURN_BUDGET_USD, DOC_LIMITS, DOC_PATH, FILE_LIMITS, FOLDER_COLORS, MAX_AGENT_ROUNDS, MAX_ROUNDS_LIMIT, mentionsAll, parseExplicitMentionNames, phaseName, PERMISSION_TIERS, type Access, type AgentModel, type ContextUse, type DefScope, type OwnerPolicy } from '@agentchat/shared';
 import type { WorktreeSave } from './agents/workspace.ts';
 
 export class HttpError extends Error {
@@ -27,6 +27,51 @@ const toDocInfo = (r: Row): GroupDocInfo => ({
   path: String(r.path), rev: Number(r.rev), size: String(r.body ?? '').length, note: String(r.note ?? ''), by: String(r.author),
   updatedAt: Number(r.updated_at), confirmedRev: r.confirmed_rev == null ? null : Number(r.confirmed_rev),
   confirmedBy: (r.confirmed_by as string | null) ?? null, confirmedAt: r.confirmed_at == null ? null : Number(r.confirmed_at),
+});
+
+export interface GroupFileRecord extends GroupFileInfo {
+  groupId: string;
+  uploaderUserId: string;
+  diskName: string;
+}
+
+const toGroupFileRecord = (r: Row): GroupFileRecord => ({
+  id: String(r.id),
+  groupId: String(r.group_id),
+  messageId: r.message_id == null ? null : Number(r.message_id),
+  uploaderUserId: String(r.uploader_user_id),
+  uploadedBy: String(r.uploaded_by),
+  name: String(r.name),
+  mime: String(r.mime),
+  size: Number(r.size),
+  sha256: String(r.sha256),
+  isImage: Number(r.is_image) === 1,
+  diskName: String(r.disk_name),
+  createdAt: Number(r.created_at),
+});
+
+const toGroupFileInfo = (r: GroupFileRecord): GroupFileInfo => ({
+  id: r.id,
+  messageId: r.messageId,
+  uploadedByUserId: r.uploaderUserId,
+  name: r.name,
+  mime: r.mime,
+  size: r.size,
+  sha256: r.sha256,
+  isImage: r.isImage,
+  uploadedBy: r.uploadedBy,
+  createdAt: r.createdAt,
+});
+
+const toFileAttachment = (r: GroupFileRecord): FileAttachment => ({
+  id: r.id,
+  name: r.name,
+  mime: r.mime,
+  size: r.size,
+  sha256: r.sha256,
+  isImage: r.isImage,
+  uploadedBy: r.uploadedBy,
+  createdAt: r.createdAt,
 });
 
 const toMessage = (r: Row): Message => ({
@@ -489,7 +534,7 @@ export class Store {
       state: this.liveState(id, members, r.state as GroupState), createdAt: Number(r.created_at),
       ownerId: (r.owner_member_id as string | null) ?? null, ownerBy: (r.owner_by as string | null) ?? null,
       createdBy: (r.created_by as string | null) ?? null,
-      members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id), docs: this.listDocs(id),
+      members, tasks: this.listTasks(id), worktrees: this.listWorktrees(id), docs: this.listDocs(id), files: this.listGroupFiles(id),
       permission: (r.permission as PermissionTier) ?? 'default', rules: this.listRules(id),
       budgetUsd: budgetCustom ? Number(r.budget_usd) : defaults.budgetUsd,
       spentUsd: Number(r.spent_usd ?? 0) + Number(r.unlisted_spent_usd ?? 0),
@@ -880,7 +925,11 @@ export class Store {
       reminder: `⏰ ${gname} 还在等你回复`,
       mention: `${gname} · ${sender?.name ?? '系统'} @了你`,
     }[kind];
-    const body = (a ? `${a.reason ? a.reason + '：' : ''}${a.detail}` : msg.body).replace(/\s+/g, ' ').slice(0, 200);
+    const att = !a && msg.meta.attachments?.length ? attachmentSummary(msg.meta.attachments) : '';
+    const rawBody = a
+      ? `${a.reason ? a.reason + '：' : ''}${a.detail}`
+      : [msg.body, att].filter(Boolean).join(' ');
+    const body = rawBody.replace(/\s+/g, ' ').trim().slice(0, 200);
     const out: { userId: string; notification: AppNotification }[] = [];
     for (const m of members) {
       if (m.kind !== 'human' || !m.userId || !msg.mentions.includes(m.id) || m.userId === sender?.userId) continue;
@@ -1483,6 +1532,61 @@ export class Store {
     });
   }
 
+  // ---- chat file attachments ----
+
+  createGroupFile(input: {
+    id: string; groupId: string; uploaderUserId: string; uploadedBy: string;
+    name: string; mime: string; size: number; sha256: string; isImage: boolean; diskName: string;
+  }): GroupFileInfo {
+    const now = Date.now();
+    this.db.prepare(
+      `INSERT INTO group_files (id, group_id, message_id, uploader_user_id, uploaded_by, name, mime, size, sha256, is_image, disk_name, created_at)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(input.id, input.groupId, input.uploaderUserId, input.uploadedBy, input.name, input.mime, input.size, input.sha256, input.isImage ? 1 : 0, input.diskName, now);
+    return toGroupFileInfo(this.getGroupFile(input.groupId, input.id)!);
+  }
+
+  getGroupFile(groupId: string, fileId: string): GroupFileRecord | null {
+    const r = this.db.prepare('SELECT * FROM group_files WHERE group_id = ? AND id = ?').get(groupId, fileId) as Row | undefined;
+    return r ? toGroupFileRecord(r) : null;
+  }
+
+  // Committed files attached to messages in this group, newest first.
+  listGroupFileRecords(groupId: string, limit = 500): GroupFileRecord[] {
+    return (this.db.prepare(
+      'SELECT * FROM group_files WHERE group_id = ? AND message_id IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT ?',
+    ).all(groupId, limit) as Row[]).map(toGroupFileRecord);
+  }
+
+  listGroupFiles(groupId: string, limit = 500): GroupFileInfo[] {
+    return this.listGroupFileRecords(groupId, limit).map(toGroupFileInfo);
+  }
+
+  deleteGroupFile(groupId: string, fileId: string): GroupFileRecord | null {
+    const rec = this.getGroupFile(groupId, fileId);
+    if (!rec) return null;
+    this.db.prepare('DELETE FROM group_files WHERE group_id = ? AND id = ?').run(groupId, fileId);
+    return rec;
+  }
+
+  // Delete unattached upload drafts (`message_id IS NULL`) created before `beforeCreatedAt`.
+  pruneOrphanGroupFiles(beforeCreatedAt: number): { id: string; groupId: string }[] {
+    return tx(this.db, () => {
+      const rows = this.db.prepare(
+        'SELECT id, group_id FROM group_files WHERE message_id IS NULL AND created_at < ?',
+      ).all(beforeCreatedAt) as Row[];
+      if (rows.length) {
+        this.db.prepare('DELETE FROM group_files WHERE message_id IS NULL AND created_at < ?').run(beforeCreatedAt);
+      }
+      return rows.map(r => ({ id: String(r.id), groupId: String(r.group_id) }));
+    });
+  }
+
+  // Whether a paired node currently hosts at least one AI member in `groupId`.
+  nodeHostsGroup(nodeId: string, groupId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM members WHERE group_id = ? AND node_id = ? AND kind = 'agent' LIMIT 1`).get(groupId, nodeId);
+  }
+
   // ---- messages ----
   private insertMessage(groupId: string, senderId: string | null, kind: Message['kind'], body: string, mentions: string[], meta: MessageMeta = {}): Message {
     const seq = this.nextSeq(groupId);
@@ -1502,10 +1606,35 @@ export class Store {
     return members.filter(m => hit.has(m.name)).map(m => m.id);
   }
 
-  postMessage(groupId: string, sender: Member, body: string): Message {
-    const msg = this.insertMessage(groupId, sender.id, 'text', body, this.parseMentions(groupId, body));
-    this.markRead(groupId, sender.id, msg.id);
-    return msg;
+  postMessage(groupId: string, sender: Member, body: string, attachmentIds: string[] = []): Message {
+    return tx(this.db, () => {
+      const uniqueIds = [...new Set(attachmentIds)];
+      if (uniqueIds.length > FILE_LIMITS.maxPerMessage) {
+        throw new HttpError(400, `单条消息最多附带 ${FILE_LIMITS.maxPerMessage} 个文件`);
+      }
+      const attachments: FileAttachment[] = [];
+      for (const fid of uniqueIds) {
+        const rec = this.getGroupFile(groupId, fid);
+        if (!rec || rec.messageId !== null) {
+          throw new HttpError(400, '附件不存在或已被发送，请重新上传');
+        }
+        if (sender.userId && rec.uploaderUserId !== sender.userId) {
+          throw new HttpError(403, '不能引用他人尚未发送的附件');
+        }
+        attachments.push(toFileAttachment(rec));
+      }
+      const meta: MessageMeta = attachments.length ? { attachments } : {};
+      const msg = this.insertMessage(groupId, sender.id, 'text', body, this.parseMentions(groupId, body), meta);
+      if (attachments.length) {
+        const link = this.db.prepare('UPDATE group_files SET message_id = ? WHERE group_id = ? AND id = ? AND message_id IS NULL');
+        for (const a of attachments) {
+          const r = link.run(msg.id, groupId, a.id);
+          if (r.changes === 0) throw new HttpError(400, '附件状态已变更，请重新发送');
+        }
+      }
+      this.markRead(groupId, sender.id, msg.id);
+      return msg;
+    });
   }
 
   listMessages(groupId: string, beforeId: number | null, limit: number): Message[] {
@@ -1526,14 +1655,25 @@ export class Store {
     return { messages: (truncated ? rows.slice(0, limit) : rows).map(toMessage), truncated };
   }
 
-  // Substring search across finished chat messages in a group (case-insensitive
-  // for ASCII, exact for CJK/symbols, newest first).
+  // Substring search across finished chat messages and committed attachment
+  // filenames in a group (case-insensitive for ASCII, exact for CJK/symbols, newest first).
   searchMessages(groupId: string, query: string, limit = 50): Message[] {
     const q = query.trim();
     if (!q) return [];
     const rows = this.db.prepare(
-      `SELECT * FROM messages WHERE group_id = ? AND status != 'streaming' AND ${CHAT} AND INSTR(LOWER(body), LOWER(?)) > 0 ORDER BY id DESC LIMIT ?`,
-    ).all(groupId, q, limit) as Row[];
+      `SELECT * FROM messages
+       WHERE group_id = ? AND status != 'streaming' AND ${CHAT}
+         AND (
+           INSTR(LOWER(body), LOWER(?)) > 0
+           OR EXISTS (
+             SELECT 1 FROM group_files gf
+             WHERE gf.group_id = messages.group_id
+               AND gf.message_id = messages.id
+               AND INSTR(LOWER(gf.name), LOWER(?)) > 0
+           )
+         )
+       ORDER BY id DESC LIMIT ?`,
+    ).all(groupId, q, q, limit) as Row[];
     return rows.map(toMessage);
   }
 

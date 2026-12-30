@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
-import type { Group, GroupDoc, GroupDocInfo, GroupDocRev } from '@agentchat/shared';
-import { canManageGroup, DOC_LIMITS, DOC_PATH } from '@agentchat/shared';
+import type { Group, GroupDoc, GroupDocInfo, GroupDocRev, GroupFileInfo } from '@agentchat/shared';
+import { canManageGroup, DOC_LIMITS, DOC_PATH, formatBytes } from '@agentchat/shared';
 import { api } from './api.ts';
 import { desktop } from './desktop.ts';
 import { actions, useStore } from './store.ts';
 import { ago } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { Modal, useSubmit } from './Modals.tsx';
+import { fileDownloadUrl, fileExtLabel, ImageLightbox } from './Messages.tsx';
 
 // The group's shared documents: requirements, protocols, config table layouts,
 // integration-test notes. Everyone in the group, people and AIs, reads and
@@ -18,10 +19,21 @@ const q = (path: string, rev?: number) => `path=${encodeURIComponent(path)}${rev
 const cleanPath = (p: string) => p.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/|\/$/g, '');
 
 export function DocsPane({ g }: { g: Group }) {
+  const me = useStore(s => s.me)!;
   const [open, setOpen] = useState<string | 'new' | null>(null);
   const [importing, setImporting] = useState(false);
+  const [zoomFile, setZoomFile] = useState<GroupFileInfo | null>(null);
   const lark = useLark();
   const docs = g.docs ?? [];
+  const files = g.files ?? [];
+  const myMember = g.members.find(m => m.userId === me.id);
+  const canManage = canManageGroup(g, me);
+  const deleteFile = (f: GroupFileInfo) => {
+    if (!confirm(`删除文件「${f.name}」？删除后群里将无法再下载该文件。`)) return;
+    api<{ group?: Group }>('DELETE', `/api/groups/${g.id}/files/${f.id}`)
+      .then(r => { if (r.group) upsert(r.group); })
+      .catch(e => alert((e as Error).message));
+  };
   // Folders first by name, so protocol/* sits together.
   return (
     <div className="docs-pane">
@@ -46,8 +58,48 @@ export function DocsPane({ g }: { g: Group }) {
           ))}
         </ul>
       )}
+      <section className="group-files-sec">
+        <h4 className="plan-h">本群文件 {files.length > 0 && <span className="cnt">{files.length}</span>} <small>聊天框直接发送，AI 原生只读访问</small></h4>
+        {!files.length ? (
+          <div className="empty-note">还没有聊天文件。在输入框点回形针、拖拽文件或直接 Ctrl+V 粘贴截图即可发送。</div>
+        ) : (
+          <ul className="gfile-list">
+            {files.map(f => {
+              const dlUrl = fileDownloadUrl(g.id, f.id, false);
+              const inlineUrl = fileDownloadUrl(g.id, f.id, true);
+              const canDel = canManage || (f.uploadedByUserId ? f.uploadedByUserId === me.id : f.uploadedBy === (myMember?.name ?? me.name));
+              return (
+                <li key={f.id} className="gfile-row">
+                  {f.isImage ? (
+                    <button type="button" className="gfile-thumb-btn" title={`查看原图：${f.name}`} onClick={() => setZoomFile(f)}>
+                      <img className="gfile-thumb" src={inlineUrl} alt={f.name} loading="lazy" />
+                    </button>
+                  ) : (
+                    <span className="att-ext sm">{fileExtLabel(f.name)}</span>
+                  )}
+                  <div className="gfile-info">
+                    <a className="gfile-name" href={dlUrl} download={f.name} title={f.name}>{f.name}</a>
+                    <small>{formatBytes(f.size)} · {f.uploadedBy} · {ago(f.createdAt)}</small>
+                  </div>
+                  <a className="icon-btn" href={dlUrl} download={f.name} title="下载"><Icon name="download" /></a>
+                  {canDel && <button type="button" className="icon-btn gfile-del" title="删除文件" onClick={() => deleteFile(f)}><Icon name="trash" /></button>}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
       {open && <DocModal g={g} path={open === 'new' ? null : open} onClose={() => setOpen(null)} onPath={setOpen} />}
       {importing && <ImportModal g={g} onClose={() => setImporting(false)} onDone={p => { setImporting(false); setOpen(p); }} />}
+      {zoomFile && (
+        <ImageLightbox
+          src={fileDownloadUrl(g.id, zoomFile.id, true)}
+          name={zoomFile.name}
+          size={zoomFile.size}
+          downloadHref={fileDownloadUrl(g.id, zoomFile.id, false)}
+          onClose={() => setZoomFile(null)}
+        />
+      )}
     </div>
   );
 }

@@ -590,6 +590,26 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE users ADD COLUMN description TEXT NOT NULL DEFAULT '';
   `,
+  // v35 → v36: chat file attachments stored losslessly on Hub and mirrored
+  // read-only to executing AI computers on demand.
+  `
+  CREATE TABLE IF NOT EXISTS group_files (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    uploader_user_id TEXT NOT NULL,
+    uploaded_by TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    is_image INTEGER NOT NULL DEFAULT 0,
+    disk_name TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_files_group ON group_files(group_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_group_files_msg ON group_files(message_id);
+  `,
 ];
 
 export function openDb(file: string): DB {

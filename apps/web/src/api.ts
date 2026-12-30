@@ -1,4 +1,4 @@
-import type { ServerEvent } from '@agentchat/shared';
+import type { GroupFileInfo, ServerEvent } from '@agentchat/shared';
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -22,6 +22,50 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
     throw new ApiError(res.status, data.error ?? `请求失败 (${res.status})`);
   }
   return data as T;
+}
+
+// Stream a raw file upload to the Hub with progress callbacks and cancellation (supports up to 50 MB).
+export function uploadGroupFile(
+  groupId: string,
+  file: File,
+  name: string,
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal,
+): Promise<GroupFileInfo> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError(0, '上传已取消'));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    const onAbort = () => xhr.abort();
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const url = `/api/groups/${encodeURIComponent(groupId)}/files?name=${encodeURIComponent(name || file.name || 'file')}`;
+    xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('content-type', 'application/octet-stream');
+    xhr.upload.onprogress = ev => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress?.(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+    xhr.onerror = () => { cleanup(); reject(new ApiError(0, '上传失败，请检查网络连接')); };
+    xhr.onabort = () => { cleanup(); reject(new ApiError(0, '上传已取消')); };
+    xhr.onload = () => {
+      cleanup();
+      let data: any = {};
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.file) {
+        onProgress?.(100);
+        resolve(data.file as GroupFileInfo);
+        return;
+      }
+      if (xhr.status === 401) signedOut();
+      reject(new ApiError(xhr.status, data?.error ?? `上传失败 (${xhr.status})`));
+    };
+    xhr.send(file);
+  });
 }
 
 // Reconnecting WebSocket. Calls onOpen after every (re)connect so the caller

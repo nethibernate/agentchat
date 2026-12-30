@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { readdir, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import type { Runtime } from '@agentchat/shared';
+import { FILE_LIMITS, SAFE_IMAGE_MIMES, type Runtime } from '@agentchat/shared';
 import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type CompactRequest, type CompactResult, type TurnRequest } from './adapter.ts';
 import type { ApiModelConfig } from './catalog.ts';
 import { agentEnv } from './env.ts';
@@ -19,11 +19,26 @@ import { costOf, defaultTags, priceFor } from './model-meta.ts';
 
 export interface ApiConfigSource { apiConfig(runtime: Runtime): ApiModelConfig | undefined }
 
+type UserContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
 type Msg =
-  | { role: 'system' | 'user'; content: string }
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string | UserContentPart[] }
   | { role: 'assistant'; content: string | null; tool_calls?: Call[]; reasoning_content?: string }
   | { role: 'tool'; tool_call_id: string; content: string };
 type Call = { id: string; type: 'function'; function: { name: string; arguments: string } };
+
+const userText = (c: string | UserContentPart[]): string =>
+  typeof c === 'string' ? c : c.map(p => (p.type === 'text' ? p.text : '[图片]')).join('\n');
+
+// Replace inline base64 data URLs before persisting to session JSON so subsequent
+// turns do not re-send multi-MB old screenshots over the wire.
+function stripInlineImages(messages: Msg[]): Msg[] {
+  return messages.map(m => (
+    m.role === 'user' && Array.isArray(m.content)
+      ? { role: 'user', content: userText(m.content) }
+      : m
+  ));
+}
 
 const LIMITS = { steps: 40, toolOutput: 20_000, readBytes: 400_000, commandMs: 120_000, historyChars: 400_000, searchMatches: 100 };
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 'target', '__pycache__']);
@@ -69,7 +84,20 @@ export class ApiAdapter implements AgentAdapter {
       messages = [{ role: 'system', content: systemPrompt(req) }];
     }
     yield { type: 'session', id: sessionId };
-    messages.push({ role: 'user', content: req.prompt });
+    let userContent: string | UserContentPart[] = req.prompt;
+    if (cfg.vision && req.images?.length) {
+      const parts: UserContentPart[] = [{ type: 'text', text: req.prompt }];
+      for (const img of req.images) {
+        if (!SAFE_IMAGE_MIMES.has(img.mime) || !existsSync(img.path)) continue;
+        try {
+          if (statSync(img.path).size > FILE_LIMITS.maxImagePromptBytes) continue;
+          const b64 = readFileSync(img.path).toString('base64');
+          parts.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${b64}` } });
+        } catch { /* fallback to path in text */ }
+      }
+      if (parts.length > 1) userContent = parts;
+    }
+    messages.push({ role: 'user', content: userContent });
 
     const tools = new Toolbox(req);
     const usage = { input: 0, cached: 0, output: 0, last: 0 };
@@ -137,7 +165,7 @@ export class ApiAdapter implements AgentAdapter {
     if (!messages || messages.length <= 3) return { ok: false, message: '会话还很短，暂时不需要压缩' };
 
     const transcript = messages.slice(1).map(m => {
-      if (m.role === 'user') return `用户：${clip(m.content, 2000)}`;
+      if (m.role === 'user') return `用户：${clip(userText(m.content), 2000)}`;
       if (m.role === 'assistant') return `助手：${clip(m.content ?? '', 2000)}`;
       return `工具结果：${clip(m.content, 600)}`;
     }).join('\n\n');
@@ -251,7 +279,7 @@ export class ApiAdapter implements AgentAdapter {
 
   private save(id: string, messages: Msg[]) {
     mkdirSync(this.sessionsDir, { recursive: true });
-    writeFileSync(this.file(id), JSON.stringify(trimHistory(messages)));
+    writeFileSync(this.file(id), JSON.stringify(trimHistory(stripInlineImages(messages))));
   }
 }
 

@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import type { BranchOp, BranchOpResult, GroupBranch, GroupDoc, Member, Runtime, SkillInfo, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import { branchState, checkoutBranch, fileDiff as gitFileDiff, mergeBranch, pushBranch } from '../git/worktree.ts';
+import { rmDirWritable, rmFileWritable } from '../file-routes.ts';
 import type { AgentAdapter, ApprovalRequest, CompactResult } from './adapter.ts';
 import { summarizeTool } from './adapter.ts';
 import { runtimeKind } from './catalog.ts';
 import { insideAny, isAbsLike, isTildePath } from './commands.ts';
-import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitResult, PrepareRequest, PreparedTurn, RunSpec } from './host.ts';
+import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, MirroredFiles, PermitResult, PrepareRequest, PreparedTurn, RunSpec, TurnFileRef } from './host.ts';
 import type { GroupToolServer } from './mcp-http.ts';
 import { larkCli, runLarkCommand } from './lark.ts';
 import { ID_RULE } from './library.ts';
@@ -74,6 +75,28 @@ export class LocalHost implements AgentHost {
         if (m.failed.length) dirs.warnings.push(`这些资料没能写到本机副本里（文件名在这台电脑上不可用），请用 read_doc 读：${m.failed.join('、')}`);
       }
     }
+    let filesDir: string | undefined;
+    let filePaths: Record<string, string> | undefined;
+    const localFilesDir = safeSegment(group.id) ? join(this.dataDir, 'group-files', group.id) : '';
+    const mirrored: MirroredFiles | null = req.mirroredFiles
+      ? req.mirroredFiles
+      : ((req.files?.length || (localFilesDir && existsSync(localFilesDir)))
+        ? this.mirrorFiles(group.id, req.files ?? [])
+        : null);
+    if (mirrored) {
+      const count = Object.keys(mirrored.paths).length;
+      if (count > 0) {
+        filesDir = mirrored.dir;
+        filePaths = mirrored.paths;
+        dirs.readRoots.push(mirrored.dir);
+        dirs.filesDir = mirrored.dir;
+        if (!dirs.cwds.includes(mirrored.dir)) dirs.cwds.push(mirrored.dir);
+        dirs.lines.push(`${mirrored.dir}（本群聊天附件的只读目录，共 ${count} 个文件，可直接用原生工具读取，禁止修改）`);
+      }
+      if (mirrored.failed?.length) {
+        dirs.warnings.push(`以下聊天附件未能同步到本机目录：${mirrored.failed.join('、')}`);
+      }
+    }
     const approve = (r: ApprovalRequest) => this.permit(req, dirs, r);
     const mcp = this.opts.mcp;
     const restrictOutside = !!this.opts.restrictOutside;
@@ -85,6 +108,8 @@ export class LocalHost implements AgentHost {
         cwd,
         lines: dirs.lines, conflicts: dirs.conflicts, usesWorktrees: dirs.trees.length > 0, warnings: dirs.warnings,
         skillRoot,
+        ...(filesDir ? { filesDir } : {}),
+        ...(filePaths ? { filePaths } : {}),
         lark: hasLark,
       },
       approve,
@@ -104,6 +129,7 @@ export class LocalHost implements AgentHost {
           writableDirs: editsAllowed ? [...dirs.trees.map(t => t.path), ...dirs.owned] : [],
           fullAccess,
           prompt: spec.prompt,
+          images: spec.images,
           systemAppend: spec.systemAppend,
           skillRoot,
           resumeId: spec.resumeId,
@@ -175,7 +201,8 @@ export class LocalHost implements AgentHost {
 
   removeGroup(groupId: string, trees: WorktreeInfo[]): Promise<string[]> {
     if (safeSegment(groupId)) {
-      try { rmSync(join(this.dataDir, 'group-docs', groupId), { recursive: true, force: true }); } catch { /* in use: harmless leftovers */ }
+      rmDirWritable(join(this.dataDir, 'group-docs', groupId));
+      rmDirWritable(join(this.dataDir, 'group-files', groupId));
     }
     return this.workspaces.removeAll(groupId, trees);
   }
@@ -239,6 +266,62 @@ export class LocalHost implements AgentHost {
     return { dir, failed };
   }
 
+  // Mirror committed Hub chat attachments into a per-group read-only folder via
+  // isolated 0o444 copies (never hardlinks, so an AI script opening the mirror
+  // for write cannot mutate `group-files-store`), sweeping deleted ones.
+  private mirrorFiles(groupId: string, files: TurnFileRef[]): MirroredFiles {
+    if (!safeSegment(groupId)) throw new Error('群组标识无效');
+    const dir = join(this.dataDir, 'group-files', groupId);
+    const storeDir = join(this.dataDir, 'group-files-store', groupId);
+    if (!files.length) {
+      rmDirWritable(dir);
+      return { dir, paths: {} };
+    }
+    mkdirSync(dir, { recursive: true });
+    const paths: Record<string, string> = {};
+    const failed: string[] = [];
+    const keep = new Set<string>();
+    for (const f of files) {
+      if (!safeSegment(f.id) || !safeDiskSegment(f.diskName)) { failed.push(f.name); continue; }
+      const src = join(storeDir, f.id);
+      if (!existsSync(src)) { if (f.required) failed.push(f.name); continue; }
+      const dest = join(dir, f.diskName);
+      if (relative(dir, dest).startsWith('..')) { failed.push(f.name); continue; }
+      keep.add(dest);
+      try {
+        let ready = false;
+        if (existsSync(dest)) {
+          try {
+            const ds = statSync(dest), ss = statSync(src);
+            const sameInode = ds.ino !== 0 && ds.ino === ss.ino;
+            if (ds.isFile() && !sameInode && ds.size === ss.size && ds.mtimeMs >= ss.mtimeMs - 1000 && (ds.mode & 0o222) === 0) {
+              ready = true;
+            }
+          } catch { /* re-copy */ }
+        }
+        if (!ready) {
+          rmFileWritable(dest);
+          copyFileSync(src, dest);
+          try { chmodSync(dest, 0o444); } catch { /* ignore */ }
+        }
+        paths[f.id] = dest;
+      } catch {
+        failed.push(f.name);
+      }
+    }
+    try {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (!keep.has(p)) {
+          if (e.isDirectory()) rmDirWritable(p);
+          else rmFileWritable(p);
+        }
+      }
+    } catch { /* ignore locked cache entry */ }
+    if (!Object.keys(paths).length) rmDirWritable(dir);
+    return { dir, paths, ...(failed.length ? { failed } : {}) };
+  }
+
   // A folder that is both a Claude Code plugin and a Codex skills root,
   // linking to the chosen skill folders (same set → same folder).
   private skillRoot(skills: SkillInfo[]): string {
@@ -261,3 +344,4 @@ export class LocalHost implements AgentHost {
 }
 
 const safeSegment = (v: string) => ID_RULE.test(v) && v !== '.' && v !== '..' && !v.includes('/') && !v.includes('\\');
+const safeDiskSegment = (v: string) => !!v && v.length <= 160 && v !== '.' && v !== '..' && !/[\\/\x00-\x1f]/.test(v);

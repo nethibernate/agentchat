@@ -13,7 +13,7 @@ if (!g.localStorage) {
     removeItem: (k: string) => { mem.delete(k); },
   };
 }
-if (!g.document) g.document = { visibilityState: 'visible' };
+if (!g.document) g.document = { visibilityState: 'visible', documentElement: { style: {} } };
 
 const { cleanDirectives, plainLine, slugifyHeading } = await import('../src/RichText.tsx');
 const { parseDiff, quoteLines } = await import('../src/Diff.tsx');
@@ -22,6 +22,12 @@ const { lastLine, preview, sortGroups } = await import('../src/GroupList.tsx');
 const { canAnswerQuestion } = await import('../src/Collab.tsx');
 const { mineItemsOf, needsMe } = await import('../src/Attention.tsx');
 const { uniqueFileName } = await import('../src/Messages.tsx');
+const { findMentionQuery, findMentionRanges, hasSemanticRichHtml, looksLikeMarkdown, serializeMarkdown } = await import('../src/composer-md.ts');
+const { StarterKit } = await import('@tiptap/starter-kit');
+const { MarkdownManager } = await import('@tiptap/markdown');
+const { TaskList } = await import('@tiptap/extension-task-list');
+const { TaskItem } = await import('@tiptap/extension-task-item');
+const { Table, TableRow, TableHeader, TableCell } = await import('@tiptap/extension-table');
 const { canPreviewMarkdownFile, isMarkdownPath, MAX_MD_FILE_PREVIEW_BYTES } = await import('../src/Docs.tsx');
 const { decodeMarkdownBytes } = await import('../src/api.ts');
 const {
@@ -767,4 +773,153 @@ test('Docs: isMarkdownPath and canPreviewMarkdownFile identify previewable Markd
   assert.equal(slugifyHeading('客户端 - 服务端'), slugifyHeading('客户端---服务端'));
   assert.equal(slugifyHeading('1. 需求背景'), '1-需求背景');
   assert.equal(slugifyHeading(' - 边缘符号 - '), '边缘符号');
+});
+
+test('Composer Markdown: lossless roundtrip for paths/mentions/links/blocks, paste heuristics, and @mention ranges', () => {
+  const mm = new MarkdownManager({
+    extensions: [
+      StarterKit.configure({ link: { openOnClick: false }, trailingNode: false }),
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Table, TableRow, TableHeader, TableCell,
+    ],
+    markedOptions: { gfm: true, breaks: true },
+  });
+  const roundtrip = (md: string) => serializeMarkdown(mm.parse(md));
+
+  // Empty doc and plain developer text (Windows paths, snake_case, @mentions, bare URLs) stay completely uncorrupted.
+  assert.equal(roundtrip(''), '');
+  assert.equal(roundtrip('D:\\workspace\\kingdomtd\\client'), 'D:\\workspace\\kingdomtd\\client');
+  assert.equal(roundtrip('@AI_胖虫 请看 user_id 和 ask_human'), '@AI_胖虫 请看 user_id 和 ask_human');
+  assert.equal(roundtrip('https://example.com/a_b?x=1&y=2'), 'https://example.com/a_b?x=1&y=2');
+  assert.equal(roundtrip('[飞书文档](https://example.com/a_b?x=1&y=2)'), '[飞书文档](https://example.com/a_b?x=1&y=2)');
+
+  // Headings, bold/italic/strike/code, nested lists, task lists, blockquotes, code blocks, and GFM tables serialize cleanly.
+  assert.equal(
+    roundtrip('# 需求\n\n- **重点** 和 `code`\n  - 子项\n\n```ts\nconst x = 1;\n```'),
+    '# 需求\n\n- **重点** 和 `code`\n  - 子项\n\n```ts\nconst x = 1;\n```',
+  );
+  assert.equal(roundtrip('- [ ] 待办\n- [x] 已完成'), '- [ ] 待办\n- [x] 已完成');
+  assert.equal(
+    roundtrip('| 字段 | 类型 |\n| --- | --- |\n| id | int |'),
+    '| 字段 | 类型 |\n| --- | --- |\n| id | int |',
+  );
+  assert.equal(
+    roundtrip('引用 #12 AI胖虫 的回复：\n> 第一行\n> 第二行\n\n收到'),
+    '引用 #12 AI胖虫 的回复：\n\n> 第一行\n> 第二行\n\n收到',
+  );
+
+  // Backticks inside inline code / fenced code block expand delimiters cleanly.
+  assert.equal(
+    serializeMarkdown({
+      type: 'doc',
+      content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'a `b` c', marks: [{ type: 'code' }] }] },
+        { type: 'codeBlock', attrs: { language: 'md' }, content: [{ type: 'text', text: '```ts\nx\n```' }] },
+      ],
+    }),
+    '``a `b` c``\n\n````md\n```ts\nx\n```\n````',
+  );
+
+  // Span-grouped inline marks: nested bold/italic, bold inside link, bold around inline code,
+  // adjacent distinct links, leading/trailing spaces, and inline clipboard slices stay valid CommonMark.
+  assert.equal(
+    serializeMarkdown({
+      type: 'doc',
+      content: [{
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: '粗', marks: [{ type: 'bold' }] },
+          { type: 'text', text: '斜', marks: [{ type: 'bold' }, { type: 'italic' }] },
+          { type: 'text', text: '体', marks: [{ type: 'bold' }] },
+        ],
+      }],
+    }),
+    '**粗*斜*体**',
+  );
+  assert.equal(
+    serializeMarkdown({
+      type: 'doc',
+      content: [{
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: '点击', marks: [{ type: 'link', attrs: { href: 'https://example.com' } }] },
+          { type: 'text', text: '这里', marks: [{ type: 'link', attrs: { href: 'https://example.com' } }, { type: 'bold' }] },
+          { type: 'text', text: '查看', marks: [{ type: 'link', attrs: { href: 'https://example.com' } }] },
+        ],
+      }],
+    }),
+    '[点击**这里**查看](https://example.com)',
+  );
+  assert.equal(
+    serializeMarkdown({
+      type: 'doc',
+      content: [{
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: '加粗', marks: [{ type: 'bold' }] },
+          { type: 'text', text: 'code', marks: [{ type: 'bold' }, { type: 'code' }] },
+          { type: 'text', text: '文本', marks: [{ type: 'bold' }] },
+        ],
+      }],
+    }),
+    '**加粗`code`文本**',
+  );
+  assert.equal(
+    serializeMarkdown({
+      type: 'doc',
+      content: [{
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'A', marks: [{ type: 'link', attrs: { href: 'https://a.com' } }] },
+          { type: 'text', text: 'B', marks: [{ type: 'link', attrs: { href: 'https://b.com' } }] },
+        ],
+      }],
+    }),
+    '[A](https://a.com)[B](https://b.com)',
+  );
+  assert.equal(
+    serializeMarkdown({
+      type: 'doc',
+      content: [{
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'hello' },
+          { type: 'text', text: ' world ', marks: [{ type: 'bold' }] },
+          { type: 'text', text: '!' },
+        ],
+      }],
+    }),
+    'hello **world** !',
+  );
+  // Inline clipboard slice (raw text nodes directly under doc.content) preserves marks cleanly.
+  assert.equal(
+    serializeMarkdown({
+      type: 'doc',
+      content: [
+        { type: 'text', text: '重点', marks: [{ type: 'bold' }] },
+        { type: 'text', text: '说明' },
+      ],
+    }),
+    '**重点**说明',
+  );
+
+  // Paste heuristics: detect real Markdown while leaving plain prose / paths / raw URLs untouched.
+  assert.equal(looksLikeMarkdown('## 背景\n- 第一条'), true);
+  assert.equal(looksLikeMarkdown('这是**加粗**文本'), true);
+  assert.equal(looksLikeMarkdown('```json\n{"a":1}\n```'), true);
+  assert.equal(looksLikeMarkdown('| a | b |\n| --- | --- |\n| 1 | 2 |'), true);
+  assert.equal(looksLikeMarkdown('D:\\workspace\\kingdomtd\\client'), false);
+  assert.equal(looksLikeMarkdown('你好，麻烦帮我看一下这个问题'), false);
+  assert.equal(hasSemanticRichHtml('<div style="color:#ccc"><span># Title</span></div>'), false);
+  assert.equal(hasSemanticRichHtml('<h2>Title</h2><ul><li>item</li></ul>'), true);
+
+  // Mention query and inline highlight range detection (longest-first, ignores emails).
+  assert.deepEqual(findMentionQuery('你好 @服务'), { query: '服务', rawLength: 3 });
+  assert.equal(findMentionQuery('你好 @服务 已完成'), null);
+  const ranges = findMentionRanges('@服务器开发 请看 foo@all.com 和 @all', ['服务器', '服务器开发']);
+  assert.deepEqual(
+    ranges.map(r => '@服务器开发 请看 foo@all.com 和 @all'.slice(r.from, r.to)),
+    ['@服务器开发', '@all'],
+  );
 });

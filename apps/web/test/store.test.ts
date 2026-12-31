@@ -329,10 +329,16 @@ test('quote and mention prepend @author once, focus composer, and clientOf forma
   actions.mention('g1', '服务器开发');
   assert.equal(getState().drafts['g1'], '@服务器开发 ');
   assert.equal(getState().composerFocus, focus0 + 2);
-  // Prefixing existing draft keeps the typed text intact.
+  // Prefixing existing draft keeps the typed text intact (and inserts a blank line before block Markdown).
   actions.setDraft('g1', '要包含已退款');
   actions.mention('g1', '服务器开发');
   assert.equal(getState().drafts['g1'], '@服务器开发 要包含已退款');
+  actions.setDraft('g1', '# 需求\n\n- 第一项');
+  actions.mention('g1', '服务器开发');
+  assert.equal(getState().drafts['g1'], '@服务器开发\n\n# 需求\n\n- 第一项');
+  actions.setDraft('g1', '- 列表项');
+  actions.quote('g1', '> 引用内容', '小助');
+  assert.equal(getState().drafts['g1'], '@小助\n\n- 列表项\n\n> 引用内容\n\n');
 
   // CJK prefix member ("服务器" vs "服务器开发"): existing "@服务器开发" must NOT block mentioning "服务器".
   actions.onEvent({

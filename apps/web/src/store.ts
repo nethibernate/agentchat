@@ -126,6 +126,13 @@ const TOAST_MS = 8000;
 let localUiConfigured: boolean | null = null;
 let catalogLoading = false;
 
+// Block-level Markdown starters must stay at column 0; separate prepended @name with a blank line.
+const STARTS_BLOCK_MD = /^(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```|~~~|\|)/;
+const prependMention = (draft: string, name: string) =>
+  !draft ? `@${name} `
+  : STARTS_BLOCK_MD.test(draft.trimStart()) ? `@${name}\n\n${draft}`
+  : `@${name} ${draft}`;
+
 export const actions = {
   setMe: (me: User | null) => {
     clearTimeout(draftTimer);
@@ -318,7 +325,7 @@ export const actions = {
   mention(groupId: string, name: string) {
     let draft = state.drafts[groupId] ?? '';
     const allNames = state.groups.find(g => g.id === groupId)?.members.map(m => m.name);
-    if (!bodyMentionsMember(draft, name, allNames)) draft = draft ? `@${name} ${draft}` : `@${name} `;
+    if (!bodyMentionsMember(draft, name, allNames)) draft = prependMention(draft, name);
     set({ drafts: { ...state.drafts, [groupId]: draft }, composerFocus: state.composerFocus + 1 });
     saveDrafts();
   },
@@ -329,7 +336,7 @@ export const actions = {
   quote(groupId: string, block: string, author?: string) {
     let draft = state.drafts[groupId] ?? '';
     const allNames = state.groups.find(g => g.id === groupId)?.members.map(m => m.name);
-    if (author && !bodyMentionsMember(draft, author, allNames)) draft = `@${author} ${draft}`;
+    if (author && !bodyMentionsMember(draft, author, allNames)) draft = prependMention(draft, author);
     const head = draft.replace(/\s+$/, '');
     set({ drafts: { ...state.drafts, [groupId]: `${head}${head ? '\n\n' : ''}${block}\n\n` }, composerFocus: state.composerFocus + 1 });
     saveDrafts();

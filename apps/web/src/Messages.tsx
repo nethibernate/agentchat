@@ -3,6 +3,7 @@ import { FILE_LIMITS, formatBytes, memberDescription, mentionsAll, parseExplicit
 import { api, uploadGroupFile } from './api.ts';
 import { actions, clientOf, useStore } from './store.ts';
 import { RichText } from './RichText.tsx';
+import { ComposerEditor, type ComposerEditorHandle } from './ComposerEditor.tsx';
 import { MarkdownFileModal, canPreviewMarkdownFile } from './MarkdownModal.tsx';
 import { StepsLine } from './Process.tsx';
 import { MergeCard } from './Diff.tsx';
@@ -474,6 +475,11 @@ function pastedFileName(f: File, used?: Set<string>): string {
   return used ? uniqueFileName(base, used) : base;
 }
 
+const COMPOSER_MODE_KEY = 'agentchat.composerMode';
+const storedRichMode = () => {
+  try { return localStorage.getItem(COMPOSER_MODE_KEY) !== 'raw'; } catch { return true; }
+};
+
 export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerRef?: MutableRefObject<((files: File[]) => void) | null> }) {
   const me = useStore(s => s.me)!;
   useStore(s => s.catalog);
@@ -482,12 +488,14 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
   const focusSeq = useStore(s => s.composerFocus);
   const { messages: style } = useLayout();
   const setText = (v: string) => actions.setDraft(group.id, v);
+  const [richMode, setRichMode] = useState<boolean>(storedRichMode);
   const [query, setQuery] = useState<string | null>(null);
   const [idx, setIdx] = useState(0);
   const [sending, setSending] = useState(false);
   const [pending, setPending] = useState<PendingUpload[]>([]);
   const [uploadNote, setUploadNote] = useState('');
   const ta = useRef<HTMLTextAreaElement>(null);
+  const richRef = useRef<ComposerEditorHandle>(null);
   const fileIn = useRef<HTMLInputElement>(null);
   const groupIdRef = useRef(group.id);
   const pendingRef = useRef<PendingUpload[]>(pending);
@@ -515,13 +523,18 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
   }, [group.id]);
 
   useEffect(() => {
-    const el = ta.current;
-    if (!focusSeq || !el) return;
+    if (!focusSeq) return;
     setQuery(null);
+    if (richMode) {
+      richRef.current?.focus(true);
+      return;
+    }
+    const el = ta.current;
+    if (!el) return;
     el.focus();
     el.selectionStart = el.selectionEnd = el.value.length;
     el.scrollTop = el.scrollHeight;
-  }, [focusSeq]);
+  }, [focusSeq, richMode]);
 
   const addFiles = (rawList: File[]) => {
     if (!rawList.length) return;
@@ -624,6 +637,11 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
     setQuery(q ? q[1]! : null); setIdx(0);
   };
   const pick = (m: { name: string }) => {
+    if (richMode) {
+      richRef.current?.insertMention(m.name);
+      setQuery(null);
+      return;
+    }
     const el = ta.current!;
     const before = el.value.slice(0, el.selectionStart).replace(/@[^\s@]*$/, `@${m.name} `);
     const next = before + el.value.slice(el.selectionStart);
@@ -631,6 +649,10 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
     requestAnimationFrame(() => { el.focus(); el.selectionStart = el.selectionEnd = before.length; });
   };
   const startMention = () => {
+    if (richMode) {
+      richRef.current?.startMention();
+      return;
+    }
     const el = ta.current!;
     const pos = el.selectionStart;
     const before = el.value.slice(0, pos);
@@ -638,6 +660,26 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
     setText(before + insert + el.value.slice(pos));
     setQuery('');
     requestAnimationFrame(() => { el.focus(); el.selectionStart = el.selectionEnd = pos + insert.length; });
+  };
+  const toggleRichMode = () => {
+    const next = !richMode;
+    setRichMode(next);
+    setQuery(null);
+    try { localStorage.setItem(COMPOSER_MODE_KEY, next ? 'rich' : 'raw'); } catch { /* ignore */ }
+    requestAnimationFrame(() => {
+      if (next) richRef.current?.focus(true);
+      else if (ta.current) {
+        ta.current.focus();
+        ta.current.selectionStart = ta.current.selectionEnd = ta.current.value.length;
+      }
+    });
+  };
+  const handleMentionKey = (key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Tab' | 'Escape') => {
+    if (!candidates.length) return;
+    if (key === 'ArrowDown') return setIdx((idx + 1) % candidates.length);
+    if (key === 'ArrowUp') return setIdx((idx - 1 + candidates.length) % candidates.length);
+    if (key === 'Enter' || key === 'Tab') return pick(candidates[idx]!);
+    if (key === 'Escape') return setQuery(null);
   };
   const uploadingCount = pending.filter(p => p.status === 'uploading').length;
   const readyFiles = pending.filter(p => p.status === 'done' && p.file);
@@ -663,7 +705,10 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
       alert((e as Error).message);
     } finally {
       setSending(false);
-      if (groupIdRef.current === gid) ta.current?.focus();
+      if (groupIdRef.current === gid) {
+        if (richMode) richRef.current?.focus();
+        else ta.current?.focus();
+      }
     }
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -674,6 +719,7 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); return pick(candidates[idx]!); }
       if (e.key === 'Escape') return setQuery(null);
     }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send(); return; }
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   };
   const agents = group.members.filter(m => m.kind === 'agent');
@@ -783,13 +829,38 @@ export function Composer({ group, dropHandlerRef }: { group: Group; dropHandlerR
         )}
         {uploadNote && <div className="composer-att-note">{uploadNote}</div>}
         <span className="prompt-mark" aria-hidden="true">›</span>
-        <textarea ref={ta} rows={text.includes('\n') ? 5 : 2} value={text} placeholder={`发送给 ${group.name}，@ 指定成员，支持拖拽或粘贴文件`}
-          aria-label="输入消息"
-          onPaste={onPaste}
-          onChange={e => { setText(e.target.value); updateQuery(e.target); }} onKeyDown={onKey} onClick={e => updateQuery(e.currentTarget)} />
+        {richMode ? (
+          <ComposerEditor
+            key={group.id}
+            ref={richRef}
+            value={text}
+            placeholder={`发送给 ${group.name}，@ 指定成员，支持 Markdown / 拖拽或粘贴文件`}
+            mentionNames={group.members.map(m => m.name)}
+            hasCandidates={candidates.length > 0}
+            onChange={setText}
+            onMentionQuery={q => { setQuery(q); setIdx(0); }}
+            onMentionKey={handleMentionKey}
+            onSend={send}
+            onPasteFiles={addFiles}
+          />
+        ) : (
+          <textarea ref={ta} rows={text.includes('\n') ? 5 : 2} value={text} placeholder={`发送给 ${group.name}，@ 指定成员，支持拖拽或粘贴文件`}
+            aria-label="输入消息"
+            onPaste={onPaste}
+            onChange={e => { setText(e.target.value); updateQuery(e.target); }} onKeyDown={onKey} onClick={e => updateQuery(e.currentTarget)} />
+        )}
         <div className="composer-foot">
           <button type="button" className="icon-btn" title="@ 成员" onClick={startMention}><Icon name="at" /></button>
           <button type="button" className="icon-btn" title="发送文件或图片（支持拖拽 / Ctrl+V 贴图，单文件最大 50 MB）" onClick={() => fileIn.current?.click()}><Icon name="paperclip" /></button>
+          <button
+            type="button"
+            className={`icon-btn composer-md-btn ${richMode ? 'on' : ''}`}
+            title={richMode ? 'Markdown 实时渲染已开启（点击切换纯文本源码；Ctrl+Shift+V 粘贴纯文本）' : '当前：纯文本源码（点击开启 Markdown 实时渲染）'}
+            aria-pressed={richMode}
+            onClick={toggleRichMode}
+          >
+            <span className="md-glyph" aria-hidden="true">M↓</span>
+          </button>
           <span className="composer-hint">{uploadingCount > 0 ? `正在上传 ${uploadingCount} 个文件…` : hint}</span>
           <span className="composer-keys"><kbd>Enter</kbd> 发送 <kbd>Shift+Enter</kbd> 换行</span>
           <button className="btn primary send" onClick={send} disabled={!canSend}><Icon name="send" />发送</button>

@@ -1270,8 +1270,9 @@ export async function buildApp(opts: AppOptions) {
   });
 
   // ---- questions from AIs (ask_human) ----
-  // Any person in the group may answer (or decline to); the answer is posted as
-  // their message @-ing the AI that asked, which wakes it like any message.
+  // Only the targeted human member(s) in `q.toIds` may answer or skip the question
+  // (unless every target has left the group, in which case any member may clear it).
+  // The answer is posted as their message @-ing the AI that asked, waking it.
   app.post('/api/messages/:id/answer', async req => {
     const user = requireUser(req);
     const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params);
@@ -1284,6 +1285,13 @@ export async function buildApp(opts: AppOptions) {
     const q = msg?.meta.question;
     if (!msg || !q) throw new HttpError(404, '这条消息没有问题');
     const me = requireMember(msg.groupId, user);
+    const usersById = new Map(auth.listUsersInfo([]).map(u => [u.id, u]));
+    const activeTargets = store.members(msg.groupId).filter(
+      m => q.toIds.includes(m.id) && (!m.userId || !usersById.get(m.userId)?.disabled),
+    );
+    if (activeTargets.length > 0 && !q.toIds.includes(me.id)) {
+      throw new HttpError(403, `这个问题是问 ${activeTargets.map(m => m.name).join('、')} 的，只能由对方回答`);
+    }
     const choices = [...new Set(body.choices)];
     if (!body.skip) {
       if (choices.some(i => i >= q.options.length)) throw new HttpError(400, '没有这个选项');

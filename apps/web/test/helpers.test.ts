@@ -18,7 +18,9 @@ if (!g.document) g.document = { visibilityState: 'visible' };
 const { cleanDirectives, plainLine } = await import('../src/RichText.tsx');
 const { parseDiff, quoteLines } = await import('../src/Diff.tsx');
 const { fmtDuration, liveStep, stepKind, stepsSummary } = await import('../src/Process.tsx');
-const { preview, sortGroups } = await import('../src/GroupList.tsx');
+const { lastLine, preview, sortGroups } = await import('../src/GroupList.tsx');
+const { canAnswerQuestion } = await import('../src/Collab.tsx');
+const { mineItemsOf, needsMe } = await import('../src/Attention.tsx');
 const { uniqueFileName } = await import('../src/Messages.tsx');
 const {
   buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
@@ -694,4 +696,39 @@ test('chat file helpers: formatBytes, sanitizeFileName, safeMirrorFileName, atta
     }),
     '策划A：[文件] 需求.docx',
   );
+});
+
+test('Attention & Collab: only targeted members see actionable questions/approvals, with disabled fallback', () => {
+  const mAlice: Member = { id: 'm-a', name: '胖虫', kind: 'human', effort: null, userId: 'u-a', model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '' };
+  const mBob: Member = { id: 'm-b', name: '海龙', kind: 'human', effort: null, userId: 'u-b', model: null, runtime: null, state: 'idle', def: null, context: null, duty: '', avatar: '' };
+  const mAi: Member = { id: 'm-ai', name: 'AI胖虫', kind: 'agent', effort: null, userId: null, model: 'claude', runtime: 'claude-code', state: 'idle', def: null, context: null, duty: '', avatar: '' };
+  const qForAlice = { id: 'q1', messageId: 10, askerId: 'm-ai', question: '选哪个方案？', options: [{ label: '方案A' }], multi: false, toIds: ['m-a'], state: 'pending' as const };
+  const apForAlice: Approval = { id: 'ap1', memberId: 'm-ai', tool: 'Bash', detail: 'git push', state: 'pending', approvers: ['u-a'] };
+  const g = mkGroup({ state: 'need-user', members: [mAlice, mBob, mAi], questions: [qForAlice], approvals: [apForAlice] });
+  const usersActive = [{ id: 'u-a', disabled: false }, { id: 'u-b', disabled: false }];
+  const alice = { id: 'u-a', role: 'owner' };
+  const bob = { id: 'u-b', role: 'member' };
+
+  assert.equal(canAnswerQuestion(qForAlice, g, alice, usersActive), true);
+  assert.equal(canAnswerQuestion(qForAlice, g, bob, usersActive), false);
+  assert.equal(mineItemsOf(g, alice, usersActive).length, 2);
+  assert.equal(mineItemsOf(g, bob, usersActive).length, 0);
+  assert.equal(needsMe(g, alice, usersActive), true);
+  assert.equal(needsMe(g, bob, usersActive), false);
+  assert.equal(lastLine(g, alice, usersActive), '1 个请求等你批准');
+  assert.equal(lastLine(g, bob, usersActive), 'AI胖虫 问 胖虫：选哪个方案？');
+
+  // Plain-text @mention with no cards only flags the mentioned human.
+  const gMention = mkGroup({
+    state: 'need-user', members: [mAlice, mBob, mAi],
+    lastMessage: { id: 11, groupId: 'g1', senderId: 'm-ai', kind: 'text', body: '@胖虫 请确认', mentions: ['m-a'], status: 'done', meta: {}, createdAt: 0 },
+  });
+  assert.equal(needsMe(gMention, alice, usersActive), true);
+  assert.equal(needsMe(gMention, bob, usersActive), false);
+
+  // If the sole targeted user is disabled, fallback lets remaining group members answer.
+  const usersDisabled = [{ id: 'u-a', disabled: true }, { id: 'u-b', disabled: false }];
+  assert.equal(canAnswerQuestion(qForAlice, g, bob, usersDisabled), true);
+  assert.equal(mineItemsOf(g, bob, usersDisabled).length, 1);
+  assert.equal(needsMe(g, bob, usersDisabled), true);
 });

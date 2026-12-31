@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyCommand, splitCommand } from '../src/agents/commands.ts';
+import { classifyCommand, shellWritesReadOnly, splitCommand } from '../src/agents/commands.ts';
 
 const ROOTS = ['D:\\workspace\\agentchat-repo', 'D:\\workspace\\ai\\chat\\data\\wt\\cb4bc33f\\claude-sonnet-5.5\\0-agentchat-repo'];
 const level = (cmd: string) => classifyCommand(cmd, ROOTS).level;
@@ -114,4 +114,105 @@ test('security hardening: awk/perl, outside reads, parent traversal, and git -c/
   // git -c overrides runtime config (e.g. core.pager / alias) and must ask.
   assert.equal(level('git -c core.pager="rm -rf ." log'), 'unknown');
   assert.deepEqual(rules('git -c core.pager=x status'), ['git -c']);
+});
+
+test('workspace-local loops, bash line continuations, and PowerShell pipelines are not misclassified as outside', () => {
+  // Real commands that were falsely rejected in live sessions:
+  const multiLineFor = `node WebProject/WebUE_V2/tools/build-data.cjs && dotnet build WebProject/Server/GameServer/GameServer.csproj -m:2 --no-restore && for f in \\
+  WebProject/WebUE_V2/js/data/config.js \\
+  WebProject/WebUE_V2/js/data/store.js; do
+  node --check "$f" || exit 1
+done && echo "JS_SYNTAX_OK"`;
+  const r1 = classifyCommand(multiLineFor, ROOTS);
+  assert.equal(r1.level, 'safe');
+  assert.ok(!r1.parts.some(p => p.outside), JSON.stringify(r1.parts));
+
+  const singleLineFor = `for f in WebProject/a.js WebProject/b.js; do node --check "$f" || exit 1; done && echo "JS_SYNTAX_OK"`;
+  const r2 = classifyCommand(singleLineFor, ROOTS);
+  assert.equal(r2.level, 'read');
+  assert.ok(!r2.parts.some(p => p.outside), JSON.stringify(r2.parts));
+
+  const psPipe = `Get-ChildItem -File -Filter '*.md' -LiteralPath 'docs/knowledge/hero' | ForEach-Object { Get-Content -Raw -Encoding UTF8 -LiteralPath $_.FullName }`;
+  const r3 = classifyCommand(psPipe, ROOTS);
+  assert.equal(r3.level, 'read');
+  assert.ok(!r3.parts.some(p => p.outside), JSON.stringify(r3.parts));
+
+  const psMultiPath = `Get-ChildItem -LiteralPath docs/knowledge/hero,docs/knowledge/shop -Filter '*.md' | Where-Object { $_.Name -like '*.md' } | ForEach-Object { Write-Output $_.Name; Get-Content -Raw -Encoding UTF8 -LiteralPath $_.FullName }`;
+  const r4 = classifyCommand(psMultiPath, ROOTS);
+  assert.equal(r4.level, 'read');
+  assert.ok(!r4.parts.some(p => p.outside), JSON.stringify(r4.parts));
+
+  const psForeach = `foreach ($f in @('src/a.js', 'src/b.js')) { Get-Content -LiteralPath $f }`;
+  const r5 = classifyCommand(psForeach, ROOTS);
+  assert.equal(r5.level, 'read');
+  assert.ok(!r5.parts.some(p => p.outside), JSON.stringify(r5.parts));
+
+  const psForeachCmd = `foreach ($f in (Get-ChildItem -File -LiteralPath 'docs')) { Get-Content -LiteralPath $f.FullName }`;
+  const r6 = classifyCommand(psForeachCmd, ROOTS);
+  assert.equal(r6.level, 'read');
+  assert.ok(!r6.parts.some(p => p.outside), JSON.stringify(r6.parts));
+
+  const thenFor = `if [ -d WebProject ]; then for f in \\\n  WebProject/a.js \\\n  WebProject/b.js; do node --check "$f"; done; fi`;
+  const r7 = classifyCommand(thenFor, ROOTS);
+  assert.equal(r7.level, 'read');
+  assert.ok(!r7.parts.some(p => p.outside), JSON.stringify(r7.parts));
+
+  // Read-only reference dir allows read-only PowerShell pipelines & node --check loops,
+  // while still blocking deletions/writes through loop, direct pipeline binding, or find -exec.
+  const writeRoot = 'D:\\workspace\\work';
+  const refRoot = 'D:\\workspace\\ref';
+  assert.equal(shellWritesReadOnly(psPipe, refRoot, [], [refRoot]), null);
+  assert.equal(shellWritesReadOnly(psMultiPath, refRoot, [], [refRoot]), null);
+  assert.equal(shellWritesReadOnly(singleLineFor, refRoot, [], [refRoot]), null);
+  assert.equal(shellWritesReadOnly(`Get-ChildItem -LiteralPath '${refRoot}' | Out-File '${writeRoot}\\list.txt'`, writeRoot, [writeRoot], [refRoot]), null);
+  assert.equal(shellWritesReadOnly(`Get-ChildItem -LiteralPath '${refRoot}\\docs' | ForEach-Object { Remove-Item $_.FullName }`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`Get-ChildItem -LiteralPath '${refRoot}' | Remove-Item -Force`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`Get-Item '${refRoot}\\a.md' | Clear-Content`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`Get-Item '${refRoot}\\a.md' | Set-Content -Value 'hacked' -Encoding UTF8`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`Get-ChildItem '${refRoot}' | Move-Item -Destination '${writeRoot}'`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`find ${refRoot} -exec rm {} +`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`for f in ${refRoot}\\a.txt; do rm "$f"; done`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`for d in ${refRoot}; do for f in "$d/a.txt"; do rm "$f"; done; done`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`cd ${refRoot}; Get-Item '${writeRoot}\\evil.txt' | Copy-Item`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`foreach ($f in (Get-ChildItem '${refRoot}')) { Remove-Item $f }`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`foreach ($f in (Get-ChildItem '${refRoot}')) { Remove-Item $f.FullName }`, writeRoot, [writeRoot], [refRoot]), refRoot);
+  assert.equal(shellWritesReadOnly(`Get-Content a.txt | Tee-Object -FilePath '${refRoot}\\out.txt'`, writeRoot, [writeRoot], [refRoot]), refRoot);
+});
+
+test('loop/pipeline scoping does not relax outside-workspace or destructive command checks', () => {
+  for (const c of [
+    'for f in /etc/passwd; do cat "$f"; done',
+    'for d in ""; do cat "$d/etc/passwd"; done',
+    'for d in C:; do cat "$d/Windows/win.ini"; done',
+    'for f in -e; do node "$f" "require(\'fs\').rmSync(\'x\')"; done',
+    'for f in -delete; do find . "$f"; done',
+    'for f in -c; do git "$f" core.pager=x log; done',
+    `foreach ($f in @('-delete')) { find . $f }`,
+    'for f in a.js; do f=/etc/passwd; cat "$f"; done',
+    'for f in a.js; do cat "$f"; done; cat "$f"',
+    'for f in a.js; do cat "$F"; done',
+    'for d in src; do cat "$d/../../.env"; done',
+    `foreach ($f in @('a.js', 'C:\\Windows\\win.ini')) { Get-Content $f }`,
+    `foreach ($d in @('', 'a.js')) { Get-Content "$d/etc/passwd" }`,
+    `foreach ($f in @('a.js')) { Get-Content $f }; Get-Content $f`,
+    `echo C:\\Windows\\win.ini | ForEach-Object { Get-Content $_ }`,
+    `Get-ChildItem C:\\Windows | ForEach-Object { Get-Content $_.FullName }`,
+    `Get-ChildItem Env: | ForEach-Object { Get-Content $_.FullName }`,
+    `Get-ChildItem HKLM:\\Software | ForEach-Object { Get-Content $_.PSPath }`,
+    `Get-ChildItem -LiteralPath docs,C:\\Windows | ForEach-Object { Get-Content $_.FullName }`,
+    `Get-ChildItem docs | Get-Content $_`,
+    `ls docs | { cat $_; }`,
+    `Get-ChildItem docs; Get-Content $_.FullName`,
+    `Get-ChildItem docs | ForEach-Object { $_ = 'C:\\Windows'; Get-Content $_ }`,
+  ]) {
+    const r = classifyCommand(c, ROOTS);
+    assert.equal(r.level, 'unknown', c);
+    assert.ok(r.parts.some(p => p.outside), `expected outside flag for: ${c}`);
+  }
+
+  // Destructive commands inside loops/pipelines or after trailing backslashes remain danger.
+  assert.equal(level('for f in a.js; do rm "$f"; done'), 'danger');
+  assert.equal(level('Get-ChildItem docs | ForEach-Object { Remove-Item $_.FullName }'), 'danger');
+  assert.equal(level('ls \\\nrm -rf build'), 'danger');
+  assert.equal(level('dir C:\\foo\\\nrm -rf bar'), 'danger');
 });

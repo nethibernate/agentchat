@@ -295,6 +295,43 @@ test('ACP: a loaded session ignores replayed history; a lost one starts fresh', 
   const denied = turnReq({ runtime: 'acp:fake' });
   denied.approve = async () => ({ allow: false });
   assert.match(resultOf(await collect(acp().run(denied)))!.text, /perm=no/);
+
+  // When an ACP agent aborts silently right after a permission denial, report
+  // which command was blocked and why instead of returning an empty reply.
+  process.env.FAKE_MODE = 'deny-silent';
+  try {
+    const silentReq = turnReq({ runtime: 'acp:fake' });
+    silentReq.approve = async () => ({ allow: false, message: '超出工作区' });
+    const silentText = resultOf(await collect(acp().run(silentReq)))!.text;
+    assert.match(silentText, /被权限规则拦截/);
+    assert.match(silentText, /node --check foo\.js/);
+    assert.match(silentText, /超出工作区/);
+  } finally {
+    delete process.env.FAKE_MODE;
+  }
+
+  process.env.FAKE_MODE = 'deny-after-text';
+  try {
+    const afterReq = turnReq({ runtime: 'acp:fake' });
+    afterReq.approve = async () => ({ allow: false, message: '只读目录' });
+    const afterText = resultOf(await collect(acp().run(afterReq)))!.text;
+    assert.match(afterText, /^准备检查语法。/);
+    assert.match(afterText, /node --check foo\.js/);
+    assert.match(afterText, /只读目录/);
+  } finally {
+    delete process.env.FAKE_MODE;
+  }
+
+  // If the agent recovers and runs a subsequent allowed tool, do not blame the earlier denial.
+  process.env.FAKE_MODE = 'deny-then-allow';
+  try {
+    const recoverReq = turnReq({ runtime: 'acp:fake' });
+    recoverReq.approve = async r => (r.input.command === 'ls' ? { allow: true } : { allow: false, message: '旧拦截' });
+    const recoverText = resultOf(await collect(acp().run(recoverReq)))!.text;
+    assert.equal(recoverText, '');
+  } finally {
+    delete process.env.FAKE_MODE;
+  }
 });
 
 test('ACP: stop cancels the prompt', async () => {

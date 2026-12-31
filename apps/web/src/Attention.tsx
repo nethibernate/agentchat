@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { PERMISSION_TIERS, type Approval, type Group, type MemberSpec, type PendingQuestion } from '@agentchat/shared';
 import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
-import { QuestionCard } from './Collab.tsx';
+import { QuestionCard, canAnswerQuestion } from './Collab.tsx';
 import { Avatar, time, when } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { Modal } from './Modals.tsx';
@@ -22,9 +22,59 @@ export function itemsOf(g: Group): Item[] {
     ...(g.questions ?? []).map(q => ({ kind: 'question' as const, q, g })),
   ];
 }
+
+export function canActOnItem(
+  item: Item,
+  me: { id: string; role: string } | null | undefined,
+  users: { id: string; disabled?: boolean }[],
+): boolean {
+  if (!me) return false;
+  if (item.kind === 'approval') {
+    return item.a.approvers ? item.a.approvers.includes(me.id) : me.role === 'owner';
+  }
+  return canAnswerQuestion(item.q, item.g, me, users);
+}
+
+export function mineItemsOf(
+  g: Group,
+  me: { id: string; role: string } | null | undefined,
+  users: { id: string; disabled?: boolean }[],
+): Item[] {
+  return itemsOf(g).filter(item => canActOnItem(item, me, users));
+}
+
+// Whether a `need-user` group actually needs action from `me` (rather than only
+// waiting on another member's approval, ask_human answer, or plain-text @mention).
+export function needsMe(
+  g: Group,
+  me: { id: string; role: string } | null | undefined,
+  users: { id: string; disabled?: boolean }[],
+): boolean {
+  if (g.state !== 'need-user') return false;
+  if (!me) return true;
+  if (mineItemsOf(g, me, users).length > 0) return true;
+  const myMember = g.members.find(m => m.userId === me.id);
+  if (itemsOf(g).length > 0) {
+    return !!myMember && !!g.lastMessage?.mentions.includes(myMember.id);
+  }
+  if (myMember && g.lastMessage?.mentions.length) {
+    const humanMentions = g.lastMessage.mentions.filter(id => g.members.some(m => m.id === id && m.kind === 'human'));
+    if (humanMentions.length > 0) return humanMentions.includes(myMember.id);
+  }
+  return true;
+}
+
+export function useMineItems(g: Group): Item[] {
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
+  return mineItemsOf(g, me, users);
+}
+
 export function useAllItems(): Item[] {
   const groups = useStore(s => s.groups);
-  return groups.flatMap(itemsOf).sort((x, y) => at(y) - at(x));
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
+  return groups.flatMap(g => mineItemsOf(g, me, users)).sort((x, y) => at(y) - at(x));
 }
 const at = (i: Item) => (i.kind === 'approval' ? i.a.createdAt ?? 0 : 0);
 const key = (i: Item) => (i.kind === 'approval' ? i.a.id : `q${i.q.id}`);
@@ -169,9 +219,9 @@ const counts = (items: Item[]) => {
   return [a && `${a} 个请求等批准`, q && `${q} 个问题等回答`].filter(Boolean).join(' · ');
 };
 
-// deck: above the composer, one at a time.
+// deck: above the composer, one at a time (only items waiting on the signed-in user).
 export function Deck({ g, skip = [] }: { g: Group; skip?: Item['kind'][] }) {
-  const items = itemsOf(g).filter(i => !skip.includes(i.kind));
+  const items = useMineItems(g).filter(i => !skip.includes(i.kind));
   const [i, setI] = useState(0);
   const [open, setOpen] = useState(true);
   useEffect(() => { if (i >= items.length) setI(0); }, [items.length]);
@@ -192,9 +242,9 @@ export function Deck({ g, skip = [] }: { g: Group; skip?: Item['kind'][] }) {
   );
 }
 
-// panel: a bottom panel like an IDE's Problems view.
+// panel: a bottom panel like an IDE's Problems view (only items waiting on the signed-in user).
 export function Panel({ g }: { g: Group }) {
-  const items = itemsOf(g);
+  const items = useMineItems(g);
   const [open, setOpen] = useState(true);
   if (!items.length) return null;
   return (
@@ -208,16 +258,19 @@ export function Panel({ g }: { g: Group }) {
   );
 }
 
-// drawer: the side panel's "待处理" tab.
+// drawer: the side panel's "待处理" tab (shows all group items so colleagues see why a group is paused, actionable first).
 export function DrawerList({ g }: { g: Group }) {
-  const items = itemsOf(g);
-  if (!items.length) return <div className="empty-note">没有等你处理的事</div>;
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
+  const all = itemsOf(g);
+  const items = [...all.filter(it => canActOnItem(it, me, users)), ...all.filter(it => !canActOnItem(it, me, users))];
+  if (!items.length) return <div className="empty-note">没有待处理的事</div>;
   return <div className="att-drawer">{items.map(it => <ItemView key={key(it)} item={it} />)}<div className="empty-note">处理过的请求在「群权限 › 操作记录」</div></div>;
 }
 
-// A one-line notice that things are waiting (the IM header shows it).
+// A one-line notice that things are waiting on the signed-in user (the IM header shows it).
 export function PinBar({ g, onOpen }: { g: Group; onOpen: () => void }) {
-  const items = itemsOf(g);
+  const items = useMineItems(g);
   if (!items.length) return null;
   const names = items.slice(0, 2).map(i => i.kind === 'approval'
     ? `${g.members.find(m => m.id === i.a.memberId)?.name ?? 'AI'} ${i.a.kind === 'member' ? i.a.tool : `想运行 ${i.a.detail.split('\n')[0]!.slice(0, 40)}`}`

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Group, Member, Question } from '@agentchat/shared';
 import { COLLAB_PHASES, phaseName } from '@agentchat/shared';
 import { api } from './api.ts';
-import { getState } from './store.ts';
+import { getState, useStore } from './store.ts';
 import { Icon } from './Icon.tsx';
 
 // People and AIs working together: questions AIs ask people (ask_human), the
@@ -10,13 +10,36 @@ import { Icon } from './Icon.tsx';
 
 // ---- questions ----
 
+export function activeQuestionTargets(q: Question, g: Group, users: { id: string; disabled?: boolean }[]): Member[] {
+  return g.members.filter(m => q.toIds.includes(m.id) && (!m.userId || !users.find(u => u.id === m.userId)?.disabled));
+}
+
+export function canAnswerQuestion(
+  q: Question,
+  g: Group,
+  me: { id: string } | null | undefined,
+  users: { id: string; disabled?: boolean }[],
+): boolean {
+  if (!me) return false;
+  const active = activeQuestionTargets(q, g, users);
+  if (active.length === 0) return true;
+  const myMember = g.members.find(m => m.userId === me.id);
+  return !!myMember && q.toIds.includes(myMember.id);
+}
+
 // Options to click (one, or several when the AI allows it), and words of one's own.
 export function QuestionCard({ q, messageId, g, compact }: { q: Question; messageId: number; g: Group; compact?: boolean }) {
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
   const [picked, setPicked] = useState<number[]>([]);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const asker = g.members.find(m => m.id === q.askerId)?.name ?? 'AI';
-  const to = g.members.filter(m => q.toIds.includes(m.id)).map(m => m.name).join('、');
+  // Keep original target name(s) in the card header even if an account was later disabled.
+  const to = q.toIds.map(id => g.members.find(m => m.id === id)?.name).filter(Boolean).join('、');
+  const activeTargets = activeQuestionTargets(q, g, users);
+  const waitTo = activeTargets.map(m => m.name).join('、') || to || '指定成员';
+  const canAnswer = canAnswerQuestion(q, g, me, users);
   const send = async (skip = false) => {
     setBusy(true);
     try { await api('POST', `/api/messages/${messageId}/answer`, skip ? { skip: true } : { choices: picked, text }); }
@@ -42,21 +65,32 @@ export function QuestionCard({ q, messageId, g, compact }: { q: Question; messag
       </div>
       <div className="q-text">{q.question}</div>
       {q.options.length > 0 && (
-        <div className="q-opts" role={q.multi ? 'group' : 'radiogroup'}>
-          {q.options.map((o, i) => (
+        <div className="q-opts" role={canAnswer ? (q.multi ? 'group' : 'radiogroup') : undefined}>
+          {q.options.map((o, i) => canAnswer ? (
             <button key={i} className={`q-opt ${picked.includes(i) ? 'on' : ''}`} role={q.multi ? 'checkbox' : 'radio'} aria-checked={picked.includes(i)} onClick={() => toggle(i)}>
               <span className={`q-mark ${q.multi ? 'multi' : ''} ${picked.includes(i) ? 'on' : ''}`} />
               <span><b>{o.label}</b>{o.description && <small>{o.description}</small>}</span>
             </button>
+          ) : (
+            <div key={i} className="q-opt readonly">
+              <span className={`q-mark ${q.multi ? 'multi' : ''}`} />
+              <span><b>{o.label}</b>{o.description && <small>{o.description}</small>}</span>
+            </div>
           ))}
         </div>
       )}
-      <textarea className="q-input" rows={1} value={text} maxLength={2000}
-        placeholder={q.options.length ? '补充说明，或者不选、直接写你的回答（可不填）' : '写下你的回答'} onChange={e => setText(e.target.value)} />
-      <div className="btns">
-        <button className="btn primary" disabled={busy || (!picked.length && !text.trim())} onClick={() => send()}>回答</button>
-        <button className="link-btn" disabled={busy} title="不回答这个问题；它会从「待回答」里移走" onClick={() => send(true)}>不回答</button>
-      </div>
+      {canAnswer ? (
+        <>
+          <textarea className="q-input" rows={1} value={text} maxLength={2000}
+            placeholder={q.options.length ? '补充说明，或者不选、直接写你的回答（可不填）' : '写下你的回答'} onChange={e => setText(e.target.value)} />
+          <div className="btns">
+            <button className="btn primary" disabled={busy || (!picked.length && !text.trim())} onClick={() => send()}>回答</button>
+            <button className="link-btn" disabled={busy} title="不回答这个问题；它会从「待回答」里移走" onClick={() => send(true)}>不回答</button>
+          </div>
+        </>
+      ) : (
+        <div className="q-wait">等待 {waitTo} 回答</div>
+      )}
     </div>
   );
 }

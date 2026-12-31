@@ -1,7 +1,7 @@
 import { attachmentSummary, type Group, type GroupFolder, type Message, type ThemeLayout } from '@agentchat/shared';
 import { actions, useStore } from './store.ts';
 import { plainLine } from './RichText.tsx';
-import { InboxRow, itemsOf } from './Attention.tsx';
+import { InboxRow, itemsOf, mineItemsOf, needsMe, useMineItems } from './Attention.tsx';
 import { Avatar, Mosaic, when } from './parts.tsx';
 import { STATE_TEXT } from './GroupHeader.tsx';
 import { Icon } from './Icon.tsx';
@@ -29,15 +29,25 @@ export function preview(g: Group, m: Message | null): string {
   return `${who}：${m.status === 'error' ? '出错 · ' : ''}${summary}`;
 }
 
-// What the list says under a group's name: what waits for me first, else who is working, else the last message.
-export function lastLine(g: Group): string {
-  const items = itemsOf(g);
-  const a = items.filter(i => i.kind === 'approval').length, q = items.length - a;
+// What the list says under a group's name: what waits for me first, else others waiting, else the last message.
+export function lastLine(g: Group, me?: { id: string; role: string } | null, users: { id: string; disabled?: boolean }[] = []): string {
+  const mine = me ? mineItemsOf(g, me, users) : itemsOf(g);
+  const a = mine.filter(i => i.kind === 'approval').length, q = mine.length - a;
   if (a) return `${a} 个请求等你批准`;
   if (q) {
-    const it = items.find(i => i.kind === 'question');
+    const it = mine.find(i => i.kind === 'question');
     const who = it?.kind === 'question' ? g.members.find(m => m.id === it.q.askerId)?.name ?? 'AI' : 'AI';
     return it?.kind === 'question' ? `${who} 问：${it.q.question}` : `${q} 个问题等回答`;
+  }
+  const all = itemsOf(g);
+  if (all.length) {
+    const it = all.find(i => i.kind === 'question');
+    if (it?.kind === 'question') {
+      const who = g.members.find(m => m.id === it.q.askerId)?.name ?? 'AI';
+      const to = it.q.toIds.map(id => g.members.find(m => m.id === id)?.name).filter(Boolean).join('、');
+      return `${who} 问${to ? ` ${to}` : ''}：${it.q.question}`;
+    }
+    return '等待成员批准';
   }
   return preview(g, g.lastMessage);
 }
@@ -55,8 +65,10 @@ function Progress({ g }: { g: Group }) {
 }
 
 function Badge({ g }: { g: Group }) {
-  const n = itemsOf(g).length;
-  if (g.state === 'need-user' && n) return <span className="g-label hot">{n} 待处理</span>;
+  const mine = useMineItems(g).length;
+  const total = itemsOf(g).length;
+  if (g.state === 'need-user' && mine) return <span className="g-label hot">{mine} 待处理</span>;
+  if (g.state === 'need-user' && total) return <span className="g-label">等成员</span>;
   if (g.state === 'running') return <span className="g-label run">处理中</span>;
   if (g.state === 'done') return <span className="g-label ok">已完成</span>;
   return null;
@@ -70,6 +82,8 @@ function GroupItemRows({
   active: string | null;
   inbox: boolean;
 }) {
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
   const on = (g: Group) => g.id === active && !inbox;
   const open = (g: Group) => actions.openGroup(g.id);
 
@@ -80,7 +94,7 @@ function GroupItemRows({
           <li key={g.id} className={`g ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)}>
             <i className="g-dot" /><span className="g-name">{g.name}</span>
             <span className="g-time">{g.lastMessage ? when(g.lastMessage.createdAt) : ''}</span>
-            <span className="g-last">{lastLine(g)}</span>
+            <span className="g-last">{lastLine(g, me, users)}</span>
             {g.unread > 0 && <span className="badge">{g.unread}</span>}
           </li>
         ))}
@@ -92,13 +106,20 @@ function GroupItemRows({
     const glyph = (g: Group) => g.state === 'running' ? <span className="spin" /> : g.state === 'need-user' ? (g.approvals?.length ? '●' : '?') : g.state === 'done' ? <Icon name="check" /> : '○';
     return (
       <>
-        {groups.map(g => (
-          <li key={g.id} className={`row ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)} title={lastLine(g)}>
-            <span className="st">{glyph(g)}</span><span className="nm">{g.name}</span>
-            {g.state === 'need-user' && itemsOf(g).length > 0 && <span className="meta">{g.approvals?.length ? `${g.approvals.length} 待批` : '等回答'}</span>}
-            {g.unread > 0 && <span className="ub">{g.unread}</span>}
-          </li>
-        ))}
+        {groups.map(g => {
+          const mine = mineItemsOf(g, me, users);
+          const mineApprovals = mine.filter(i => i.kind === 'approval').length;
+          const meta = g.state === 'need-user' && itemsOf(g).length > 0
+            ? (mine.length > 0 ? (mineApprovals ? `${mineApprovals} 待批` : '等回答') : '等成员')
+            : null;
+          return (
+            <li key={g.id} className={`row ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)} title={lastLine(g, me, users)}>
+              <span className="st">{glyph(g)}</span><span className="nm">{g.name}</span>
+              {meta && <span className="meta">{meta}</span>}
+              {g.unread > 0 && <span className="ub">{g.unread}</span>}
+            </li>
+          );
+        })}
       </>
     );
   }
@@ -109,7 +130,7 @@ function GroupItemRows({
         {groups.map(g => (
           <li key={g.id} className={`gc ${g.state} ${on(g) ? 'on' : ''}`} onClick={() => open(g)}>
             <div className="gc-top"><b>{g.name}</b><Badge g={g} />{!['need-user', 'running', 'done'].includes(g.state) && <span className="g-label">空闲</span>}{g.unread > 0 && <span className="badge">{g.unread}</span>}</div>
-            <div className="gc-last">{lastLine(g)}</div>
+            <div className="gc-last">{lastLine(g, me, users)}</div>
             {(g.members.length > 0 || g.tasks.length > 0) && (
               <div className="gc-foot">
                 <span className="faces">{g.members.filter(m => m.kind === 'agent').slice(0, 5).map(m => <Avatar key={m.id} m={m} size="xs" />)}</span>
@@ -129,7 +150,7 @@ function GroupItemRows({
           <Mosaic g={g} />
           <span className="cv-name"><span className="cv-n">{g.name}</span><Badge g={g} /></span>
           <span className="cv-time">{g.lastMessage ? when(g.lastMessage.createdAt) : ''}</span>
-          <span className="cv-last">{lastLine(g)}</span>
+          <span className="cv-last">{lastLine(g, me, users)}</span>
           {g.unread > 0 && <span className="badge">{g.unread}</span>}
           <Progress g={g} />
         </li>
@@ -140,6 +161,8 @@ function GroupItemRows({
 
 export function GroupList({ groups }: { groups: Group[] }) {
   const { groupList, attention } = useLayout();
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
   const active = useStore(s => s.activeGroup);
   const inbox = useStore(s => s.inbox);
   const sorted = sortGroups(groups);
@@ -151,7 +174,7 @@ export function GroupList({ groups }: { groups: Group[] }) {
         {attention.includes('inbox') && <InboxRow />}
         {sections.map(([s, list]) => (
           <li key={s} className="g-sec-wrap">
-            <div className="g-sec">{s === 'need-user' ? '等你处理' : STATE_TEXT[s]}</div>
+            <div className="g-sec">{s === 'need-user' ? (list.some(g => needsMe(g, me, users)) ? '等你处理' : '等待成员处理') : STATE_TEXT[s]}</div>
             <ul><GroupItemRows groups={list} groupList="grouped" active={active} inbox={inbox} /></ul>
           </li>
         ))}
@@ -187,11 +210,13 @@ export function FolderTreeGroupList({
   onNewGroupInFolder: (folderId: string | null) => void;
 }) {
   const { groupList, attention } = useLayout();
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
   const active = useStore(s => s.activeGroup);
   const inbox = useStore(s => s.inbox);
   const colors = assignFolderColors(folders);
   const q = query.trim().toLowerCase();
-  const matchGroup = (g: Group) => !q || g.name.toLowerCase().includes(q) || lastLine(g).toLowerCase().includes(q);
+  const matchGroup = (g: Group) => !q || g.name.toLowerCase().includes(q) || lastLine(g, me, users).toLowerCase().includes(q);
   const folderIds = new Set(folders.map(f => f.id));
 
   let visibleSections = 0;
@@ -204,7 +229,7 @@ export function FolderTreeGroupList({
     const closed = !q && !!collapsed[f.id];
     const color = colors.get(f.id) ?? 'blue';
     const statList = q ? shown : allIn;
-    const need = statList.filter(g => g.state === 'need-user').length;
+    const need = statList.filter(g => needsMe(g, me, users)).length;
     const unread = statList.reduce((n, g) => n + g.unread, 0);
     const busy = statList.filter(g => g.state === 'running').length;
     const sorted = sortGroups(shown);
@@ -252,7 +277,7 @@ export function FolderTreeGroupList({
     visibleSections++;
     const closed = !q && !!collapsed[UNGROUPED_KEY];
     const statList = q ? shownUngrouped : allUngrouped;
-    const need = statList.filter(g => g.state === 'need-user').length;
+    const need = statList.filter(g => needsMe(g, me, users)).length;
     const unread = statList.reduce((n, g) => n + g.unread, 0);
     const busy = statList.filter(g => g.state === 'running').length;
     const sorted = sortGroups(shownUngrouped);

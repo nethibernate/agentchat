@@ -108,7 +108,7 @@ export interface PromptContext {
   lark?: 'tool' | 'restart';         // lark_cli: the member has it / its Codex thread predates it
   docs?: GroupDocInfo[];             // group shared documents (available in any group)
   filePaths?: Record<string, string>; // chat file attachment id → absolute read-only path on this AI's computer
-  // memberId → whose AI it is, which computer, which folders and mode (shown to the owner)
+  // memberId → whose AI it is, which computer, which folders and mode (shown to every AI member)
   where?: Map<string, string>;
   collabFlow?: { phase: number };    // optional 4-phase collaboration flow
 }
@@ -223,7 +223,7 @@ export function renderPrompt(c: PromptContext): string {
   const roster = c.members.map(m => {
     const tags = [m.kind === 'agent' ? 'AI' : '人类', ...(m.id === c.ownerId ? ['群主'] : []), ...(m.def?.access === 'read' ? ['只读'] : [])];
     const desc = oneLine(memberDescription(m));
-    const where = isOwner ? c.where?.get(m.id) : undefined;
+    const where = c.where?.get(m.id);
     return `- ${m.name}（${tags.join('，')}）${desc ? '：' + desc : ''}${m.duty ? `【本群职责：${m.duty}】` : ''}${where ? `【${where}】` : ''}${m.id === c.me.id ? ' ← 你' : ''}`;
   });
   const taskLine = (t: Task) => `#${t.id} [${STATUS[t.status]}] ${t.title} → ${name(t.assigneeId)}（${t.mode === 'write' ? '写' : '只读'}）${t.files.length ? ' · 负责 ' + t.files.join('、') : ''}${t.note ? ' · ' + t.note : ''}`;

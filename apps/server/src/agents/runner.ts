@@ -404,23 +404,25 @@ export class AgentRunner {
   // A shared document got a new revision. A notice goes in the chat. When people
   // had confirmed an earlier revision, the AIs that read an older one are @-ed
   // and woken, so nobody keeps building on the old protocol.
-  // For the owner: whose AI each member is, which computer it runs on, and the
-  // folders (with write mode or read-only reference) it works in.
+  // For every AI member's roster: whose AI each member is, which computer it runs
+  // on, and the folders (with write mode or read-only reference) it works in.
   private whereMembers(members: Member[]): Map<string, string> {
     const out = new Map<string, string>();
+    const multiHost = members.some(x => x.kind === 'agent' && x.nodeId);
     const modeLabel = (d: MemberDirPlan) => d.access === 'read' ? '只读参考'
       : d.mode === 'branch' && d.branch ? `分支 ${d.branch}`
       : d.mode === 'worktree' ? 'worktree'
       : '直接';
     for (const m of members) {
       if (m.kind !== 'agent') continue;
-      const dirs = this.store.memberDirs(m.id);
+      const dirs = m.dirs ?? this.store.memberDirs(m.id);
       const parts: string[] = [];
       if (m.agentOwnerId) {
         const who = members.find(x => x.kind === 'human' && x.userId === m.agentOwnerId)?.name ?? '不在群里的人';
         parts.push(`${who} 的 AI`);
       }
       if (m.node) parts.push(`在 ${m.node.name}${m.node.online ? '' : '，离线'}`);
+      else if (multiHost) parts.push('在 Hub 主机');
       if (dirs.length) parts.push('目录 ' + dirs.map(d => `${d.path}（${modeLabel(d)}）`).join('、'));
       else parts.push('未绑目录');
       out.set(m.id, parts.join(' · '));
@@ -1026,8 +1028,11 @@ export class AgentRunner {
     // wrote before a later tool call (e.g. "mark the task done") would be lost, so
     // earlier messages long enough to be more than narration go in the reply too.
     const reports: string[] = [];
-    const compose = (last: string) => [...reports, last.trim()]
-      .filter((s, i, all) => s && all.indexOf(s) === i).join('\n\n');
+    const compose = (last: string) => {
+      const tail = last.trim();
+      return [...reports.filter(r => r !== tail && !tail.startsWith(r + '\n\n')), tail]
+        .filter((s, i, all) => s && all.indexOf(s) === i).join('\n\n');
+    };
     let dirty = false;
     let budgetExceeded = false;
     let usageLimit: UsageLimit | undefined;

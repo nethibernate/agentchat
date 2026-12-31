@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { FILE_LIMITS, SAFE_IMAGE_MIMES } from '@agentchat/shared';
-import { GROUP_TOOL_PREFIX, type AgentAdapter, type AgentEvent, type ApprovalRequest, type TurnRequest } from './adapter.ts';
+import { GROUP_TOOL_PREFIX, summarizeTool, type AgentAdapter, type AgentEvent, type ApprovalRequest, type TurnRequest } from './adapter.ts';
 import { findCli, type CliName } from './cli-bin.ts';
 import { agentEnv } from './env.ts';
 import { textToolGuide } from './group-tools.ts';
@@ -112,6 +112,7 @@ class AcpTurn {
   private budgetHit = false;
   private contextPct: number | null = null;  // Kiro reports how full the context is, in percent
   private mcpBlocked = false;
+  private lastDenied: { summary: string; message?: string } | null = null;
   private t0 = Date.now();
   private cwd: string;
   private killTimer: NodeJS.Timeout | null = null;
@@ -211,6 +212,15 @@ class AcpTurn {
       this.out.push({ type: 'result', text: '本轮花费达到上限，已停止', isError: true, costUsd, durationMs, budgetExceeded: true, ...(usageText ? { usageText } : {}) });
     } else if (res.stopReason === 'refusal') {
       this.out.push({ type: 'result', text: `${this.cfg.label} 拒绝了这个请求`, isError: true, costUsd, durationMs, ...(usageText ? { usageText } : {}) });
+    } else if (this.lastDenied) {
+      const detail = this.lastDenied.summary ? `「${this.lastDenied.summary.slice(0, 120)}」` : '某项操作';
+      const why = this.lastDenied.message ? `（${this.lastDenied.message}）` : '';
+      const text = body.trim()
+        ? `${body}\n\n⚠ 随后在执行 ${detail} 时被权限规则拦截${why}，${this.cfg.label} 未继续输出。`
+        : `⚠ 本轮在执行 ${detail} 时被权限规则拦截${why}，${this.cfg.label} 随即中止了本轮输出（前面已完成的步骤保留在上方执行记录中）。`;
+      this.out.push({
+        type: 'result', text, isError: false, costUsd, durationMs, ...(usageText ? { usageText } : {}),
+      });
     } else {
       const note = res.stopReason === 'end_turn' ? '' : `（${res.stopReason === 'max_tokens' ? '回复达到长度上限' : '达到单轮请求上限'}）`;
       this.out.push({ type: 'result', text: body + (note && body ? `\n\n${note}` : note), isError: false, costUsd, durationMs, ...(usageText ? { usageText } : {}) });
@@ -279,6 +289,7 @@ class AcpTurn {
       case 'agent_message_chunk': {
         const t = u.content?.type === 'text' ? String(u.content.text ?? '') : '';
         if (!t) return;
+        if (t.trim()) this.lastDenied = null;
         if (!this.inText) {
           if (this.segment.trim()) this.lastSegment = this.segment;
           this.segment = '';
@@ -392,13 +403,17 @@ class AcpTurn {
     };
     if (this.req.signal.aborted) return { outcome: { outcome: 'cancelled' } };
     // The group's own tools never need a person.
-    if (this.groupTool(tc)) return pick(true);
+    if (this.groupTool(tc)) { this.lastDenied = null; return pick(true); }
     // Nor does the agent reading its own tool descriptions (Antigravity reads an
     // MCP tool's schema from a file in its app folder before calling it).
     if (tc.kind === 'read' && this.ownFile(tc)) return pick(true);
     const ask = this.asApproval(tc) ?? { tool: tc.name || tc.title || 'tool', input: obj(tc.rawInput) };
     const r = await this.req.approve({ ...ask, signal: this.req.signal });
-    // ACP has no reason field on a refusal; the model sees the tool failed.
+    // ACP has no reason field on a refusal; record it so if the agent aborts
+    // the turn silently without text, we tell the group what was blocked.
+    // A subsequent allowed tool clears any earlier denial since the turn moved on.
+    if (r.allow) this.lastDenied = null;
+    else this.lastDenied = { summary: summarizeTool(ask.tool, ask.input), message: r.message };
     return pick(r.allow);
   }
 }

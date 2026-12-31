@@ -4,7 +4,7 @@ import { api } from './api.ts';
 import { actions, useStore } from './store.ts';
 import { liveStep } from './Process.tsx';
 import { PhaseChip, memberStatus } from './Collab.tsx';
-import { ApprovalCard, PinBar, itemsOf } from './Attention.tsx';
+import { ApprovalCard, PinBar, needsMe, useMineItems } from './Attention.tsx';
 import { Avatar, Mosaic, deleteGroup, stopAgent, useOutside, working } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { useLayout } from './theme/ThemeProvider.tsx';
@@ -48,11 +48,17 @@ function TitleEditor({ group }: { group: Group }) {
 }
 
 export function StatePill({ g }: { g: Group }) {
-  const n = itemsOf(g).length;
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
+  const mine = useMineItems(g).length;
+  const forMe = needsMe(g, me, users);
+  const label = g.state === 'need-user'
+    ? (mine ? `${mine} 件等你处理` : forMe ? STATE_TEXT[g.state] : '等待成员处理')
+    : STATE_TEXT[g.state];
   return (
     <span className={`state-pill ${g.state}`}>
       {g.state === 'running' && <span className="spin" />}<i className="dot" />
-      {g.state === 'need-user' && n ? `${n} 件等你处理` : STATE_TEXT[g.state]}
+      {label}
     </span>
   );
 }
@@ -187,6 +193,8 @@ function TitleHeader({ g, messages }: { g: Group; messages: Message[] | undefine
 // ---- tabs (B) ----
 
 function TabsHeader({ g }: { g: Group }) {
+  const me = useStore(s => s.me);
+  const users = useStore(s => s.users);
   const tabs = useStore(s => s.tabs);
   const groups = useStore(s => s.groups);
   const folder = useStore(s => s.folders.find(f => f.id === g.folderId));
@@ -194,13 +202,16 @@ function TabsHeader({ g }: { g: Group }) {
   return (
     <header className="group-head head-tabs">
       <nav className="tab-strip" role="tablist">
-        {open.map(t => (
-          <div key={t.id} role="tab" aria-selected={t.id === g.id} className={`tab ${t.id === g.id ? 'on' : ''} ${t.state}`} onClick={() => actions.openGroup(t.id)}>
-            <Icon name="hash" /><span className="tab-name">{t.name}</span>
-            {(t.state === 'need-user' || t.unread > 0) && <i className="tab-dot" title={t.state === 'need-user' ? '需要你处理' : '有新消息'} />}
-            <button className="tab-x" title="关闭标签" onClick={e => { e.stopPropagation(); actions.closeTab(t.id); }}><Icon name="x" /></button>
-          </div>
-        ))}
+        {open.map(t => {
+          const need = needsMe(t, me, users);
+          return (
+            <div key={t.id} role="tab" aria-selected={t.id === g.id} className={`tab ${t.id === g.id ? 'on' : ''} ${t.state}`} onClick={() => actions.openGroup(t.id)}>
+              <Icon name="hash" /><span className="tab-name">{t.name}</span>
+              {(need || t.unread > 0) && <i className="tab-dot" title={need ? '需要你处理' : '有新消息'} />}
+              <button className="tab-x" title="关闭标签" onClick={e => { e.stopPropagation(); actions.closeTab(t.id); }}><Icon name="x" /></button>
+            </div>
+          );
+        })}
       </nav>
       <div className="crumbs">
         <span className="crumb">{folder ? `${folder.icon ? `${folder.icon} ` : ''}${folder.name}` : '全部群聊'}</span><Icon name="right" /><TitleEditor group={g} />

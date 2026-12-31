@@ -93,9 +93,9 @@ test('the captain gets its instructions, delegates, and writes duties that every
   assert.ok(ownerTurn!.tools.some(t => t.name === 'set_duty'));
   assert.deepEqual(results.map(r => r.ok), [true, true, false]);
 
-  // The member's next prompt carries the duties; the group shows them.
+  // The member's next prompt carries the duties and AI locations; the group shows them.
   assert.match(workerTurn!.prompt, /- alice（人类）【本群职责：提需求、做验收】/);
-  assert.match(workerTurn!.prompt, /- claude-sonnet-5\.5（AI）【本群职责：导出接口和它的测试】 ← 你/);
+  assert.match(workerTurn!.prompt, /- claude-sonnet-5\.5（AI）【本群职责：导出接口和它的测试】【alice 的 AI · 未绑目录】 ← 你/);
   const grp = await h.group(g.id);
   assert.equal(grp.members.find((m: any) => m.name === 'alice').duty, '提需求、做验收');
   // Members cannot write duties.

@@ -98,6 +98,66 @@ test('ask_human: only people can be asked; a declined question leaves the tray w
   assert.equal((await h.messages(g.id)).find(m => m.id === askMsg.id)!.meta.question.state, 'skipped');
 });
 
+test('ask_human: only targeted human(s) may answer or skip, unless all targets have left the group', async () => {
+  // Invite a second human user "bob" and add them to the group.
+  const { code } = (await h.owner.req('POST', '/api/invites')).data;
+  const bob = h.srv.client();
+  const reg = await bob.req('POST', `/api/invites/${code}/redeem`, { name: 'bob', password: 'password123' });
+  assert.equal(reg.status, 200, JSON.stringify(reg.data));
+  const bobUser = reg.data.user;
+
+  const g = await h.newGroup(['claude-opus-5.5']);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobUser.id] })).status, 200);
+
+  script = async function* (req) {
+    if (req.prompt.includes('问alice')) {
+      await callTool(req, 'ask_human', { question: '方案选哪一个？', to: 'alice', options: [{ label: 'A' }, { label: 'B' }] });
+      yield* reply('等 alice 确认。');
+      return;
+    }
+    if (req.prompt.includes('问bob')) {
+      await callTool(req, 'ask_human', { question: '客户端分支是哪个？', to: 'bob', options: [{ label: 'main' }, { label: 'dev' }] });
+      yield* reply('等 bob 确认。');
+      return;
+    }
+    yield* reply('收到。');
+  };
+
+  // Question addressed to alice: bob cannot answer or skip; alice can.
+  await h.say(g.id, '问alice');
+  await h.idle(g.id);
+  const qAlice = (await h.messages(g.id)).find(m => m.meta.question?.question === '方案选哪一个？')!;
+  const bobAns = await bob.req('POST', `/api/messages/${qAlice.id}/answer`, { choices: [0] });
+  assert.equal(bobAns.status, 403);
+  assert.match(bobAns.data.error, /alice/);
+  assert.equal((await bob.req('POST', `/api/messages/${qAlice.id}/answer`, { skip: true })).status, 403);
+  assert.equal((await h.owner.req('POST', `/api/messages/${qAlice.id}/answer`, { choices: [0] })).status, 200);
+  await h.idle(g.id);
+
+  // Question addressed to bob: alice is blocked while bob is active,
+  // but can answer as fallback after bob's account is disabled.
+  await h.say(g.id, '问bob');
+  await h.idle(g.id);
+  const qBob = (await h.messages(g.id)).find(m => m.meta.question?.question === '客户端分支是哪个？')!;
+  assert.equal((await h.owner.req('POST', `/api/messages/${qBob.id}/answer`, { choices: [1] })).status, 403);
+  assert.equal((await h.owner.req('PATCH', `/api/users/${bobUser.id}`, { disabled: true })).status, 200);
+  assert.equal((await h.owner.req('POST', `/api/messages/${qBob.id}/answer`, { choices: [1] })).status, 200);
+  await h.idle(g.id);
+});
+
+test('non-owner AI members also see every AI member bound directories in the prompt roster', async () => {
+  const g = await h.newGroup(['claude-opus-5.5'], [{ path: h.srv.repo, mode: 'direct' }]);
+  assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, {
+    agents: [{ id: 'claude-sonnet-5.5', dirs: [{ path: h.srv.plain, mode: 'direct', access: 'read' }] }],
+  })).status, 200);
+  await h.say(g.id, '@claude-sonnet-5.5 看一下成员目录');
+  await h.idle(g.id);
+  const sonnetTurn = h.fake.turns.filter(t => who(t) === 'claude-sonnet-5.5').at(-1)!;
+  assert.ok(!isOwnerTurn(sonnetTurn));
+  assert.ok(sonnetTurn.prompt.includes(h.srv.repo), 'non-owner AI sees peer AI bound directory');
+  assert.ok(sonnetTurn.prompt.includes(`${h.srv.plain}（只读参考）`), 'non-owner AI sees read-only access label');
+});
+
 // ---- goal and decisions ----
 
 test('the goal is in every prompt; decisions are recorded and shown to a member starting over', async () => {

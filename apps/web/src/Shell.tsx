@@ -13,7 +13,7 @@ import { LibraryModal } from './Library.tsx';
 import { ModelsModal } from './Models.tsx';
 import { SettingsModal } from './Settings.tsx';
 import { FolderTreeGroupList, GroupList, lastLine, UNGROUPED_KEY } from './GroupList.tsx';
-import { Inbox, useAllItems } from './Attention.tsx';
+import { Inbox, needsMe, useAllItems } from './Attention.tsx';
 import { Avatar, useOutside } from './parts.tsx';
 import { Icon } from './Icon.tsx';
 import { assignFolderColors, computeFolderCodes } from './folder-ui.ts';
@@ -26,6 +26,7 @@ import { useLayout, useTheme } from './theme/ThemeProvider.tsx';
 
 export function Shell() {
   const me = useStore(s => s.me)!;
+  const users = useStore(s => s.users);
   const folders = useStore(s => s.folders);
   const foldersLoaded = useStore(s => s.foldersLoaded);
   const groups = useStore(s => s.groups);
@@ -43,7 +44,7 @@ export function Shell() {
   const folder = activeFolder === ALL_FOLDERS ? null : folders.find(f => f.id === activeFolder) ?? null;
   const isAll = !folder;
   const shownGroups = isAll ? groups : groups.filter(g => g.folderId === folder.id);
-  const allUnread = groups.some(g => g.unread > 0 || g.state === 'need-user');
+  const allUnread = groups.some(g => g.unread > 0 || needsMe(g, me, users));
   const [editFolderId, setEditFolderId] = useState<string | null>(null);
   const [newGroupFolderId, setNewGroupFolderId] = useState<string | null>(null);
   const [treeQuery, setTreeQuery] = useState('');
@@ -119,7 +120,7 @@ export function Shell() {
 
   const treeQ = treeQuery.trim().toLowerCase();
   const flatTreeGroups = treeQ
-    ? groups.filter(g => g.name.toLowerCase().includes(treeQ) || lastLine(g).toLowerCase().includes(treeQ))
+    ? groups.filter(g => g.name.toLowerCase().includes(treeQ) || lastLine(g, me, users).toLowerCase().includes(treeQ))
     : groups;
 
   const settingsTitle = hasUpdate && update?.availableVersion
@@ -189,8 +190,8 @@ export function Shell() {
             </button>
             {folders.map(f => {
               const inF = groups.filter(g => g.folderId === f.id);
-              const need = inF.filter(g => g.state === 'need-user').length;
-              const unread = inF.some(g => g.unread > 0 || g.state === 'need-user');
+              const need = inF.filter(g => needsMe(g, me, users)).length;
+              const unread = inF.some(g => g.unread > 0 || needsMe(g, me, users));
               const color = folderColors.get(f.id) ?? 'blue';
               const badge = f.icon || folderCodes.get(f.id) || f.name.slice(0, 1);
               const sub = `${inF.length} 个群聊${need ? ` · ${need} 个待处理` : ''}`;

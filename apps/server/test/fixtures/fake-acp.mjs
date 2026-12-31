@@ -17,6 +17,23 @@ const ask = (method, params) => new Promise(res => { const id = nextId++; waitin
 async function prompt(id, p) {
   const sid = p.sessionId;
   const first = String(p.prompt?.[0]?.text ?? '');
+  if (mode === 'deny-silent' || mode === 'deny-after-text' || mode === 'deny-then-allow') {
+    if (mode === 'deny-after-text') {
+      update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '准备检查语法。' } });
+    }
+    const c = { toolCallId: 'd1', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'node --check foo.js' } };
+    update(sid, { sessionUpdate: 'tool_call', status: 'pending', ...c });
+    const r = await ask('session/request_permission', { sessionId: sid, toolCall: c, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'd1', status: r.outcome?.optionId === 'allow' ? 'completed' : 'failed' });
+    if (mode === 'deny-then-allow') {
+      const c2 = { toolCallId: 'd2', name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'ls' } };
+      update(sid, { sessionUpdate: 'tool_call', status: 'pending', ...c2 });
+      const r2 = await ask('session/request_permission', { sessionId: sid, toolCall: c2, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] });
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'd2', status: r2.outcome?.optionId === 'allow' ? 'completed' : 'failed' });
+    }
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
   update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '先跑测试。' } });
   if (mode === 'agy') {
     // Antigravity's shapes: capitalised inputs, its own tool-description file,

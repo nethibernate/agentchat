@@ -6,7 +6,7 @@ import { actions, modelOf, useStore } from './store.ts';
 import { GoalSection, PhaseSection, memberStatus } from './Collab.tsx';
 import { DocsPane } from './Docs.tsx';
 import { liveStep } from './Process.tsx';
-import { DrawerList, itemsOf } from './Attention.tsx';
+import { DrawerList, itemsOf, useMineItems } from './Attention.tsx';
 import { Avatar, ContextLine, ago, hasEfforts, modelLine, repoName, setEffort, stopAgent, working } from './parts.tsx';
 import { cleanOneLineDesc } from './member-draft.ts';
 import { ROLE_DESC_PRESETS } from './Team.tsx';
@@ -26,6 +26,7 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
   const open = useStore(s => s.inspectorOpen);
   const drawer = attention.includes('drawer');
   const waiting = itemsOf(g).length;
+  const mineWaiting = useMineItems(g).length;
   const done = g.tasks.filter(t => t.status === 'done').length;
   const docs = g.docs ?? [];
   const files = g.files ?? [];
@@ -33,13 +34,13 @@ export function Inspector({ g, messages, tab, onTab }: { g: Group; messages: Mes
   // A confirmed document that changed after it was confirmed wants a look.
   const drift = docs.some(d => d.confirmedRev && d.confirmedRev < d.rev);
   const tabs: { id: Tab; label: string; count?: string; hot?: boolean }[] = [
-    ...(drawer ? [{ id: 'todo' as const, label: '待处理', count: waiting ? String(waiting) : undefined, hot: waiting > 0 }] : []),
+    ...(drawer ? [{ id: 'todo' as const, label: '待处理', count: waiting ? String(waiting) : undefined, hot: mineWaiting > 0 }] : []),
     { id: 'tasks', label: '任务与目标', count: g.tasks.length ? `${done}/${g.tasks.length}` : undefined },
     { id: 'docs', label: '资料', count: docsTotal ? String(docsTotal) : undefined, hot: drift },
     { id: 'members', label: '成员', count: String(g.members.length) },
   ];
   const hasBranchDirs = g.members.some(m => m.kind === 'agent' && (m.dirs ?? []).some(d => d.mode === 'branch'));
-  const current = tabs.find(t => t.id === tab)?.id ?? (drawer && waiting ? 'todo' : 'tasks');
+  const current = tabs.find(t => t.id === tab)?.id ?? (drawer && mineWaiting ? 'todo' : 'tasks');
   const body = (t: Tab) => t === 'todo' ? <DrawerList g={g} />
     : t === 'tasks' ? <Plan g={g} />
     : t === 'docs' ? <DocsPane g={g} />

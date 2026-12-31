@@ -13,11 +13,16 @@ export interface Classified { level: Level; reason: string; parts: Part[] }
 
 const RANK: Record<Level, number> = { read: 0, safe: 1, unknown: 2, danger: 3 };
 
-// Split on && || ; | and newlines, outside quotes. Returns null when the
-// command uses substitution we cannot see through.
-export function splitCommand(cmd: string): string[] | null {
-  const parts: string[] = [];
+type Sep = '|' | '&&' | '||' | ';' | '\n' | '{' | '}';
+type Segment = { kind: 'cmd'; text: string } | { kind: 'sep'; sep: Sep };
+
+// Split on && || ; | { } and newlines, outside quotes, preserving separators
+// so pipeline/loop scopes stay bounded to the pipeline or block that created them.
+// Returns null when the command uses substitution we cannot see through.
+function splitSegments(cmd: string): Segment[] | null {
+  const out: Segment[] = [];
   let cur = '', q: string | null = null, varBraces = 0;
+  const flush = () => { const t = cur.trim(); if (t) out.push({ kind: 'cmd', text: t }); cur = ''; };
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i]!, n = cmd[i + 1];
     if (q) {
@@ -28,18 +33,51 @@ export function splitCommand(cmd: string): string[] | null {
     }
     if (c === '"' || c === "'") { q = c; cur += c; continue; }
     if (c === '`' || (c === '$' && n === '(') || (c === '<' && n === '(')) return null;
-    if ((c === '&' && n === '&') || (c === '|' && n === '|')) { parts.push(cur); cur = ''; i++; continue; }
-    if (c === ';' || c === '|' || c === '\n' || c === '\r') { parts.push(cur); cur = ''; continue; }
+    // Bash line continuation `\<newline>` outside quotes: only join when `\`
+    // follows whitespace (so Windows paths like `C:\foo\` stay intact) AND
+    // either right after a separator (`&& \` / `| \`) or inside a bash
+    // `for <var> in ...` header (invalid in PowerShell, so joining can never
+    // hide a second PowerShell command on the next line).
+    if (c === '\\' && (n === '\n' || (n === '\r' && cmd[i + 2] === '\n'))) {
+      const prevWs = i === 0 || /\s/.test(cmd[i - 1]!);
+      if (prevWs && (cur.trim() === '' || /^\s*(?:(?:then|do|else)\s+)*for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\b/.test(cur))) {
+        i += n === '\r' ? 2 : 1;
+        if (cur.trim()) cur += ' ';
+        continue;
+      }
+    }
+    if ((c === '&' && n === '&') || (c === '|' && n === '|')) {
+      flush();
+      out.push({ kind: 'sep', sep: (c + n) as '&&' | '||' });
+      i++;
+      continue;
+    }
+    if (c === ';' || c === '|' || c === '\n' || c === '\r') {
+      flush();
+      out.push({ kind: 'sep', sep: c === '\r' ? '\n' : c });
+      continue;
+    }
     // Blocks: `if (x) { a } else { b }` — each command inside is judged on its own.
     // `${VAR}` is a variable, not a block.
     if (c === '{' && cmd[i - 1] === '$') { varBraces++; cur += c; continue; }
     if (c === '}' && varBraces > 0) { varBraces--; cur += c; continue; }
-    if (c === '{' || c === '}') { parts.push(cur); cur = ''; continue; }
+    if (c === '{' || c === '}') {
+      flush();
+      out.push({ kind: 'sep', sep: c });
+      continue;
+    }
     if (c === '&' && cur.trim() === '') continue; // PowerShell call operator: & "C:\x.exe"
     cur += c;
   }
-  parts.push(cur);
-  return parts.map(p => p.trim()).filter(Boolean);
+  flush();
+  return out;
+}
+
+// Split on && || ; | and newlines, outside quotes. Returns null when the
+// command uses substitution we cannot see through.
+export function splitCommand(cmd: string): string[] | null {
+  const segs = splitSegments(cmd);
+  return segs ? segs.filter((s): s is { kind: 'cmd'; text: string } => s.kind === 'cmd').map(s => s.text) : null;
 }
 
 function tokens(s: string): string[] {
@@ -74,17 +112,115 @@ export const isAbsLike = (p: string) => isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(
 export const isTildePath = (p: string) => /^~(?:[\\/]|$)/.test(p);
 export const hasParentEscape = (p: string) => /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p);
 const hasEnvPathRef = (p: string) => /\$(?:\{[^}]+\}|env:[A-Za-z_]\w*|[A-Za-z_]\w*)|%[A-Za-z_]\w*%/i.test(p);
+const BARE_DRIVE_RE = /^[A-Za-z]:$/;
+const PS_PROVIDER_RE = /^(?:hkcu|hklm|hkcr|hku|hkcc|env|cert|variable|function|alias|wsman|registry):(?:[\\/]|$|:)/i;
 
-function isOutsideToken(v: string, roots: string[]): boolean {
+interface BlockFrame {
+  pipeSafe: boolean;
+  blockVar: string | null;
+}
+
+interface CmdScope {
+  // Loop variables whose items were all verified inside the workspace roots.
+  safeVars: Set<string>;
+  // Active bash `for ... in ...` variable stack (popped on `done`).
+  loopStack: string[];
+  // PowerShell `foreach ($x in ...)` variable waiting for its `{ ... }` block.
+  pendingBlockVar: string | null;
+  // True when the current PowerShell pipeline stage receives workspace-local
+  // filesystem items (e.g. `Get-ChildItem ... | ForEach-Object { ... }`).
+  pipeSafe: boolean;
+  // True only immediately after a PowerShell scriptblock pipeline consumer
+  // (`ForEach-Object` / `Where-Object` / `%` / `?` / ...) so `{ ... }` opens a
+  // PowerShell pipeline scriptblock rather than a bash command group.
+  pipeBlockReady: boolean;
+  blockStack: BlockFrame[];
+}
+
+const newScope = (): CmdScope => ({ safeVars: new Set(), loopStack: [], pendingBlockVar: null, pipeSafe: false, pipeBlockReady: false, blockStack: [] });
+
+// Pipeline sources whose items are workspace-local paths when their own args stay inside roots.
+const PIPE_LIST_CMDS = new Set(['get-childitem', 'gci', 'get-item', 'gi', 'dir', 'ls', 'find', 'resolve-path']);
+// Pipeline stages that iterate/filter/sort those items without introducing external paths.
+const PIPE_PASS_CMDS = new Set(['foreach-object', 'foreach', '%', 'where-object', 'where', '?', 'sort-object', 'sort', 'select-object', 'select']);
+const PIPE_VAR_RE = /^\$(?:_|PSItem)(?:\.(?:FullName|Name|BaseName|DirectoryName|PSPath|Extension))?$/i;
+
+function deleteSafeVar(scope: CmdScope | undefined, name: string): void {
+  if (!scope) return;
+  scope.safeVars.delete(name);
+  for (let i = scope.loopStack.length - 1; i >= 0; i--) {
+    if (scope.loopStack[i] === name) scope.loopStack.splice(i, 1);
+  }
+  if (scope.pendingBlockVar === name) scope.pendingBlockVar = null;
+}
+
+function advanceScopeSep(scope: CmdScope, sep: Sep): void {
+  if (sep === '{') {
+    const blockPipe = scope.pipeSafe && scope.pipeBlockReady;
+    scope.blockStack.push({ pipeSafe: blockPipe, blockVar: scope.pendingBlockVar });
+    scope.pipeSafe = blockPipe;
+    scope.pipeBlockReady = false;
+    scope.pendingBlockVar = null;
+    return;
+  }
+  if (sep === '}') {
+    const frame = scope.blockStack.pop();
+    scope.pipeSafe = frame ? frame.pipeSafe : false;
+    scope.pipeBlockReady = false;
+    if (frame?.blockVar && !scope.loopStack.includes(frame.blockVar) && !scope.blockStack.some(b => b.blockVar === frame.blockVar)) {
+      scope.safeVars.delete(frame.blockVar);
+    }
+    return;
+  }
+  if (sep === '|') {
+    scope.pipeBlockReady = false;
+    return;
+  }
+  // Statement boundary (`;`, `\n`, `&&`, `||`): reset `pipeSafe` outside pipe
+  // blocks, or restore the enclosing block's pipeline state inside `{ ... }`.
+  scope.pipeSafe = scope.blockStack.length ? scope.blockStack[scope.blockStack.length - 1]!.pipeSafe : false;
+  scope.pipeBlockReady = false;
+  if (sep === ';' || sep === '\n') scope.pendingBlockVar = null;
+}
+
+function isSafeScopedVar(v: string, scope?: CmdScope): boolean {
+  if (!scope) return false;
+  if (scope.pipeSafe && scope.blockStack.length > 0 && scope.blockStack[scope.blockStack.length - 1]!.pipeSafe && PIPE_VAR_RE.test(v)) {
+    return true;
+  }
+  const m = v.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?:(\.[A-Za-z_]\w*)|([\\/])(.*))?$/);
+  if (m) {
+    const name = m[1] ?? m[2]!;
+    if (!scope.safeVars.has(name)) return false;
+    if (m[3] !== undefined) return /^\.(?:FullName|Name|BaseName|DirectoryName|PSPath|Extension)$/i.test(m[3]);
+    const rest = m[5];
+    if (rest === undefined) return true;
+    if (/^[\\/]/.test(rest) || rest.includes(':')) return false;
+    return !hasParentEscape(rest) && !hasEnvPathRef(rest);
+  }
+  return false;
+}
+
+function isOutsideSingle(v: string, roots: string[], scope?: CmdScope): boolean {
   if (!v) return false;
-  return isTildePath(v) || hasParentEscape(v) || hasEnvPathRef(v) || (isAbsLike(v) && !insideAny(v, roots));
+  if (isSafeScopedVar(v, scope)) return false;
+  return isTildePath(v) || hasParentEscape(v) || hasEnvPathRef(v)
+    || BARE_DRIVE_RE.test(v) || PS_PROVIDER_RE.test(v)
+    || (isAbsLike(v) && !insideAny(v, roots));
+}
+
+function isOutsideToken(v: string, roots: string[], scope?: CmdScope): boolean {
+  if (!v) return false;
+  if (isSafeScopedVar(v, scope)) return false;
+  if (v.includes(',')) return v.split(',').some(seg => isOutsideSingle(seg.trim(), roots, scope));
+  return isOutsideSingle(v, roots, scope);
 }
 
 // Arguments that name a path outside the workspace: absolute paths not under
 // any root, home-directory (~/) paths, env-var paths ($HOME, $env:..., %VAR%),
 // or relative parent traversal (../). Inspects flag values after '=' or ':'
 // (PowerShell -Path:C:\...) and attached POSIX short options (e.g. -f/etc/passwd).
-function outsidePaths(args: string[], roots: string[]): string[] {
+function outsidePaths(args: string[], roots: string[], scope?: CmdScope): string[] {
   const out: string[] = [];
   for (const a of args) {
     let v = a;
@@ -98,7 +234,7 @@ function outsidePaths(args: string[], roots: string[]): string[] {
         continue;
       }
     }
-    if (isOutsideToken(v, roots)) out.push(v);
+    if (isOutsideToken(v, roots, scope)) out.push(v);
   }
   return out;
 }
@@ -130,125 +266,232 @@ function part(level: Level, reason: string, rule: string, text: string, outside 
   return outside ? { level, reason, rule, text, outside: true } : { level, reason, rule, text };
 }
 
-function classifyPart(text: string, roots: string[]): Part {
+// Split PowerShell literal list items (e.g. `'a.js', 'b.js'` or `@('a.js','b.js')`).
+function splitPsLiteralList(raw: string): string[] | null {
+  const inner = raw.trim().replace(/^@\(([\s\S]*)\)$/, '$1').trim();
+  if (!inner || /[()]/.test(inner)) return null;
+  const out: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|([^\s,]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(inner))) {
+    // Preserve quoted empty strings (`""` / `''`) so callers never trust a
+    // loop variable that can expand to empty before `/...`.
+    if (m[1] !== undefined || m[2] !== undefined) out.push((m[1] ?? m[2]!).trim());
+    else if (m[3]!.trim()) out.push(m[3]!.trim());
+  }
+  return out.length ? out : null;
+}
+
+// Control keywords that wrap a command; negative lookahead `(?!-)` keeps
+// PowerShell cmdlets like `ForEach-Object` intact.
+const CTRL_PREFIX_RE = /^(if|elseif|elif|else|then|do|done|fi|while|until)(?=\s|$|\()\s*/i;
+
+function classifyPart(text: string, roots: string[], scope?: CmdScope): Part {
   // Control flow around commands: `if (...)`, `then`, `fi`, `else`… only the
   // commands themselves matter. Codex wraps test runs in
   // `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.
   let s = text.trim();
-  for (let k; (k = s.match(/^(if|elseif|elif|else|then|do|done|fi|while|until|foreach|for)\b\s*/i));) s = s.slice(k[0].length);
+  for (let k; (k = s.match(CTRL_PREFIX_RE));) {
+    if (k[1]!.toLowerCase() === 'done' && scope && scope.loopStack.length) {
+      const ended = scope.loopStack.pop()!;
+      if (!scope.loopStack.includes(ended) && !scope.blockStack.some(b => b.blockVar === ended)) {
+        scope.safeVars.delete(ended);
+      }
+    }
+    s = s.slice(k[0].length);
+  }
   while (/^\([\s\S]*\)$/.test(s)) s = s.slice(1, -1).trim();
   if (!s) return part('read', '', '', text);
-  if (s !== text.trim()) return classifyPart(s, roots);
-  if (s.startsWith('$')) {
-    // PowerShell `$x = <command>`: judge the command.
-    const asg = s.match(/^\$[\w:]+\s*=\s*([\s\S]*)$/);
-    if (asg) {
-      const rhs = asg[1]!.trim().replace(/^@?\(([\s\S]*)\)$/, '$1').trim();
-      return !rhs || /^[$'"\d]/.test(rhs) ? part('read', '', '', text) : classifyPart(rhs, roots);
+
+  // Bash `for <var> in <items>` header: verify every item stays inside workspace
+  // roots before trusting `$<var>` inside the loop body.
+  const bashFor = s.match(/^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]+)$/);
+  if (bashFor) {
+    const varName = bashFor[1]!;
+    const items = tokens(bashFor[2]!);
+    deleteSafeVar(scope, varName);
+    if (!items.length) return part('read', '', '', text);
+    if (items.some(it => isOutsideToken(it, roots, scope))) {
+      return part('unknown', '访问工作区以外的路径', 'for', text, true);
     }
-    // A test such as `$LASTEXITCODE -ne 0` or `$?`; anything else (e.g. `& $exe`) is unknown.
-    if (/^\$[\w:?]+(\s+-(eq|ne|gt|ge|lt|le|like|notlike|match|notmatch)\s+\S+)?$/i.test(s)) return part('read', '', '', text);
+    // Empty/whitespace items (e.g. `for d in ""`) can form `/etc/passwd` when
+    // concatenated as `"$d/etc/passwd"`, and `-` prefixed items (e.g. `-e`,
+    // `-delete`, `-c`) could inject flags into allowlisted commands; only trust
+    // non-empty, non-flag workspace items.
+    if (items.every(it => { const trimmed = it.trim(); return trimmed.length > 0 && !trimmed.startsWith('-'); })) {
+      scope?.safeVars.add(varName);
+      scope?.loopStack.push(varName);
+    }
+    return part('read', '', '', text);
+  }
+
+  // PowerShell `foreach ($<var> in <items>)` header.
+  const psFor = s.match(/^foreach\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]+)\)\s*$/i);
+  if (psFor) {
+    const varName = psFor[1]!;
+    const rhs = psFor[2]!.trim();
+    deleteSafeVar(scope, varName);
+    const literalItems = splitPsLiteralList(rhs);
+    if (literalItems) {
+      if (literalItems.some(it => isOutsideToken(it, roots, scope))) {
+        return part('unknown', '访问工作区以外的路径', 'foreach', text, true);
+      }
+      if (literalItems.every(it => { const trimmed = it.trim(); return trimmed.length > 0 && !trimmed.startsWith('-'); })) {
+        scope?.safeVars.add(varName);
+        if (scope) scope.pendingBlockVar = varName;
+      }
+      return part('read', '', '', text);
+    }
+    const inner = rhs.replace(/^\(([\s\S]*)\)$/, '$1').trim();
+    const innerScope = scope ? { ...newScope(), safeVars: new Set(scope.safeVars) } : undefined;
+    const res = classifyPart(inner, roots, innerScope);
+    if (res.level === 'read' && !res.outside && innerScope?.pipeSafe) {
+      scope?.safeVars.add(varName);
+      if (scope) scope.pendingBlockVar = varName;
+    }
+    return res;
+  }
+
+  if (s !== text.trim()) return classifyPart(s, roots, scope);
+  if (s.startsWith('$')) {
+    // PowerShell `$x = <command>`: judge the command, and invalidate any
+    // previously trusted loop/pipeline variable being reassigned.
+    const asg = s.match(/^\$([\w:]+)\s*=\s*([\s\S]*)$/);
+    if (asg) {
+      const vname = asg[1]!;
+      deleteSafeVar(scope, vname);
+      if (scope && /^(_|PSItem)$/i.test(vname)) {
+        scope.pipeSafe = false;
+        if (scope.blockStack.length) scope.blockStack[scope.blockStack.length - 1]!.pipeSafe = false;
+      }
+      const rhs = asg[2]!.trim().replace(/^@?\(([\s\S]*)\)$/, '$1').trim();
+      return !rhs || /^[$'"\d]/.test(rhs) ? part('read', '', '', text) : classifyPart(rhs, roots, scope);
+    }
+    // A test such as `$LASTEXITCODE -ne 0`, `$?`, or `$_.Name -like '*.md'`;
+    // anything else (e.g. `& $exe`) is unknown.
+    if (/^\$[\w:?]+(?:\.[A-Za-z_]\w*)*(\s+-(eq|ne|gt|ge|lt|le|like|notlike|match|notmatch)\s+(?:'[^']*'|"[^"]*"|\S+))?$/i.test(s)) return part('read', '', '', text);
     return part('unknown', '不在常用命令清单里', 'powershell-expression', text);
   }
   if (/^(exit|return|break|continue)\b/i.test(s)) return part('read', '', '', text);
 
-  let t = tokens(text);
-  while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t = t.slice(1);   // FOO=bar cmd
+  let t = tokens(s);
+  while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) {
+    deleteSafeVar(scope, t[0]!.slice(0, t[0]!.indexOf('=')));
+    t = t.slice(1);   // FOO=bar cmd
+  }
   if (!t.length) return part('read', '', '', text);
   const prog = basename(t[0]!).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
   const args = t.slice(1);
   const sub = (args.find(a => !a.startsWith('-')) ?? '').toLowerCase();
-  const outside = outsidePaths(args, roots);
+  const outside = outsidePaths(args, roots, scope);
+
+  const finish = (p: Part): Part => {
+    if (scope) {
+      if (PIPE_LIST_CMDS.has(prog)) {
+        scope.pipeSafe = outside.length === 0 && p.level === 'read' && !p.outside;
+        scope.pipeBlockReady = false;
+      } else if (PIPE_PASS_CMDS.has(prog)) {
+        scope.pipeSafe = scope.pipeSafe && outside.length === 0 && p.level === 'read' && !p.outside;
+        scope.pipeBlockReady = scope.pipeSafe;
+      } else {
+        scope.pipeSafe = false;
+        scope.pipeBlockReady = false;
+      }
+    }
+    return p;
+  };
 
   // Output redirection writes a file.
-  const redirect = text.match(/(?:^|[^\d&])>>?\s*("[^"]+"|'[^']+'|\S+)/);
+  const redirect = s.match(/(?:^|[^\d&])>>?\s*("[^"]+"|'[^']+'|\S+)/);
   if (redirect) {
     const target = redirect[1]!.replace(/^["']|["']$/g, '');
-    if (!/^(\/dev\/null|\$null|nul)$/i.test(target) && isOutsideToken(target, roots)) {
-      return part('unknown', '写入工作区以外的文件', `> ${target}`, text, true);
+    if (!/^(\/dev\/null|\$null|nul)$/i.test(target) && isOutsideToken(target, roots, scope)) {
+      return finish(part('unknown', '写入工作区以外的文件', `> ${target}`, text, true));
     }
   }
   const writes = redirect && !/^(\/dev\/null|\$null|nul)$/i.test(redirect[1]!.replace(/^["']|["']$/g, ''));
 
-  if (DELETE.has(prog)) return part('danger', '删除文件', prog, text);
-  if (NETWORK.has(prog)) return part('danger', '联网下载或远程连接', prog, text);
-  if (SYSTEM.has(prog)) return part('danger', '系统级操作', prog, text);
-  if (INSTALLERS.has(prog)) return part('danger', '安装软件', prog, text);
-  if (SHELLS.has(prog)) return part('unknown', '嵌套执行其他命令', prog, text);
+  if (DELETE.has(prog)) return finish(part('danger', '删除文件', prog, text));
+  if (NETWORK.has(prog)) return finish(part('danger', '联网下载或远程连接', prog, text));
+  if (SYSTEM.has(prog)) return finish(part('danger', '系统级操作', prog, text));
+  if (INSTALLERS.has(prog)) return finish(part('danger', '安装软件', prog, text));
+  if (SHELLS.has(prog)) return finish(part('unknown', '嵌套执行其他命令', prog, text));
 
   if (prog === 'cd' || prog === 'set-location' || prog === 'sl' || prog === 'pushd' || prog === 'popd' || prog === 'chdir') {
-    return outside.length ? part('unknown', '切换到工作区以外的目录', prog, text, true) : part('read', '', '', text);
+    return finish(outside.length ? part('unknown', '切换到工作区以外的目录', prog, text, true) : part('read', '', '', text));
   }
-  if (prog === 'git') return classifyGit(args, text, roots);
+  if (prog === 'git') return finish(classifyGit(args, text, roots, scope));
   if (['npm', 'pnpm', 'yarn', 'bun'].includes(prog)) {
     if (PKG_INSTALL.has(sub) || (prog === 'yarn' && args.length === 0) || (prog === 'bun' && sub === 'x')) {
-      return part('danger', sub === 'publish' ? '发布软件包' : '安装或修改依赖', `${prog} ${sub || 'install'}`, text);
+      return finish(part('danger', sub === 'publish' ? '发布软件包' : '安装或修改依赖', `${prog} ${sub || 'install'}`, text));
     }
     if (['test', 't', 'run', 'run-script', 'tst', 'build', 'lint', 'typecheck', 'start', 'exec', 'list', 'ls', 'outdated', 'why', 'view', 'info'].includes(sub)) {
-      return sub === 'exec' ? part('unknown', '执行任意命令', `${prog} exec`, text) : part('safe', '', '', text);
+      return finish(sub === 'exec' ? part('unknown', '执行任意命令', `${prog} exec`, text) : part('safe', '', '', text));
     }
-    return part('unknown', '不在常用命令清单里', `${prog} ${sub}`, text);
+    return finish(part('unknown', '不在常用命令清单里', `${prog} ${sub}`, text));
   }
   if (prog === 'npx' || prog === 'pnpx') {
     const tool = (args.find(a => !a.startsWith('-')) ?? '').toLowerCase().replace(/@.*$/, '');
-    return TEST_TOOLS.has(tool) ? part('safe', '', '', text) : part('unknown', '通过 npx 运行可能需要下载的工具', `npx ${tool}`, text);
+    return finish(TEST_TOOLS.has(tool) ? part('safe', '', '', text) : part('unknown', '通过 npx 运行可能需要下载的工具', `npx ${tool}`, text));
   }
   if (['python', 'python3', 'py'].includes(prog)) {
     const m = args.indexOf('-m');
     if (m >= 0) {
       const mod = (args[m + 1] ?? '').toLowerCase();
-      if (mod === 'pip') return part('danger', '安装或修改依赖', 'pip', text);
-      if (TEST_TOOLS.has(mod) || mod === 'unittest' || mod === 'compileall' || mod === 'py_compile') return part('safe', '', '', text);
-      return part('unknown', '不在常用命令清单里', `python -m ${mod}`, text);
+      if (mod === 'pip') return finish(part('danger', '安装或修改依赖', 'pip', text));
+      if (TEST_TOOLS.has(mod) || mod === 'unittest' || mod === 'compileall' || mod === 'py_compile') return finish(part('safe', '', '', text));
+      return finish(part('unknown', '不在常用命令清单里', `python -m ${mod}`, text));
     }
-    if (args.includes('-c')) return part('unknown', '执行内联代码', 'python -c', text);
-    return outside.length ? part('unknown', '运行工作区以外的脚本', prog, text, true) : part('safe', '', '', text);
+    if (args.includes('-c')) return finish(part('unknown', '执行内联代码', 'python -c', text));
+    return finish(outside.length ? part('unknown', '运行工作区以外的脚本', prog, text, true) : part('safe', '', '', text));
   }
   if (prog === 'node' || prog === 'deno') {
-    if (args.some(a => a === '-e' || a === '--eval' || a === '-p' || a === '--print')) return part('unknown', '执行内联代码', `${prog} -e`, text);
-    if (prog === 'deno' && sub && !['test', 'run', 'check', 'lint', 'fmt'].includes(sub)) return part('unknown', '不在常用命令清单里', `deno ${sub}`, text);
-    return outside.length ? part('unknown', '运行工作区以外的脚本', prog, text, true) : part('safe', '', '', text);
+    if (args.some(a => a === '-e' || a === '--eval' || a === '-p' || a === '--print')) return finish(part('unknown', '执行内联代码', `${prog} -e`, text));
+    if (prog === 'deno' && sub && !['test', 'run', 'check', 'lint', 'fmt'].includes(sub)) return finish(part('unknown', '不在常用命令清单里', `deno ${sub}`, text));
+    if (outside.length) return finish(part('unknown', '运行工作区以外的脚本', prog, text, true));
+    if (prog === 'node' && args.some(a => a === '--check' || a === '-c')) return finish(part(writes ? 'safe' : 'read', '', '', text));
+    return finish(part('safe', '', '', text));
   }
   if (['pip', 'pip3', 'poetry', 'pipenv', 'uv', 'conda'].includes(prog)) {
-    return ['list', 'show', 'freeze', 'check'].includes(sub) ? part('read', '', '', text) : part('danger', '安装或修改依赖', `${prog} ${sub}`, text);
+    return finish(['list', 'show', 'freeze', 'check'].includes(sub) ? part('read', '', '', text) : part('danger', '安装或修改依赖', `${prog} ${sub}`, text));
   }
   if (prog === 'go') {
-    if (['test', 'build', 'vet', 'fmt', 'run', 'version', 'env', 'list'].includes(sub)) return part('safe', '', '', text);
-    return part(['get', 'install'].includes(sub) ? 'danger' : 'unknown', ['get', 'install'].includes(sub) ? '安装或修改依赖' : '不在常用命令清单里', `go ${sub}`, text);
+    if (['test', 'build', 'vet', 'fmt', 'run', 'version', 'env', 'list'].includes(sub)) return finish(part('safe', '', '', text));
+    return finish(part(['get', 'install'].includes(sub) ? 'danger' : 'unknown', ['get', 'install'].includes(sub) ? '安装或修改依赖' : '不在常用命令清单里', `go ${sub}`, text));
   }
   if (prog === 'cargo') {
-    if (['test', 'build', 'check', 'clippy', 'fmt', 'run', 'bench', 'doc', 'tree', 'metadata'].includes(sub)) return part('safe', '', '', text);
-    return part(['add', 'install', 'remove', 'update', 'publish'].includes(sub) ? 'danger' : 'unknown',
-      ['add', 'install', 'remove', 'update', 'publish'].includes(sub) ? '安装或修改依赖' : '不在常用命令清单里', `cargo ${sub}`, text);
+    if (['test', 'build', 'check', 'clippy', 'fmt', 'run', 'bench', 'doc', 'tree', 'metadata'].includes(sub)) return finish(part('safe', '', '', text));
+    return finish(part(['add', 'install', 'remove', 'update', 'publish'].includes(sub) ? 'danger' : 'unknown',
+      ['add', 'install', 'remove', 'update', 'publish'].includes(sub) ? '安装或修改依赖' : '不在常用命令清单里', `cargo ${sub}`, text));
   }
   if (prog === 'dotnet') {
-    if (['test', 'build', 'run', 'format', '--info', '--version'].includes(sub || args[0] || '')) return part('safe', '', '', text);
-    return part(['add', 'restore', 'tool'].includes(sub) ? 'danger' : 'unknown', ['add', 'restore', 'tool'].includes(sub) ? '安装或修改依赖' : '不在常用命令清单里', `dotnet ${sub}`, text);
+    if (['test', 'build', 'run', 'format', '--info', '--version'].includes(sub || args[0] || '')) return finish(part('safe', '', '', text));
+    return finish(part(['add', 'restore', 'tool'].includes(sub) ? 'danger' : 'unknown', ['add', 'restore', 'tool'].includes(sub) ? '安装或修改依赖' : '不在常用命令清单里', `dotnet ${sub}`, text));
   }
-  if (TEST_TOOLS.has(prog)) return part('safe', '', '', text);
+  if (TEST_TOOLS.has(prog)) return finish(part('safe', '', '', text));
   if (prog === 'find') {
     if (args.some(a => ['-delete', '-exec', '-execdir', '-ok', '-okdir'].includes(a))) {
-      return part(args.includes('-delete') ? 'danger' : 'unknown', args.includes('-delete') ? '删除文件' : '对找到的文件执行命令', 'find -exec', text);
+      return finish(part(args.includes('-delete') ? 'danger' : 'unknown', args.includes('-delete') ? '删除文件' : '对找到的文件执行命令', 'find -exec', text));
     }
-    return outside.length ? part('unknown', '访问工作区以外的路径', prog, text, true) : part('read', '', '', text);
+    return finish(outside.length ? part('unknown', '访问工作区以外的路径', prog, text, true) : part('read', '', '', text));
   }
   if (prog === 'sed') {
-    if (args.some(a => a === '-i' || a.startsWith('-i'))) return outside.length ? part('unknown', '修改工作区以外的文件', prog, text, true) : part('safe', '', '', text);
-    return outside.length ? part('unknown', '访问工作区以外的路径', prog, text, true) : part('read', '', '', text);
+    if (args.some(a => a === '-i' || a.startsWith('-i'))) return finish(outside.length ? part('unknown', '修改工作区以外的文件', prog, text, true) : part('safe', '', '', text));
+    return finish(outside.length ? part('unknown', '访问工作区以外的路径', prog, text, true) : part('read', '', '', text));
   }
   if (['mkdir', 'md', 'touch', 'new-item', 'ni', 'cp', 'copy', 'copy-item', 'mv', 'move', 'move-item', 'ren', 'rename', 'rename-item', 'set-content', 'add-content', 'out-file', 'tee'].includes(prog)) {
-    return outside.length ? part('unknown', '修改工作区以外的文件', prog, text, true) : part('safe', '', '', text);
+    return finish(outside.length ? part('unknown', '修改工作区以外的文件', prog, text, true) : part('safe', '', '', text));
   }
   if (READ_CMDS.has(prog)) {
     if (outside.length && !['echo', 'printf', 'write-output', 'write-host'].includes(prog)) {
-      return part('unknown', '访问工作区以外的路径', prog, text, true);
+      return finish(part('unknown', '访问工作区以外的路径', prog, text, true));
     }
-    return part(writes ? 'safe' : 'read', '', '', text);
+    return finish(part(writes ? 'safe' : 'read', '', '', text));
   }
-  return part('unknown', '不在常用命令清单里', prog, text);
+  return finish(part('unknown', '不在常用命令清单里', prog, text));
 }
 
-function classifyGit(args: string[], text: string, roots: string[]): Part {
+function classifyGit(args: string[], text: string, roots: string[], scope?: CmdScope): Part {
   // Global options before the subcommand; -C / --git-dir / --work-tree must
   // stay inside the workspace, and -c overrides config (e.g. core.pager / alias)
   // which can execute arbitrary commands.
@@ -260,18 +503,18 @@ function classifyGit(args: string[], text: string, roots: string[]): Part {
     }
     if (/^(-C|--git-dir|--work-tree)$/.test(flag)) {
       const val = args[i + 1] ?? '';
-      if (isOutsideToken(val, roots)) return part('unknown', '访问工作区以外的仓库', `git ${flag}`, text, true);
+      if (isOutsideToken(val, roots, scope)) return part('unknown', '访问工作区以外的仓库', `git ${flag}`, text, true);
       i += 2;
       continue;
     }
     if (flag.startsWith('-C') && flag.length > 2) {
       const val = flag.slice(2).replace(/^["']|["']$/g, '');
-      if (isOutsideToken(val, roots)) return part('unknown', '访问工作区以外的仓库', 'git -C', text, true);
+      if (isOutsideToken(val, roots, scope)) return part('unknown', '访问工作区以外的仓库', 'git -C', text, true);
       i += 1;
       continue;
     }
     if (/^(--git-dir|--work-tree)=/.test(flag)) {
-      if (outsidePaths([flag], roots).length) return part('unknown', '访问工作区以外的仓库', 'git', text, true);
+      if (outsidePaths([flag], roots, scope).length) return part('unknown', '访问工作区以外的仓库', 'git', text, true);
       i += 1;
       continue;
     }
@@ -279,7 +522,9 @@ function classifyGit(args: string[], text: string, roots: string[]): Part {
   }
   const sub = (args[i] ?? '').toLowerCase();
   const rest = args.slice(i + 1);
-  if (outsidePaths(rest, roots).length) return part('unknown', '访问工作区以外的路径', `git ${sub || ''}`.trim(), text, true);
+  if (isOutsideToken(args[i] ?? '', roots, scope) || outsidePaths(rest, roots, scope).length) {
+    return part('unknown', '访问工作区以外的路径', `git ${sub || ''}`.trim(), text, true);
+  }
   if (sub === 'branch') {
     if (rest.some(a => ['-d', '-D', '--delete', '-m', '-M', '--move', '-f', '--force'].includes(a))) return part('danger', '删除或改写分支', 'git branch -D', text);
     return part(rest.filter(a => !a.startsWith('-')).length ? 'unknown' : 'read', '新建分支', 'git branch', text);
@@ -306,9 +551,14 @@ function classifyGit(args: string[], text: string, roots: string[]): Part {
 }
 
 export function classifyCommand(cmd: string, roots: string[]): Classified {
-  const pieces = splitCommand(cmd);
-  if (!pieces) return { level: 'unknown', reason: '包含命令替换，无法逐段判断', parts: [part('unknown', '包含命令替换，无法逐段判断', 'shell-substitution', cmd)] };
-  const parts = pieces.map(p => classifyPart(p, roots));
+  const segs = splitSegments(cmd);
+  if (!segs) return { level: 'unknown', reason: '包含命令替换，无法逐段判断', parts: [part('unknown', '包含命令替换，无法逐段判断', 'shell-substitution', cmd)] };
+  const scope = newScope();
+  const parts: Part[] = [];
+  for (const seg of segs) {
+    if (seg.kind === 'sep') { advanceScopeSep(scope, seg.sep); continue; }
+    parts.push(classifyPart(seg.text, roots, scope));
+  }
   const worst = parts.reduce<Part>((a, b) => (RANK[b.level] > RANK[a.level] ? b : a), part('read', '', '', ''));
   return { level: worst.level, reason: worst.reason, parts };
 }
@@ -317,7 +567,7 @@ export const atLeast = (l: Level, min: Level) => RANK[l] >= RANK[min];
 
 const SHELL_WRITE_CMDS = new Set([
   'mkdir', 'md', 'touch', 'new-item', 'ni', 'mv', 'move', 'move-item', 'ren', 'rename', 'rename-item',
-  'set-content', 'sc', 'add-content', 'ac', 'out-file', 'tee', 'chmod', 'chown', 'attrib', 'truncate', 'dd',
+  'set-content', 'sc', 'add-content', 'ac', 'out-file', 'tee', 'tee-object', 'chmod', 'chown', 'attrib', 'truncate', 'dd',
 ]);
 
 function extractArgValues(args: string[]): string[] {
@@ -421,8 +671,8 @@ export function shellWritesReadOnly(
     return null;
   };
   const redirRe = /(?:^|[\s;|&(])(?:\d+|&)?>>?\s*(?!&)("[^"]+"|'[^']+'|\S+)/g;
-  const pieces = splitCommand(cmd);
-  if (!pieces) {
+  const segs = splitSegments(cmd);
+  if (!segs) {
     // Command substitution (`$(...)`, backticks, `<(...)`): check redirections,
     // cwd inside a read-only ref dir, or mutating/script keywords referencing a read-only root.
     let rm: RegExpExecArray | null;
@@ -443,10 +693,54 @@ export function shellWritesReadOnly(
     }
     return null;
   }
+  const scope = newScope();
+  // Track loop/pipeline variables whose source items came from a read-only root
+  // so `Get-ChildItem D:\ref | ForEach-Object { Remove-Item $_.FullName }` or
+  // `for f in D:\ref\a; do rm "$f"; done` is still blocked even when cwd is writable.
+  const roVars = new Map<string, string>();
+  let pipeRoHit: string | null = null;
+  const blockPipeRoStack: (string | null)[] = [];
+  const scopedRoHit = (raw: string, cwd: string | undefined): string | null => {
+    const direct = roHit(raw, cwd);
+    if (direct) return direct;
+    const v = raw.replace(/^["']|["']$/g, '').trim();
+    if (pipeRoHit && PIPE_VAR_RE.test(v)) return pipeRoHit;
+    const vm = v.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?:[\\/.]|$)/);
+    if (vm) {
+      const name = vm[1] ?? vm[2]!;
+      return roVars.get(name) ?? null;
+    }
+    return null;
+  };
   let curCwd = baseCwd;
-  for (const rawPiece of pieces) {
-    let s = rawPiece.trim();
-    for (let k; (k = s.match(/^(if|elseif|elif|else|then|do|done|fi|while|until|foreach|for)\b\s*/i));) s = s.slice(k[0].length);
+  let fromPipe = false;
+  for (const seg of segs) {
+    if (seg.kind === 'sep') {
+      fromPipe = seg.sep === '|';
+      if (seg.sep === '{') blockPipeRoStack.push(pipeRoHit);
+      else if (seg.sep === '}') {
+        const closingVar = scope.blockStack.length ? scope.blockStack[scope.blockStack.length - 1]!.blockVar : null;
+        pipeRoHit = blockPipeRoStack.pop() ?? null;
+        if (closingVar && !scope.loopStack.includes(closingVar)) roVars.delete(closingVar);
+      } else if (seg.sep !== '|') {
+        pipeRoHit = blockPipeRoStack.length ? blockPipeRoStack[blockPipeRoStack.length - 1]! : null;
+      }
+      advanceScopeSep(scope, seg.sep);
+      continue;
+    }
+    const pipedIn = fromPipe;
+    fromPipe = false;
+    let s = seg.text.trim();
+    for (let k; (k = s.match(CTRL_PREFIX_RE));) {
+      if (k[1]!.toLowerCase() === 'done' && scope.loopStack.length) {
+        const ended = scope.loopStack.pop()!;
+        if (!scope.loopStack.includes(ended) && !scope.blockStack.some(b => b.blockVar === ended)) {
+          scope.safeVars.delete(ended);
+          roVars.delete(ended);
+        }
+      }
+      s = s.slice(k[0].length);
+    }
     while (/^\([\s\S]*\)$/.test(s)) s = s.slice(1, -1).trim();
     if (!s) continue;
 
@@ -454,12 +748,58 @@ export function shellWritesReadOnly(
     redirRe.lastIndex = 0;
     let rm: RegExpExecArray | null;
     while ((rm = redirRe.exec(s))) {
-      const hit = roHit(rm[1]!, curCwd);
+      const hit = scopedRoHit(rm[1]!, curCwd);
       if (hit) return hit;
     }
 
+    // 1a. Loop headers: update scope & record if any loop item sits in a read-only root.
+    const bashFor = s.match(/^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]+)$/);
+    if (bashFor) {
+      const varName = bashFor[1]!;
+      let ro: string | null = null;
+      for (const it of tokens(bashFor[2]!)) {
+        const hit = scopedRoHit(it, curCwd);
+        if (hit) { ro = hit; break; }
+      }
+      if (ro) roVars.set(varName, ro); else roVars.delete(varName);
+      classifyPart(s, allRoots, scope);
+      continue;
+    }
+    const psFor = s.match(/^foreach\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]+)\)\s*$/i);
+    if (psFor) {
+      const varName = psFor[1]!;
+      const literalItems = splitPsLiteralList(psFor[2]!);
+      const probeItems = literalItems ?? extractArgValues(tokens(psFor[2]!.trim().replace(/^\(([\s\S]*)\)$/, '$1')).slice(1));
+      let ro: string | null = null;
+      for (const it of probeItems) {
+        for (const segVal of it.split(',')) {
+          const hit = scopedRoHit(segVal, curCwd);
+          if (hit) { ro = hit; break; }
+        }
+        if (ro) break;
+      }
+      if (!ro && !literalItems && curCwd) ro = roHit(curCwd, undefined);
+      if (ro) roVars.set(varName, ro); else roVars.delete(varName);
+      classifyPart(s, allRoots, scope);
+      continue;
+    }
+    const psAsg = s.match(/^\$([\w:]+)\s*=/);
+    if (psAsg) {
+      const vname = psAsg[1]!;
+      roVars.delete(vname);
+      if (/^(_|PSItem)$/i.test(vname)) {
+        pipeRoHit = null;
+        if (blockPipeRoStack.length) blockPipeRoStack[blockPipeRoStack.length - 1] = null;
+      }
+    }
+
     let t = tokens(s);
-    while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) t = t.slice(1);
+    while (t.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]!)) {
+      const vname = t[0]!.slice(0, t[0]!.indexOf('='));
+      deleteSafeVar(scope, vname);
+      roVars.delete(vname);
+      t = t.slice(1);
+    }
     if (!t.length) continue;
     const prog = basename(t[0]!).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
     const args = t.slice(1);
@@ -473,6 +813,9 @@ export function shellWritesReadOnly(
       if (curCwd) { const hit = refHit(curCwd, undefined); if (hit) return hit; }
       const hit = mentionsRo(s, curCwd, strictRoRoots);
       if (hit) return hit;
+      pipeRoHit = null;
+      scope.pipeSafe = false;
+      scope.pipeBlockReady = false;
       continue;
     }
 
@@ -482,6 +825,9 @@ export function shellWritesReadOnly(
       if (dest && !isTildePath(dest) && !hasEnvPathRef(dest)) {
         curCwd = isAbsLike(dest) ? resolve(dest) : (curCwd ? resolve(curCwd, dest) : undefined);
       }
+      pipeRoHit = null;
+      scope.pipeSafe = false;
+      scope.pipeBlockReady = false;
       continue;
     }
 
@@ -519,7 +865,8 @@ export function shellWritesReadOnly(
         }
         i += flag === '--namespace' || flag === '-c' || flag === '--config-env' ? 2 : 1;
       }
-      const p = classifyPart(s, allRoots);
+      const p = classifyPart(s, allRoots, scope);
+      pipeRoHit = null;
       if (p.level !== 'read') {
         if (gitCwd) { const hit = refHit(gitCwd, undefined); if (hit) return hit; }
         for (const gt of gitTargets) { const hit = roHit(gt, curCwd); if (hit) return hit; }
@@ -540,11 +887,14 @@ export function shellWritesReadOnly(
         if (/^-t.+/.test(a)) { explicitDest = a.slice(2); continue; }
         if (!a.startsWith('-')) pos.push(a);
       }
-      const dest = explicitDest ?? (pos.length >= 2 ? pos[pos.length - 1]! : (pos.length === 1 && curCwd ? curCwd : null));
+      const dest = explicitDest ?? (pos.length >= 2 ? pos[pos.length - 1]! : ((pos.length === 1 || pipedIn) && curCwd ? curCwd : null));
       if (dest) {
-        const hit = roHit(dest, curCwd);
+        const hit = scopedRoHit(dest, curCwd);
         if (hit) return hit;
       }
+      pipeRoHit = null;
+      scope.pipeSafe = false;
+      scope.pipeBlockReady = false;
       continue;
     }
 
@@ -552,21 +902,49 @@ export function shellWritesReadOnly(
     const isMutating = DELETE.has(prog)
       || SHELL_WRITE_CMDS.has(prog)
       || (prog === 'sed' && args.some(a => a === '-i' || a.startsWith('-i')))
-      || (prog === 'find' && args.includes('-delete'));
+      || (prog === 'find' && args.some(a => ['-delete', '-exec', '-execdir', '-ok', '-okdir'].includes(a)));
     if (isMutating) {
-      for (const v of extractArgValues(args)) {
-        const hit = roHit(v, curCwd);
+      const vals = extractArgValues(args);
+      for (const v of vals) {
+        const hit = scopedRoHit(v, curCwd);
         if (hit) return hit;
+      }
+      // PowerShell pipeline binding (`Get-ChildItem D:\ref | Remove-Item -Force`,
+      // `Get-Item D:\ref\a | Clear-Content` / `Set-Content -Value x` / `Move-Item -Destination ...`).
+      if (pipedIn && pipeRoHit) {
+        const hasExplicitPath = args.some(a => /^-(?:path|literalpath)(?:[:=]|$)/i.test(a))
+          || (args.length > 0 && !args[0]!.startsWith('-'));
+        const pipeTargetsItems = DELETE.has(prog)
+          || ['mv', 'move', 'move-item', 'ren', 'rename', 'rename-item', 'attrib', 'chmod', 'chown'].includes(prog)
+          || (['set-content', 'sc', 'add-content', 'ac'].includes(prog) && !hasExplicitPath);
+        if (pipeTargetsItems) return pipeRoHit;
       }
       if (curCwd) {
         const hit = refHit(curCwd, undefined);
         if (hit) return hit;
       }
+      pipeRoHit = null;
+      scope.pipeSafe = false;
+      scope.pipeBlockReady = false;
       continue;
     }
 
     // 6. Any other non-read command running with cwd inside a read-only reference dir.
-    const p = classifyPart(s, allRoots);
+    const p = classifyPart(s, allRoots, scope);
+    if (PIPE_LIST_CMDS.has(prog)) {
+      let srcHit: string | null = null;
+      for (const v of extractArgValues(args)) {
+        for (const segVal of v.split(',')) {
+          const hit = scopedRoHit(segVal, curCwd);
+          if (hit) { srcHit = hit; break; }
+        }
+        if (srcHit) break;
+      }
+      if (!srcHit && curCwd) srcHit = roHit(curCwd, undefined);
+      pipeRoHit = srcHit;
+    } else if (!PIPE_PASS_CMDS.has(prog)) {
+      pipeRoHit = null;
+    }
     if (p.level !== 'read' && curCwd) {
       const hit = refHit(curCwd, undefined);
       if (hit) return hit;

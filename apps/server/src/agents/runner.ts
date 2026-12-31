@@ -140,7 +140,7 @@ export class AgentRunner {
       timings: () => ({ retryMs: LIMITS.usageLimitRetryMs, marginMs: LIMITS.usageLimitMarginMs }),
       fmtAge,
       fmtClock,
-      tellCreators: (gid, text) => this.tellCreators(gid, text),
+      tellAgentOwner: (gid, memberId, text) => this.tellAgentOwner(gid, memberId, text),
       countRound: gid => this.countRound(gid),
       wake: id => this.wake(id),
     });
@@ -379,6 +379,11 @@ export class AgentRunner {
   private tellCreators(gid: string, text: string): void {
     const creators = this.store.creatorMembers(gid);
     this.post(gid, `${text} ${creators.map(c => '@' + c.name).join(' ')}`.trim(), creators.map(c => c.id));
+  }
+
+  private tellAgentOwner(gid: string, memberId: string, text: string): void {
+    const owners = this.store.agentOwnerMembers(gid, memberId);
+    this.post(gid, `${text} ${owners.map(c => '@' + c.name).join(' ')}`.trim(), owners.map(c => c.id));
   }
 
   // ---- control ----
@@ -763,8 +768,8 @@ export class AgentRunner {
   }
 
   private ownerActions(groupId: string, owner: Member, projectDirs: string[]): OwnerActions {
-    const creators = () => this.store.creatorMembers(groupId);
-    const mention = () => creators().map(c => '@' + c.name).join(' ');
+    const owners = () => this.store.agentOwnerMembers(groupId, owner.id);
+    const mention = () => owners().map(c => '@' + c.name).join(' ');
     const agents = () => this.store.members(groupId).filter(m => m.kind === 'agent');
     const ownerNodeId = this.store.nodeOfMember(owner.id);
     const ownerAgent = this.store.getAgent(owner.id);
@@ -812,7 +817,7 @@ export class AgentRunner {
         shareDiff: ownerAgent.shareDiff ?? !ownerNodeId,
         groupBudgetUsd: ownerAgent.groupBudgetUsd ?? 0,
       }], owner, true);
-      const n = this.store.systemNotice(groupId, `${notice} ${mention()}`.trim(), creators().map(c => c.id));
+      const n = this.store.systemNotice(groupId, `${notice} ${mention()}`.trim(), owners().map(c => c.id));
       this.hub.groupChanged(groupId, [...msgs, n]);
       return `${def.snapshot.name} 已加入群聊，现在可以在回复里 @${def.snapshot.name} 分派任务。`;
     };
@@ -881,7 +886,7 @@ export class AgentRunner {
         this.post(agent.groupId, `⏳ ${agent.name} 已经 ${age}没有任何输出，已请群主 ${owner.name} 查看`);
         if (this.countRound(agent.groupId)) this.wake(owner.id);
       } else {
-        this.tellCreators(agent.groupId, `⏳ 群主 ${agent.name} 已经 ${age}没有任何输出，可能卡住了，可以在群顶部停止它。`);
+        this.tellAgentOwner(agent.groupId, agent.id, `⏳ ${owner ? '群主 ' : ''}${agent.name} 已经 ${age}没有任何输出，可能卡住了，可以在群顶部停止它。`);
       }
     }
     for (const gid of this.store.allGroupIds()) {
@@ -960,9 +965,7 @@ export class AgentRunner {
       this.queued.delete(memberId);
       if (!this.capNoticed.has(memberId)) {
         this.capNoticed.add(memberId);
-        const ownerUid = agent.agentOwnerId ?? agent.snapshot?.addedBy;
-        const owner = this.store.members(groupId).find(m => m.kind === 'human' && m.userId === ownerUid);
-        this.post(groupId, `⏸ ${agent.name} 在本群已花费 $${(cap - capLeft).toFixed(2)}，达到它的主人设的上限 $${cap}，暂停回复。在右侧成员列表点「设置」提高上限后再 @ 它即可继续。${owner ? ' @' + owner.name : ''}`, owner ? [owner.id] : []);
+        this.tellAgentOwner(groupId, memberId, `⏸ ${agent.name} 在本群已花费 $${(cap - capLeft).toFixed(2)}，达到它的主人设的上限 $${cap}，暂停回复。在右侧成员列表点「设置」提高上限后再 @ 它即可继续。`);
       }
       return;
     }
@@ -1340,10 +1343,10 @@ export class AgentRunner {
           this.post(gid, `⚠ ${name} 两次没能解决 ${repo} 的合并冲突（${files}），已交给群主 ${owner.name} 协调`);
           if (this.countRound(gid)) this.wake(owner.id);
         } else {
-          this.tellCreators(gid, `⚠ ${name} 多次没能解决 ${repo} 的合并冲突（${files}），需要你处理。`);
+          this.tellAgentOwner(gid, memberId, `⚠ ${name} 多次没能解决 ${repo} 的合并冲突（${files}），需要你处理。`);
         }
       } else if (o.kind === 'blocked') {
-        this.tellCreators(gid, `⚠ 无法把 ${name} 的改动合并到 ${into}：${o.reason}。改动保留在分支 ${o.tree.branch}。处理好之后，让 ${name} 再完成一轮即可自动重试合并。`);
+        this.tellAgentOwner(gid, memberId, `⚠ 无法把 ${name} 的改动合并到 ${into}：${o.reason}。改动保留在分支 ${o.tree.branch}。处理好之后，让 ${name} 再完成一轮即可自动重试合并。`);
       }
     }
     return routed;
@@ -1376,7 +1379,7 @@ export class AgentRunner {
       this.post(gid, `⚠ ${agent.name} 出错：${err}。已交给群主 ${owner.name} 处理`);
       if (this.countRound(gid)) this.wake(owner.id);
     } else {
-      this.tellCreators(gid, `⚠ ${owner ? '群主 ' : ''}${agent.name} 出错：${err}。需要你处理`);
+      this.tellAgentOwner(gid, agent.id, `⚠ ${owner ? '群主 ' : ''}${agent.name} 出错：${err}。需要你处理`);
     }
   }
 

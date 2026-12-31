@@ -12,6 +12,7 @@ import { nodeAdapters } from '../src/node/connect.ts';
 import { ModelCatalog } from '../src/agents/catalog.ts';
 import { mirrorSkillBundle, packSkill } from '../src/agents/library.ts';
 import { Peer, type Wire } from '../src/node/peer.ts';
+import { LIMITS } from '../src/agents/runner.ts';
 import { agentHarness } from './harness.ts';
 
 // M12c: an AI on its owner's own computer. The computer pairs with a
@@ -1060,5 +1061,180 @@ test('security: malicious node cannot exfiltrate Hub files via spoofed defs.list
     assert.ok(existsSync(join(nodeDefs, 'agents', 'ok-def.md')));
   } finally {
     hubPeer.close();
+  }
+});
+
+test('remote AI failure, usage-limit, and remote ask_human string[] options route to the AI owner', async () => {
+  Object.assign(LIMITS, { autoRetries: 0, usageLimitMarginMs: 0 });
+  const inv = (await h.owner.req('POST', '/api/invites', {})).data.code as string;
+  const bob = h.srv.client();
+  assert.equal((await bob.req('POST', '/api/register', { name: '海龙', password: 'password123', invite: inv })).status, 200);
+  const bobUser = (await bob.req('GET', '/api/me')).data.user as { id: string; name: string };
+  const aliceUser = (await h.owner.req('GET', '/api/me')).data.user as { id: string; name: string };
+
+  let bobScript: Script = () => reply('ok');
+  const bobFake = new FakeAdapter((req, i) => bobScript(req, i));
+  const bobDir = folder();
+  const bobNode = await connectNode('hailong-pc', undefined, { user: bob, adapter: bobFake, allowedDirs: () => [bobDir] });
+  try {
+    // Hub owner (alice) creates a group with no group owner and invites 海龙;
+    // 海龙 adds AI策划 running on 海龙's paired computer.
+    const g = (await h.owner.req('POST', '/api/groups', { name: '海龙咨询群' })).data.group;
+    assert.equal((await h.owner.req('POST', `/api/groups/${g.id}/members`, { userIds: [bobUser.id] })).status, 200);
+    const addRes = await bob.req('POST', `/api/groups/${g.id}/members`, {
+      agents: [{ id: 'node-only', name: 'AI策划', nodeId: bobNode.nodeId, dirs: [{ path: bobDir, mode: 'direct' }] }],
+    });
+    assert.equal(addRes.status, 200, JSON.stringify(addRes.data));
+    const members = (await h.group(g.id)).members as { id: string; userId: string | null; name: string }[];
+    const aliceMember = members.find(m => m.userId === aliceUser.id)!;
+    const bobMember = members.find(m => m.userId === bobUser.id)!;
+
+    // 1) Normal failure: notice must @ 海龙 only, NOT alice, and only 海龙 receives the alert notification.
+    bobScript = async function* () {
+      yield { type: 'result', text: 'CLI 进程异常退出', isError: true, costUsd: 0, durationMs: 5 };
+    };
+    await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@AI策划 帮我看下需求' });
+    await h.idle(g.id);
+    const failMsg = (await h.messages(g.id)).find((m: any) => m.kind === 'system' && m.body.includes('AI策划 出错'));
+    assert.ok(failMsg, 'failure notice posted');
+    assert.match(failMsg.body, /需要你处理 @海龙$/);
+    assert.deepEqual(failMsg.mentions, [bobMember.id]);
+    assert.ok(!failMsg.body.includes('@alice'));
+
+    const aliceAlerts = ((await h.owner.req('GET', '/api/notifications')).data.notifications as any[])
+      .filter(x => x.groupId === g.id && x.kind === 'alert');
+    const bobAlerts = ((await bob.req('GET', '/api/notifications')).data.notifications as any[])
+      .filter(x => x.groupId === g.id && x.kind === 'alert');
+    assert.equal(aliceAlerts.length, 0, 'Hub owner must not receive alert notification for 海龙\'s AI');
+    assert.equal(bobAlerts.length, 1, '海龙 must receive the alert notification');
+
+    // 2) Remote node ask_human with string[] options succeeds over turn.tool RPC without Zod error.
+    bobScript = async function* (req) {
+      const r = await callTool(req, 'ask_human', { question: '策划表字段选哪个？', options: ['方案A', '方案B'], to: '海龙' });
+      assert.equal(r.ok, true, r.text);
+      yield* reply('请确认上述方案');
+    };
+    await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@AI策划 问我一个选项' });
+    await h.idle(g.id);
+    const qMsg = (await h.messages(g.id)).find((m: any) => m.meta?.question?.question === '策划表字段选哪个？');
+    assert.ok(qMsg, 'remote ask_human with string[] options succeeded');
+    assert.deepEqual(qMsg.meta.question.options, [{ label: '方案A' }, { label: '方案B' }]);
+
+    // 3) Usage limit: notice must @ 海龙 only, NOT alice.
+    bobScript = async function* () {
+      yield { type: 'result', text: "You've hit your limit", isError: true, costUsd: 0, durationMs: 5, usageLimit: { resetsAt: Date.now() + 60_000 } };
+    };
+    await bob.req('POST', `/api/groups/${g.id}/messages`, { body: '@AI策划 再试一下' });
+    await h.idle(g.id);
+    const limitMsg = (await h.messages(g.id)).find((m: any) => m.kind === 'system' && m.body.includes('AI策划 的账号额度用完了'));
+    assert.ok(limitMsg, 'usage limit notice posted');
+    assert.deepEqual(limitMsg.mentions, [bobMember.id]);
+    assert.ok(!limitMsg.body.includes('@alice'));
+
+    // 4) If 海龙 is disabled, failure notice safely falls back to active creator (alice).
+    assert.equal((await h.owner.req('PATCH', `/api/users/${bobUser.id}`, { disabled: true })).status, 200);
+    bobScript = async function* () {
+      yield { type: 'result', text: '远端异常', isError: true, costUsd: 0, durationMs: 5 };
+    };
+    await h.say(g.id, '@AI策划 继续');
+    await h.idle(g.id);
+    const fallbackMsg = (await h.messages(g.id)).filter((m: any) => m.kind === 'system' && m.body.includes('AI策划 出错')).at(-1);
+    assert.ok(fallbackMsg);
+    assert.deepEqual(fallbackMsg.mentions, [aliceMember.id]);
+    assert.match(fallbackMsg.body, /@alice$/);
+  } finally {
+    bobNode.ws.close();
+  }
+});
+
+test('colleague-created group treats its creator (not Hub owner) as creator, and node owner recruit notice @s AI owner', async () => {
+  const inv = (await h.owner.req('POST', '/api/invites', {})).data.code as string;
+  const bob = h.srv.client();
+  assert.equal((await bob.req('POST', '/api/register', { name: '海龙2', password: 'password123', invite: inv })).status, 200);
+  const bobUser = (await bob.req('GET', '/api/me')).data.user as { id: string; name: string };
+  const aliceUser = (await h.owner.req('GET', '/api/me')).data.user as { id: string; name: string };
+
+  let bobScript: Script = () => reply('ok');
+  const bobFake = new FakeAdapter((req, i) => bobScript(req, i));
+  const bobDir = folder();
+  const bobNode = await connectNode('hailong2-pc', undefined, { user: bob, adapter: bobFake, allowedDirs: () => [bobDir] });
+  try {
+    // 1) 海龙2 creates the group and invites Hub owner (alice) + 海龙2's own node owner AI.
+    const gRes = await bob.req('POST', '/api/groups', {
+      name: '海龙自建群',
+      userIds: [aliceUser.id],
+      agents: [{ id: 'node-only', name: '海龙群主', nodeId: bobNode.nodeId, dirs: [{ path: bobDir, mode: 'direct' }] }],
+      ownerIndex: 0,
+    });
+    assert.equal(gRes.status, 200, JSON.stringify(gRes.data));
+    const gid = gRes.data.group.id as string;
+    const members = (await h.group(gid)).members as { id: string; userId: string | null; name: string }[];
+    const aliceMember = members.find(m => m.userId === aliceUser.id)!;
+    const bobMember = members.find(m => m.userId === bobUser.id)!;
+
+    // Prompt lists ONLY 海龙2 as creator; default ask_human (no `to`) targets ONLY 海龙2; mark_done @s ONLY 海龙2.
+    let seenPrompt = '';
+    bobScript = async function* (req) {
+      seenPrompt = req.prompt;
+      const r = await callTool(req, 'ask_human', { question: '默认问谁？', options: ['选A', '选B'] });
+      assert.equal(r.ok, true, r.text);
+      yield* reply('请确认');
+    };
+    await bob.req('POST', `/api/groups/${gid}/messages`, { body: '帮我评估' });
+    await h.idle(gid);
+    assert.match(seenPrompt, /^创建者：海龙2$/m);
+    assert.ok(!seenPrompt.includes('创建者：alice'), 'Hub owner must not appear as co-creator of colleague-created group');
+    const qMsg = (await h.messages(gid)).find((m: any) => m.meta?.question?.question === '默认问谁？');
+    assert.ok(qMsg);
+    assert.deepEqual(qMsg.meta.question.toIds, [bobMember.id]);
+    assert.deepEqual(qMsg.mentions, [bobMember.id]);
+
+    bobScript = async function* (req) {
+      const r = await callTool(req, 'mark_done', { summary: '已完成' });
+      assert.equal(r.ok, true, r.text);
+      yield* reply('全部搞定');
+    };
+    await bob.req('POST', `/api/groups/${gid}/messages`, { body: '可以收尾了' });
+    await h.idle(gid);
+    const doneMsg = (await h.messages(gid)).find((m: any) => m.kind === 'system' && m.body.includes('标记需求已完成'));
+    assert.ok(doneMsg);
+    assert.deepEqual(doneMsg.mentions, [bobMember.id]);
+    assert.ok(!doneMsg.body.includes('@alice'));
+
+    // 2) In an alice-created group with 海龙2's node group owner, invite_member join notice @s ONLY 海龙2.
+    const g2 = (await h.owner.req('POST', '/api/groups', { name: '群主拉人归属测试', userIds: [bobUser.id] })).data.group;
+    assert.equal((await h.owner.req('PATCH', `/api/groups/${g2.id}`, { ownerInvite: 'allow' })).status, 200);
+    const addOwner = await bob.req('POST', `/api/groups/${g2.id}/members`, {
+      agents: [{ id: 'node-only', name: '节点群主', nodeId: bobNode.nodeId, dirs: [{ path: bobDir, mode: 'direct' }] }],
+    });
+    assert.equal(addOwner.status, 200, JSON.stringify(addOwner.data));
+    const ownerAgent = addOwner.data.group.members.find((m: any) => m.name === '节点群主');
+    assert.equal((await bob.req('POST', `/api/groups/${g2.id}/owner`, { memberId: ownerAgent.id })).status, 200);
+    const g2Bob = (await h.group(g2.id)).members.find((m: any) => m.userId === bobUser.id)!;
+
+    bobScript = async function* (req) {
+      const r = await callTool(req, 'invite_member', { member: 'client-dev', reason: '需要客户端支援' });
+      assert.equal(r.ok, true, r.text);
+      yield* reply('已拉入客户端');
+    };
+    await bob.req('POST', `/api/groups/${g2.id}/messages`, { body: '@节点群主 拉个客户端' });
+    await h.idle(g2.id);
+    const inviteNotice = (await h.messages(g2.id)).find((m: any) => m.kind === 'system' && m.body.includes('拉进了群聊'));
+    assert.ok(inviteNotice, 'invite system notice posted');
+    assert.deepEqual(inviteNotice.mentions, [g2Bob.id]);
+    assert.ok(!inviteNotice.body.includes('@alice'));
+
+    // 3) If 海龙2 is disabled in 海龙自建群, creatorMembers safely falls back to active Hub owner (alice).
+    assert.equal((await h.owner.req('PATCH', `/api/users/${bobUser.id}`, { disabled: true })).status, 200);
+    bobScript = async function* (req) {
+      seenPrompt = req.prompt;
+      yield* reply('收到');
+    };
+    await h.say(gid, '@海龙群主 谁是创建者');
+    await h.idle(gid);
+    assert.match(seenPrompt, /^创建者：alice$/m);
+    assert.ok(aliceMember.id);
+  } finally {
+    bobNode.ws.close();
   }
 });

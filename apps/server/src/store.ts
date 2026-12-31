@@ -635,12 +635,43 @@ export class Store {
     return (r?.created_by as string | null) ?? null;
   }
 
-  // People who administer this group (instance owners, or the group's creator).
+  // The group's creator when active and in the group; otherwise active instance
+  // owners in the group (legacy groups with no created_by, or creator left/disabled).
   creatorMembers(groupId: string): Member[] {
+    const createdBy = this.groupCreatedBy(groupId);
+    if (createdBy) {
+      const creator = this.activeHumanForUser(groupId, createdBy);
+      if (creator) return [creator];
+    }
     return (this.db.prepare(
       `SELECT ${MEMBER_COLS_M} FROM members m JOIN users u ON u.id = m.user_id
-       WHERE m.group_id = ? AND (u.role = 'owner' OR u.id = (SELECT created_by FROM groups WHERE id = m.group_id))`,
+       WHERE m.group_id = ? AND u.disabled_at IS NULL AND u.role = 'owner'`,
     ).all(groupId) as Row[]).map(toMember);
+  }
+
+  private activeHumanForUser(groupId: string, userId: string): Member | null {
+    const r = this.db.prepare(
+      `SELECT ${MEMBER_COLS_M} FROM members m JOIN users u ON u.id = m.user_id
+       WHERE m.group_id = ? AND m.user_id = ? AND u.disabled_at IS NULL`,
+    ).get(groupId, userId) as Row | undefined;
+    return r ? toMember(r) : null;
+  }
+
+  // The human responsible for a specific AI member (who added it, who owns its
+  // computer, or who appointed it as group owner), falling back to group admins.
+  agentOwnerMembers(groupId: string, memberId: string): Member[] {
+    try {
+      const agent = this.getAgent(memberId);
+      const added = agent.agentOwnerId ?? agent.snapshot?.addedBy ?? null;
+      const nodeOwner = agent.nodeId ? (this.nodeById(agent.nodeId)?.userId ?? null) : null;
+      const by = this.owner(groupId)?.id === memberId ? this.ownerBy(groupId) : null;
+      for (const uid of [added, nodeOwner, by]) {
+        if (!uid) continue;
+        const m = this.activeHumanForUser(groupId, uid);
+        if (m) return [m];
+      }
+    } catch { /* member left the group */ }
+    return this.creatorMembers(groupId);
   }
 
   // ---- owner & budget ----
@@ -678,8 +709,9 @@ export class Store {
     const inGroup = (uid: string) => !!this.memberForUser(groupId, uid);
     const agent = this.getAgent(memberId);
     const added = agent.agentOwnerId ?? agent.snapshot?.addedBy ?? undefined;
+    const nodeOwner = agent.nodeId ? (this.nodeById(agent.nodeId)?.userId ?? undefined) : undefined;
     const by = this.owner(groupId)?.id === memberId ? this.ownerBy(groupId) : null;
-    const person = [added, by].find((u): u is string => !!u && inGroup(u));
+    const person = [added, nodeOwner, by].find((u): u is string => !!u && inGroup(u));
     if (person) return [person];
     return (this.db.prepare(
       `SELECT u.id FROM members m JOIN users u ON u.id = m.user_id WHERE m.group_id = ? AND u.role = 'owner'`,

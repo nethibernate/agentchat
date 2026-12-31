@@ -17,7 +17,7 @@ export interface UsageLimitDeps {
   timings: () => { retryMs: number; marginMs: number };
   fmtAge: (ms: number) => string;
   fmtClock: (t: number) => string;
-  tellCreators: (gid: string, text: string) => void;
+  tellAgentOwner: (gid: string, memberId: string, text: string) => void;
   countRound: (gid: string) => boolean;
   wake: (memberId: string) => void;
 }
@@ -62,7 +62,7 @@ export class UsageLimitTracker {
     // The owner on another account (or another computer) can hand the work to someone else.
     const owner = this.deps.store.owner(gid);
     const ownerElsewhere = owner && owner.id !== agent.id && this.keyFor(owner.id) !== key ? owner : null;
-    this.deps.tellCreators(gid, `⏸ ${agent.name} 的账号额度用完了（${err.slice(0, 120)}），${when}。想马上再试就发一条消息 @ 它。${ownerElsewhere ? `已请群主 ${ownerElsewhere.name} 看要不要换人接手。` : ''}`);
+    this.deps.tellAgentOwner(gid, agent.id, `⏸ ${agent.name} 的账号额度用完了（${err.slice(0, 120)}），${when}。想马上再试就发一条消息 @ 它。${ownerElsewhere ? `已请群主 ${ownerElsewhere.name} 看要不要换人接手。` : ''}`);
     if (ownerElsewhere && this.deps.countRound(gid)) this.deps.wake(ownerElsewhere.id);
   }
 

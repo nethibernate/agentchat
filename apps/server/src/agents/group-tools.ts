@@ -120,21 +120,24 @@ export function groupTools(ctx: ToolContext): GroupTool[] {
   };
   // A decision for people, with options to click. It does not wait: the question
   // hangs on this turn's reply, and the answer arrives later as a message.
+  const askHumanShape = {
+    question: z.string().min(1).max(500).describe('要人类决定的问题'),
+    options: z.array(z.object({
+      label: z.string().min(1).max(80).describe('选项，简短'),
+      description: z.string().max(200).optional().describe('这个选项意味着什么'),
+    })).max(6).optional().describe('选项列表，每项为 { label, description? }；不给就让人类自己写答案'),
+    multi: z.boolean().optional().describe('可以选多个'),
+    to: z.string().optional().describe('问哪位人类（群成员名）；不写就问创建者'),
+  };
   const askHuman: GroupTool = {
     name: 'ask_human',
-    description: tag('ask_human') + '请人类做一个决定：写清问题，给出 2–6 个选项（也可以不给选项，让人自己写）。问题会附在你这条回复下面，人类点选后，回答作为一条新消息 @ 你。每轮最多问一个；问完在回复里说明背景，然后结束本轮，不要替人类假设答案。',
-    shape: {
-      question: z.string().min(1).max(500).describe('要人类决定的问题'),
-      options: z.array(z.object({
-        label: z.string().min(1).max(80).describe('选项，简短'),
-        description: z.string().max(200).optional().describe('这个选项意味着什么'),
-      })).max(6).optional().describe('选项；不给就让人类自己写答案'),
-      multi: z.boolean().optional().describe('可以选多个'),
-      to: z.string().optional().describe('问哪位人类（群成员名）；不写就问创建者'),
-    },
+    description: tag('ask_human') + '请人类做一个决定：写清问题，给出 2–6 个选项（options 每项为 {"label": "...", "description": "..."}，也可以不给选项让人自己写）。问题会附在你这条回复下面，人类点选后，回答作为一条新消息 @ 你。每轮最多问一个；问完在回复里说明背景，然后结束本轮，不要替人类假设答案。',
+    shape: askHumanShape,
     async run(input) {
       if (!ctx.ask) throw new Error('现在不能提问；需要人类决定时在回复里 @ 对方说明。');
-      const { question, options, multi, to } = input as { question: string; options?: AskSpec['options']; multi?: boolean; to?: string };
+      const parsed = z.object(askHumanShape).safeParse(normalizeGroupToolInput('ask_human', input));
+      if (!parsed.success) throw new Error(`参数不对：${formatZodIssues(parsed.error.issues)}`);
+      const { question, options, multi, to } = parsed.data;
       let toIds: string[];
       if (to) {
         const m = resolve(to);
@@ -366,12 +369,65 @@ export const READ_ONLY_TOOLS = new Set(['read_message', 'list_docs', 'read_doc']
 
 const TEXT_FENCE = 'agentchat';
 
+const formatZodIssues = (issues: { path: PropertyKey[]; message: string }[]) =>
+  issues.map(i => `${i.path.join('.') || '参数'} ${i.message}`).join('；');
+
+// Tolerate common shorthand mistakes from models (especially text-mode ACP calls):
+// e.g. ask_human options passed as string[] instead of { label, description? }[].
+export function normalizeGroupToolInput(name: string, input: unknown): unknown {
+  if (name !== 'ask_human' || !input || typeof input !== 'object' || Array.isArray(input)) return input;
+  const rec = input as Record<string, unknown>;
+  if (!Array.isArray(rec.options)) return input;
+  const options = rec.options.map(item => {
+    if (typeof item === 'string') {
+      const text = item.trim();
+      return text.length <= 80
+        ? { label: text }
+        : { label: `${text.slice(0, 79)}…`, description: text.slice(0, 200) };
+    }
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      return {
+        ...obj,
+        ...(typeof obj.label === 'string' ? { label: obj.label.trim() } : {}),
+        ...(typeof obj.description === 'string' ? { description: obj.description.trim() || undefined } : {}),
+      };
+    }
+    return item;
+  });
+  return { ...rec, options };
+}
+
+type JsonSchema = {
+  type?: string;
+  enum?: unknown[];
+  const?: unknown;
+  items?: JsonSchema;
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  anyOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+};
+
+function fmtSchema(s: JsonSchema | undefined): string {
+  if (!s) return 'any';
+  if (s.enum?.length) return s.enum.map(v => JSON.stringify(v)).join('|');
+  if (s.const !== undefined) return JSON.stringify(s.const);
+  const alts = s.anyOf ?? s.oneOf;
+  if (alts?.length) return alts.map(fmtSchema).join(' | ');
+  if (s.type === 'array') return `[${fmtSchema(s.items)}]`;
+  if (s.type === 'object' && s.properties) {
+    const req = new Set(s.required ?? []);
+    const fields = Object.entries(s.properties).map(([k, v]) => `${k}${req.has(k) ? '' : '?'}: ${fmtSchema(v)}`);
+    return `{${fields.join(', ')}}`;
+  }
+  return s.type ?? 'any';
+}
+
 export function textToolGuide(tools: GroupTool[]): string {
   const lines = tools.map(t => {
-    const props = Object.entries((z.toJSONSchema(z.object(t.shape)) as { properties?: Record<string, unknown>; required?: string[] }).properties ?? {});
-    const req = new Set((z.toJSONSchema(z.object(t.shape)) as { required?: string[] }).required ?? []);
-    const args = props.map(([k]) => (req.has(k) ? k : `${k}?`)).join(', ');
-    return `- ${t.name} {${args}}：${t.description.replace(/^【[^】]*】/, '')}`;
+    const schema = z.toJSONSchema(z.object(t.shape)) as JsonSchema;
+    return `- ${t.name} ${fmtSchema(schema)}：${t.description.replace(/^【[^】]*】/, '')}`;
   });
   return [
     '（AgentChat）这个会话里没有群工具可调用。需要用群工具时，在回复最后写一个语言标记为 agentchat 的代码块，每行一个调用：工具名、空格、JSON 参数。AgentChat 会在你回复后执行，结果显示在群里。例如：',
@@ -433,8 +489,8 @@ export async function runTextCall(tools: GroupTool[], c: TextCall): Promise<{ ok
   if (c.error) return { ok: false, text: c.error };
   const t = tools.find(x => x.name === c.name);
   if (!t) return { ok: false, text: `没有这个群工具：${c.name}` };
-  const parsed = z.object(t.shape).safeParse(c.input);
-  if (!parsed.success) return { ok: false, text: `参数不对：${parsed.error.issues.map(i => `${i.path.join('.') || '参数'} ${i.message}`).join('；')}` };
+  const parsed = z.object(t.shape).safeParse(normalizeGroupToolInput(t.name, c.input));
+  if (!parsed.success) return { ok: false, text: `参数不对：${formatZodIssues(parsed.error.issues)}` };
   try {
     return { ok: true, text: await t.run(parsed.data as Record<string, unknown>) };
   } catch (err) {

@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { z } from 'zod';
 import type { AgentModel, BranchOp, BranchOpResult, Capability, Catalog, CostLevel, GroupBranch, Member, ModelTags, Runtime, RuntimeInfo, Speed, WorktreeInfo, WorktreeRemoval, WorktreeUsage } from '@agentchat/shared';
 import type { AgentEvent, ApprovalRequest, CompactResult, GroupTool } from '../agents/adapter.ts';
+import { normalizeGroupToolInput } from '../agents/group-tools.ts';
 import { runtimeKind } from '../agents/catalog.ts';
 import type { AgentHost, BranchQuery, CompactSpec, DiffQuery, PermitHooks, PrepareRequest, PreparedTurn, RunSpec, SkillBundle, SkillFile, TurnDirInfo } from '../agents/host.ts';
 import { packSkill, sanitizeSkillFiles, type NodeDefsSnapshot } from '../agents/library.ts';
@@ -362,7 +363,7 @@ export class NodeRegistry {
         const t = turn(p);
         const tool = t.tools.find(x => x.name === p.name);
         if (!tool) throw new Error(`没有这个工具：${p.name}`);
-        const input = z.object(tool.shape).parse(p.input ?? {});
+        const input = z.object(tool.shape).parse(normalizeGroupToolInput(tool.name, p.input ?? {}));
         return tool.run(input);
       })
       // Fallback chunked binary download for nodes without direct HTTP fetch (e.g. pure-WS tests).

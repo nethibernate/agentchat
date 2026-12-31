@@ -7,6 +7,7 @@ import type { TurnRequest } from '../src/agents/adapter.ts';
 import { LIMITS } from '../src/agents/runner.ts';
 import { agentEnv, registerSecret } from '../src/agents/env.ts';
 import { isUsageLimit, translate } from '../src/agents/claude-code.ts';
+import { groupTools, normalizeGroupToolInput, parseTextTools, runTextCall, textToolGuide } from '../src/agents/group-tools.ts';
 import { HISTORY, renderPrompt, type PromptContext } from '../src/agents/prompt.ts';
 import { agentHarness } from './harness.ts';
 import { startServer } from './helpers.ts';
@@ -318,4 +319,80 @@ test('a streaming reply is saved as it goes; after a restart it keeps what it ha
     await a.app.close();
     Object.assign(LIMITS, { streamSaveMs: save });
   }
+});
+
+// ---- ask_human schema & string-option tolerance ----
+
+test('textToolGuide exposes nested schemas and ask_human accepts string[] options without failing', async () => {
+  const g = await h.newGroup(['claude-opus-5.5']);
+  const ownerAgent = g.member('claude-opus-5.5');
+  const aliceMember = (await h.group(g.id)).members.find((m: Member) => m.kind === 'human')!;
+
+  // 1) textToolGuide renders full nested shapes for ask_human, create_tasks, and update_task.
+  const asked: any[] = [];
+  const fakeStore = {
+    members: () => [aliceMember, ownerAgent],
+    creatorMembers: () => [aliceMember],
+  } as any;
+  const tools = groupTools({
+    store: fakeStore,
+    hub: { groupChanged() {} } as any,
+    groupId: g.id,
+    me: ownerAgent,
+    isOwner: true,
+    stopMember: () => false,
+    onMarkedDone: () => {},
+    ask: q => { asked.push(q); return '已附问题'; },
+  });
+  const guide = textToolGuide(tools);
+  assert.match(guide, /ask_human \{question: string, options\?: \[\{label: string, description\?: string\}\], multi\?: boolean, to\?: string\}/);
+  assert.match(guide, /create_tasks \{tasks: \[\{title: string, assignee: string, mode\?: "read"\|"write", detail\?: string, files\?: \[string\], phase\?: integer\}\]\}/);
+  assert.match(guide, /update_task \{id: integer, status\?: "todo"\|"doing"\|"blocked"\|"done"/);
+
+  // 2) Text-mode ACP reply with string[] options succeeds (both normal and >80-char strings).
+  const longOpt = '方案四：' + '详细说明'.repeat(25);
+  const { rest, calls } = parseTextTools([
+    '请确认具体实现方式。',
+    '```agentchat',
+    JSON.stringify({ question: '请选择实现方式？', options: ['方案A', '方案B', { label: ' 方案C ', description: '  说明C  ' }, longOpt] }).replace(/^/, 'ask_human '),
+    '```',
+  ].join('\n'));
+  assert.equal(rest, '请确认具体实现方式。');
+  assert.equal(calls.length, 1);
+  const okRes = await runTextCall(tools, calls[0]!);
+  assert.equal(okRes.ok, true, okRes.text);
+  assert.equal(asked.length, 1);
+  assert.deepEqual(asked[0].options.slice(0, 3), [
+    { label: '方案A' },
+    { label: '方案B' },
+    { label: '方案C', description: '说明C' },
+  ]);
+  assert.ok(asked[0].options[3].label.length <= 80 && asked[0].options[3].label.endsWith('…'));
+  assert.equal(asked[0].options[3].description, longOpt.slice(0, 200));
+
+  // 3) Truly invalid inputs (empty string option, non-string/object, >6 items) are still rejected.
+  assert.equal((await runTextCall(tools, { name: 'ask_human', input: { question: 'q', options: ['   '] } })).ok, false);
+  assert.equal((await runTextCall(tools, { name: 'ask_human', input: { question: 'q', options: [123] } })).ok, false);
+  assert.equal((await runTextCall(tools, { name: 'ask_human', input: { question: 'q', options: ['1', '2', '3', '4', '5', '6', '7'] } })).ok, false);
+
+  // 4) Direct tool.run() (used by Codex / API adapters) also normalizes string[] options cleanly,
+  //    and non-object top-level input returns a readable validation error instead of throwing TypeError.
+  const askTool = tools.find(t => t.name === 'ask_human')!;
+  const directOut = await askTool.run({ question: '直接调用？', options: ['同意', '再讨论'] });
+  assert.equal(directOut, '已附问题');
+  assert.deepEqual(asked[1].options, [{ label: '同意' }, { label: '再讨论' }]);
+  assert.deepEqual(normalizeGroupToolInput('update_task', { id: 1 }), { id: 1 });
+  assert.equal(normalizeGroupToolInput('ask_human', null), null);
+  assert.deepEqual(normalizeGroupToolInput('ask_human', ['bad']), ['bad']);
+  await assert.rejects(() => askTool.run(null as any), /参数不对/);
+
+  // 5) End-to-end turn: ACP text block `ask_human` with string[] options attaches QuestionCard cleanly with zero error notice.
+  script = () => reply('请看下面选项：\n```agentchat\nask_human {"question": "采用哪种方案？", "options": ["A", "B", "C", "D"]}\n```');
+  await h.say(g.id, '@claude-opus-5.5 帮我评估一下');
+  await h.idle(g.id);
+  const msgs = await h.messages(g.id);
+  assert.ok(!msgs.some((m: any) => m.kind === 'system' && m.body.includes('群工具调用没有成功')), 'no tool failure notice');
+  const qMsg = msgs.find((m: any) => m.meta?.question?.question === '采用哪种方案？');
+  assert.ok(qMsg, 'question card attached to reply');
+  assert.deepEqual(qMsg.meta.question.options, [{ label: 'A' }, { label: 'B' }, { label: 'C' }, { label: 'D' }]);
 });

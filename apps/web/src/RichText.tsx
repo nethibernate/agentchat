@@ -70,6 +70,74 @@ export const RichText = memo(function RichText({ text, mentions }: { text: strin
   );
 }, (a, b) => a.text === b.text && a.mentions.length === b.mentions.length && a.mentions.every((v, i) => v === b.mentions[i]));
 
+const DOC_PLUGINS = [remarkGfm, remarkBreaks];
+export const slugifyHeading = (s: string) => s
+  .trim()
+  .toLowerCase()
+  .replace(/[^\p{L}\p{N}\s_-]+/gu, '')
+  .replace(/[\s-]+/g, '-')
+  .replace(/^-+|-+$/g, '');
+
+const docComponents: Components = {
+  ...components,
+  a: ({ node: _n, href, onClick, className, title, children, ...props }) => {
+    const raw = (href ?? '').trim();
+    if (/^(?:https?:|mailto:)/i.test(raw)) {
+      return <a {...props} href={raw} title={title} className={className} target="_blank" rel="noreferrer noopener" onClick={onClick}>{children}</a>;
+    }
+    if (raw.startsWith('#')) {
+      return (
+        <a
+          {...props}
+          href={raw}
+          title={title}
+          className={className}
+          onClick={e => {
+            onClick?.(e);
+            e.preventDefault();
+            let target = raw.slice(1);
+            try { target = decodeURIComponent(target); } catch { /* keep raw */ }
+            const want = slugifyHeading(target);
+            const root = e.currentTarget.closest('.doc-md');
+            if (!root || !want) return;
+            for (const h of root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')) {
+              const txt = h.textContent ?? '';
+              if (txt.trim() === target.trim() || slugifyHeading(txt) === want) {
+                h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                break;
+              }
+            }
+          }}
+        >
+          {children}
+        </a>
+      );
+    }
+    // Relative local path inside a standalone Markdown document: render without href
+    // so left-click, middle-click, or Ctrl+click never opens a blank SPA or external tab.
+    return (
+      <span
+        title={title ?? (raw || undefined)}
+        className={[className, 'doc-rel-link'].filter(Boolean).join(' ')}
+      >
+        {children}
+      </span>
+    );
+  },
+};
+
+// Document Markdown viewer (no chat @mention highlighting, strips UTF-8 BOM
+// so Windows-saved files starting with `# Heading` parse cleanly, and handles
+// `#anchor` jumps inside the modal instead of opening blank tabs).
+export const MarkdownDoc = memo(function MarkdownDoc({ text }: { text: string }) {
+  const cleaned = useMemo(() => cleanDirectives(text.replace(/^\uFEFF/, '')), [text]);
+  return (
+    <div className="md doc-md">
+      <Markdown remarkPlugins={DOC_PLUGINS} components={docComponents}>{cleaned}</Markdown>
+    </div>
+  );
+});
+
 // The first line of a Markdown message without its markup (group list, work record).
 export function plainLine(md: string): string {
   const line = cleanDirectives(md).split('\n').map(l => l.trim()).find(l => l && !/^(```|---+$|\|?[-:| ]+\|?$)/.test(l)) ?? '';

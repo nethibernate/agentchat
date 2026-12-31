@@ -15,13 +15,15 @@ if (!g.localStorage) {
 }
 if (!g.document) g.document = { visibilityState: 'visible' };
 
-const { cleanDirectives, plainLine } = await import('../src/RichText.tsx');
+const { cleanDirectives, plainLine, slugifyHeading } = await import('../src/RichText.tsx');
 const { parseDiff, quoteLines } = await import('../src/Diff.tsx');
 const { fmtDuration, liveStep, stepKind, stepsSummary } = await import('../src/Process.tsx');
 const { lastLine, preview, sortGroups } = await import('../src/GroupList.tsx');
 const { canAnswerQuestion } = await import('../src/Collab.tsx');
 const { mineItemsOf, needsMe } = await import('../src/Attention.tsx');
 const { uniqueFileName } = await import('../src/Messages.tsx');
+const { canPreviewMarkdownFile, isMarkdownPath, MAX_MD_FILE_PREVIEW_BYTES } = await import('../src/Docs.tsx');
+const { decodeMarkdownBytes } = await import('../src/api.ts');
 const {
   buildCreateGroupMembersPayload, buildMembersPayload, copyDirsForRole, defaultGuardrailForNode, formatGuardSummary,
   roleFileProblems, roleModelIssue, sameDirPath, serializeDirDrafts, suggestMemberName, validatePendingAgent,
@@ -731,4 +733,38 @@ test('Attention & Collab: only targeted members see actionable questions/approva
   assert.equal(canAnswerQuestion(qForAlice, g, bob, usersDisabled), true);
   assert.equal(mineItemsOf(g, bob, usersDisabled).length, 1);
   assert.equal(needsMe(g, bob, usersDisabled), true);
+});
+
+test('Docs: isMarkdownPath and canPreviewMarkdownFile identify previewable Markdown docs and files', () => {
+  assert.equal(isMarkdownPath('需求.md'), true);
+  assert.equal(isMarkdownPath('docs/design/SPEC.MD'), true);
+  assert.equal(isMarkdownPath('notes.markdown'), true);
+  assert.equal(isMarkdownPath('guide.mdx'), true);
+  assert.equal(isMarkdownPath('protocol/login.proto'), false);
+  assert.equal(isMarkdownPath('config/item.json'), false);
+  assert.equal(isMarkdownPath('readme.md.bak'), false);
+  assert.equal(isMarkdownPath(null), false);
+
+  assert.equal(canPreviewMarkdownFile({ name: '需求.md', size: 1024, isImage: false }), true);
+  assert.equal(canPreviewMarkdownFile({ name: '超大文档.md', size: MAX_MD_FILE_PREVIEW_BYTES + 1, isImage: false }), false);
+  assert.equal(canPreviewMarkdownFile({ name: 'fake.md', size: 500, isImage: true }), false);
+  assert.equal(canPreviewMarkdownFile({ name: '数值表.xlsx', size: 500, isImage: false }), false);
+
+  // decodeMarkdownBytes: UTF-8, UTF-8 BOM, UTF-16LE/BE, GB18030/GBK, and binary rejection.
+  assert.equal(decodeMarkdownBytes(new TextEncoder().encode('# 标题\n正文')), '# 标题\n正文');
+  assert.equal(decodeMarkdownBytes(new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('# BOM')])), '# BOM');
+  // UTF-16LE with BOM ("# A")
+  assert.equal(decodeMarkdownBytes(new Uint8Array([0xff, 0xfe, 0x23, 0x00, 0x20, 0x00, 0x41, 0x00])), '# A');
+  // UTF-16BE with BOM ("# B")
+  assert.equal(decodeMarkdownBytes(new Uint8Array([0xfe, 0xff, 0x00, 0x23, 0x00, 0x20, 0x00, 0x42])), '# B');
+  // GBK bytes for "中文" (0xD6 0xD0 0xCE 0xC4)
+  assert.equal(decodeMarkdownBytes(new Uint8Array([0x23, 0x20, 0xd6, 0xd0, 0xce, 0xc4])), '# 中文');
+  // Binary payload containing NUL bytes without UTF-16 BOM is rejected.
+  assert.throws(() => decodeMarkdownBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d])), /二进制/);
+
+  // slugifyHeading normalizes single/multi-hyphen GFM TOC anchors consistently.
+  assert.equal(slugifyHeading('A / B'), slugifyHeading('a--b'));
+  assert.equal(slugifyHeading('客户端 - 服务端'), slugifyHeading('客户端---服务端'));
+  assert.equal(slugifyHeading('1. 需求背景'), '1-需求背景');
+  assert.equal(slugifyHeading(' - 边缘符号 - '), '边缘符号');
 });

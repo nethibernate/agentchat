@@ -3,6 +3,7 @@ import { FILE_LIMITS, formatBytes, memberDescription, mentionsAll, parseExplicit
 import { api, uploadGroupFile } from './api.ts';
 import { actions, clientOf, useStore } from './store.ts';
 import { RichText } from './RichText.tsx';
+import { MarkdownFileModal, canPreviewMarkdownFile } from './MarkdownModal.tsx';
 import { StepsLine } from './Process.tsx';
 import { MergeCard } from './Diff.tsx';
 import { QuestionCard, memberStatus } from './Collab.tsx';
@@ -58,7 +59,9 @@ function AttachmentList({ groupId, attachments, existingFileIds }: {
   groupId: string; attachments: FileAttachment[]; existingFileIds: Set<string> | null;
 }) {
   const [zoom, setZoom] = useState<FileAttachment | null>(null);
+  const [previewMd, setPreviewMd] = useState<FileAttachment | null>(null);
   const [broken, setBroken] = useState<Record<string, true>>({});
+  useEffect(() => { setZoom(null); setPreviewMd(null); }, [groupId]);
   const images = attachments.filter(a => a.isImage);
   const others = attachments.filter(a => !a.isImage);
   return (
@@ -117,8 +120,23 @@ function AttachmentList({ groupId, attachments, existingFileIds }: {
                 </div>
               );
             }
+            const dlUrl = fileDownloadUrl(groupId, a.id, false);
+            if (canPreviewMarkdownFile(a)) {
+              return (
+                <div key={a.id} className="att-file md-card">
+                  <button type="button" className="att-file-main" title={`预览 Markdown：${a.name}（${formatBytes(a.size)}）`} onClick={() => setPreviewMd(a)}>
+                    <span className="att-ext">{fileExtLabel(a.name)}</span>
+                    <span className="att-file-meta">
+                      <b>{a.name}</b>
+                      <small>{formatBytes(a.size)}</small>
+                    </span>
+                  </button>
+                  <a className="att-dl-link" href={dlUrl} download={a.name} title={`下载 ${a.name}`} onClick={e => e.stopPropagation()}><Icon name="download" className="att-dl" /></a>
+                </div>
+              );
+            }
             return (
-              <a key={a.id} className="att-file" href={fileDownloadUrl(groupId, a.id, false)} download={a.name} title={`点击下载 ${a.name}（${formatBytes(a.size)}）`}>
+              <a key={a.id} className="att-file" href={dlUrl} download={a.name} title={`点击下载 ${a.name}（${formatBytes(a.size)}）`}>
                 <span className="att-ext">{fileExtLabel(a.name)}</span>
                 <span className="att-file-meta">
                   <b>{a.name}</b>
@@ -129,6 +147,15 @@ function AttachmentList({ groupId, attachments, existingFileIds }: {
             );
           })}
         </div>
+      )}
+      {previewMd && (
+        <MarkdownFileModal
+          key={`${groupId}:${previewMd.id}`}
+          groupId={groupId}
+          file={previewMd}
+          deleted={!!existingFileIds && !existingFileIds.has(previewMd.id)}
+          onClose={() => setPreviewMd(null)}
+        />
       )}
       {zoom && (!existingFileIds || existingFileIds.has(zoom.id)) && (
         <ImageLightbox
